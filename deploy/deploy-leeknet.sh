@@ -12,13 +12,15 @@ RSYNC_RSH='ssh -T -o BatchMode=yes -o ConnectTimeout=15'
 ./scripts/build-web.sh
 cargo build --release -p vibenet-server --bin vibenetd
 
+TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+
 "${SSH[@]}" "$HOST" "mkdir -p $REMOTE_ROOT/data $REMOTE_ROOT/releases $REMOTE_ROOT/web-dist $REMOTE_ROOT/fonts"
 rsync -rtz --delete --chmod=D755,F644 -e "$RSYNC_RSH" web-dist/ "$HOST:$REMOTE_ROOT/web-dist/"
 rsync -rtz --chmod=D755,F644 -e "$RSYNC_RSH" assets/fonts/ "$HOST:$REMOTE_ROOT/fonts/"
-if [[ -f dist/Vibecord-arm64.apk ]]; then
-    rsync -tz --chmod=F644 -e "$RSYNC_RSH" dist/Vibecord-arm64.apk "$HOST:$REMOTE_ROOT/releases/Vibecord-arm64.apk"
+if [[ -d dist ]]; then
+    rsync -rtz --delete --chmod=D755,F644 -e "$RSYNC_RSH" dist/ "$HOST:$REMOTE_ROOT/releases/"
 fi
-rsync -tz --chmod=F755 -e "$RSYNC_RSH" target/release/vibenetd "$HOST:$REMOTE_ROOT/vibenetd.new"
+rsync -tz --chmod=F755 -e "$RSYNC_RSH" "$TARGET_DIR/release/vibenetd" "$HOST:$REMOTE_ROOT/vibenetd.new"
 rsync -tz --chmod=F644 -e "$RSYNC_RSH" deploy/leeknet.service "$HOST:/etc/systemd/system/leeknet.service"
 
 "${SSH[@]}" "$HOST" bash -s -- "$REMOTE_ROOT" <<'REMOTE'

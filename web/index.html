@@ -4,40 +4,40 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
   <title>Vibecord</title>
+  <link rel="icon" href="data:,">
   <style>
-    html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#11151c; color:#e5ebf5; font:14px/1.45 system-ui,-apple-system,sans-serif; overscroll-behavior:none; }
+    html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#11151c; color:#9aa9be; font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace; overscroll-behavior:none; }
     canvas { display:block; width:100%; height:100%; outline:none; touch-action:none; }
     #mobile-ime { position:fixed; left:-9999px; top:0; width:1px; height:1px; opacity:0; font-size:16px; border:0; padding:0; background:transparent; color:transparent; resize:none; }
-    #overlay { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; background:#11151c; z-index:20; }
+    #overlay { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; background:#11151c; z-index:20; }
     #overlay[hidden] { display:none; }
-    .panel { max-width:440px; padding:24px; background:#181e28; border:1px solid #263042; border-radius:10px; }
-    h1 { margin:0 0 8px; font-size:18px; }
-    p { margin:0; color:#96a6bd; }
-    .err { color:#ef8a93; margin-top:10px; word-break:break-word; }
-    .foot { margin-top:14px; font-size:12px; color:#6d7d94; }
-    .foot a { color:#67d4ff; text-decoration:none; }
-    .foot a:hover { text-decoration:underline; }
-    #stream-stage { position:fixed; right:18px; top:60px; z-index:15; background:#0d1118e8; border:1px solid #2b3c54; border-radius:10px; padding:8px; max-width:520px; box-shadow:0 12px 32px rgba(0,0,0,0.55); }
+    #bar { width:180px; height:3px; accent-color:#67d4ff; }
+    #status { margin:0; }
+    #error { margin:0; color:#ef8a93; max-width:420px; text-align:center; word-break:break-word; }
+    #error:empty { display:none; }
+    #retry { background:#1a2331; color:#e5ebf5; border:1px solid #2b384d; padding:4px 12px; cursor:pointer; font:inherit; }
+    #rel-link { position:fixed; right:14px; bottom:12px; font-size:12px; color:#6d7d94; text-decoration:none; }
+    #rel-link:hover { color:#67d4ff; text-decoration:underline; }
+    #stream-stage { position:fixed; right:16px; top:56px; z-index:15; background:#0d1118f0; border:1px solid #2b3c54; border-radius:6px; padding:6px; max-width:520px; }
     #stream-stage[hidden] { display:none; }
-    .stage-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:6px; font-size:12px; color:#9ec8ea; font-weight:600; }
-    .stage-head button { background:#1e293b; color:#e5ebf5; border:1px solid #33455e; border-radius:5px; padding:2px 8px; cursor:pointer; font-size:11px; }
-    #stream-videos { display:flex; flex-direction:column; gap:8px; }
-    .stream-card video, .stream-card canvas { display:block; width:100%; max-height:360px; border-radius:6px; background:#000; object-fit:contain; }
+    .stage-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:6px; font-size:11px; color:#9ec8ea; }
+    .stage-head button { background:#1a2331; color:#e5ebf5; border:1px solid #2b384d; padding:1px 7px; cursor:pointer; font:inherit; }
+    #stream-videos { display:flex; flex-direction:column; gap:6px; }
+    .stream-card video, .stream-card canvas { display:block; width:100%; max-height:360px; background:#000; object-fit:contain; }
   </style>
 </head>
 <body>
   <div id="overlay">
-    <div class="panel">
-      <h1 id="title">Starting Vibecord</h1>
-      <p id="detail">Loading WebGPU client and fonts...</p>
-      <p id="error" class="err"></p>
-      <p class="foot"><a href="./releases">Download Desktop &amp; Android Clients</a></p>
-    </div>
+    <p id="status">Loading Vibecord…</p>
+    <progress id="bar" max="1" value="0"></progress>
+    <p id="error"></p>
+    <button id="retry" type="button" hidden onclick="location.reload()">Retry</button>
+    <a id="rel-link" href="./releases">releases</a>
   </div>
   <div id="stream-stage" hidden>
     <div class="stage-head">
-      <span>LIVE STREAM</span>
-      <button onclick="document.getElementById('stream-stage').hidden = true">Hide</button>
+      <span>LIVE</span>
+      <button type="button" onclick="document.getElementById('stream-stage').hidden = true">Hide</button>
     </div>
     <div id="stream-videos"></div>
   </div>

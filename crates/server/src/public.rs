@@ -618,44 +618,69 @@ fn error_code_msg(err: StoreError) -> (String, String) {
     }
 }
 
-async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
-    serve_static_file(state.web_dir.join("index.html"), "text/html; charset=utf-8").await
+async fn serve_index(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    serve_static_file(
+        state.web_dir.join("index.html"),
+        "text/html; charset=utf-8",
+        "no-cache",
+        &headers,
+    )
+    .await
 }
 
-async fn serve_app_js(State(state): State<Arc<AppState>>) -> Response {
+async fn serve_app_js(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_file(
         state.web_dir.join("app.js"),
         "text/javascript; charset=utf-8",
+        "no-cache",
+        &headers,
     )
     .await
 }
 
-async fn serve_webrtc_js(State(state): State<Arc<AppState>>) -> Response {
+async fn serve_webrtc_js(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_file(
         state.web_dir.join("webrtc.js"),
         "text/javascript; charset=utf-8",
+        "no-cache",
+        &headers,
     )
     .await
 }
 
-async fn serve_pkg_file(State(state): State<Arc<AppState>>, Path(file): Path<String>) -> Response {
+async fn serve_pkg_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(file): Path<String>,
+) -> Response {
     let Some(rel) = safe_rel_path(&file) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let mime = match rel.extension().and_then(|e| e.to_str()) {
-        Some("wasm") => "application/wasm",
-        Some("js") => "text/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        _ => "application/octet-stream",
+    let (mime, cache) = match rel.extension().and_then(|e| e.to_str()) {
+        Some("wasm") => ("application/wasm", "public, max-age=31536000, immutable"),
+        Some("json") => ("application/json", "no-cache"),
+        Some("js") => ("text/javascript; charset=utf-8", "no-cache"),
+        Some("css") => ("text/css; charset=utf-8", "no-cache"),
+        _ => ("application/octet-stream", "public, max-age=3600"),
     };
-    serve_static_file(state.web_dir.join("pkg").join(rel), mime).await
+    serve_static_file(state.web_dir.join("pkg").join(rel), mime, cache, &headers).await
 }
 
-async fn serve_font_file(State(state): State<Arc<AppState>>, Path(file): Path<String>) -> Response {
+async fn serve_font_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(file): Path<String>,
+) -> Response {
     let Some(rel) = safe_rel_path(&file) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    serve_static_file(state.fonts_dir.join(rel), "font/ttf").await
+    serve_static_file(
+        state.fonts_dir.join(rel),
+        "font/ttf",
+        "public, max-age=31536000, immutable",
+        &headers,
+    )
+    .await
 }
 
 async fn serve_releases_index(State(state): State<Arc<AppState>>) -> Response {
@@ -676,9 +701,8 @@ async fn serve_releases_index(State(state): State<Arc<AppState>>) -> Response {
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let base_url = html_escape(state.public_url.trim_end_matches('/'));
-    let name_esc = html_escape(&state.server_name);
     let rows = if files.is_empty() {
-        "<tr><td colspan=\"2\" class=\"muted\">No native desktop releases uploaded yet. Place binaries in the server's releases directory to publish them here.</td></tr>".to_owned()
+        "<li>none</li>".to_owned()
     } else {
         files
             .into_iter()
@@ -687,13 +711,11 @@ async fn serve_releases_index(State(state): State<Arc<AppState>>) -> Response {
                 let sz = if size < 1024 {
                     format!("{size} B")
                 } else if size < 1024 * 1024 {
-                    format!("{:.1} KiB", size as f64 / 1024.0)
+                    format!("{:.1} KB", size as f64 / 1024.0)
                 } else {
-                    format!("{:.2} MiB", size as f64 / (1024.0 * 1024.0))
+                    format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
                 };
-                format!(
-                    "<tr><td><a href=\"{base_url}/releases/{esc}\">{esc}</a></td><td class=\"muted\">{sz}</td></tr>"
-                )
+                format!("<li><a href=\"{base_url}/releases/{esc}\">{esc}</a> ({sz})</li>")
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -705,31 +727,20 @@ async fn serve_releases_index(State(state): State<Arc<AppState>>) -> Response {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{name_esc} — Releases</title>
+<title>Vibecord Releases</title>
 <style>
   :root {{ color-scheme: dark; }}
-  body {{ margin:0; padding:28px 20px; background:#11151c; color:#e5ebf5; font:14px/1.5 system-ui,-apple-system,sans-serif; max-width:760px; margin:0 auto; }}
-  h1 {{ margin:0 0 6px; font-size:20px; }}
-  .sub {{ color:#8c9cb3; margin:0 0 20px; }}
-  a {{ color:#67d4ff; text-decoration:none; }}
-  a:hover {{ text-decoration:underline; }}
-  .card {{ background:#171d27; border:1px solid #263042; border-radius:10px; padding:16px; }}
-  table {{ width:100%; border-collapse:collapse; }}
-  th, td {{ text-align:left; padding:9px 8px; border-bottom:1px solid #232c3b; }}
-  th {{ color:#8c9cb3; font-weight:500; font-size:12px; text-transform:uppercase; letter-spacing:.04em; }}
-  tr:last-child td {{ border-bottom:none; }}
-  .muted {{ color:#8c9cb3; }}
+  body {{ margin:24px; background:#11151c; color:#d8e2f0; font:14px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace; }}
+  a {{ color:#67d4ff; }}
+  ul {{ padding-left:20px; }}
 </style>
 </head>
 <body>
-  <h1>{name_esc} Releases</h1>
-  <p class="sub">Native desktop downloads · <a href="{base_url}/">Open Web Client</a></p>
-  <div class="card">
-    <table>
-      <thead><tr><th>File</th><th>Size</th></tr></thead>
-      <tbody>{rows}</tbody>
-    </table>
-  </div>
+<h1>Vibecord Releases</h1>
+<p><a href="{base_url}/">web client</a> | <a href="https://github.com/xpjb/vibecord">github</a></p>
+<ul>
+{rows}
+</ul>
 </body>
 </html>"#
     );
@@ -797,14 +808,36 @@ fn safe_rel_path(raw: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-async fn serve_static_file(path: PathBuf, content_type: &'static str) -> Response {
+async fn serve_static_file(
+    path: PathBuf,
+    content_type: &'static str,
+    cache_control: &'static str,
+    headers: &HeaderMap,
+) -> Response {
     match fs::read(&path).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type)
-            .header("X-Content-Type-Options", "nosniff")
-            .body(Body::from(bytes))
-            .unwrap(),
+        Ok(bytes) => {
+            let etag = format!("\"{}\"", blake3::hash(&bytes).to_hex());
+            if headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v == etag)
+            {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, etag)
+                    .header(header::CACHE_CONTROL, cache_control)
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::ETAG, etag)
+                .header(header::CACHE_CONTROL, cache_control)
+                .header("X-Content-Type-Options", "nosniff")
+                .body(Body::from(bytes))
+                .unwrap()
+        }
         Err(_) => (
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {

@@ -1,56 +1,15 @@
 const overlay = document.getElementById("overlay");
-const title = document.getElementById("title");
-const detail = document.getElementById("detail");
+const statusEl = document.getElementById("status");
+const barEl = document.getElementById("bar");
 const errorEl = document.getElementById("error");
+const retryEl = document.getElementById("retry");
 
-function fail(msg, err) {
+function fail(msg) {
   overlay.hidden = false;
-  title.textContent = msg;
-  detail.textContent = "WebGPU is required to run the web client.";
-  errorEl.textContent = err instanceof Error ? err.message : String(err ?? "");
-}
-
-async function fetchBytes(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Failed to fetch ${url} (${res.status})`);
-  return new Uint8Array(await res.arrayBuffer());
-}
-
-async function fetchInfo() {
-  try {
-    const res = await fetch("./api/info");
-    if (res.ok) {
-      const info = await res.json();
-      if (info && info.server_name) {
-        document.title = info.server_name;
-        title.textContent = `Starting ${info.server_name}`;
-      }
-    }
-  } catch {}
-}
-
-async function boot() {
-  await fetchInfo();
-  if (!navigator.gpu) {
-    fail("WebGPU unavailable", "Use a WebGPU-capable browser with hardware acceleration enabled.");
-    return;
-  }
-  try {
-    const [mod, sans, bold, italic, mono] = await Promise.all([
-      import("./pkg/app.js"),
-      fetchBytes("./fonts/sans.ttf"),
-      fetchBytes("./fonts/sans-bold.ttf"),
-      fetchBytes("./fonts/sans-italic.ttf"),
-      fetchBytes("./fonts/mono.ttf"),
-    ]);
-    await mod.default();
-    window.addEventListener("chad-ready", () => {
-      overlay.hidden = true;
-    }, { once: true });
-    mod.start_web(sans, bold, italic, mono);
-  } catch (err) {
-    fail("Client failed to start", err);
-  }
+  barEl.hidden = true;
+  retryEl.hidden = false;
+  statusEl.textContent = "Failed to start";
+  errorEl.textContent = msg instanceof Error ? msg.message : String(msg ?? "");
 }
 
 function bindVisualViewport() {
@@ -65,6 +24,143 @@ function bindVisualViewport() {
     window.visualViewport.addEventListener("resize", sync);
     window.visualViewport.addEventListener("scroll", sync);
     sync();
+  }
+}
+
+async function fetchWithProgress(url, onBytes) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`${url} (${res.status})`);
+      if (!res.body) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        onBytes(bytes.byteLength);
+        return bytes;
+      }
+      const reader = res.body.getReader();
+      const parts = [];
+      let received = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        parts.push(value);
+        received += value.byteLength;
+        onBytes(received);
+      }
+      const out = new Uint8Array(received);
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.byteLength;
+      }
+      return out;
+    } catch (err) {
+      if (attempt === 3) throw err;
+      statusEl.textContent = "Retrying…";
+      await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+    }
+  }
+}
+
+async function cachedAsset(cache, key, url, contentType, onBytes) {
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) {
+        const bytes = new Uint8Array(await hit.arrayBuffer());
+        onBytes(bytes.byteLength);
+        return bytes;
+      }
+    } catch {}
+  }
+  const bytes = await fetchWithProgress(url, onBytes);
+  if (cache) {
+    try {
+      await cache.put(key, new Response(bytes, { headers: { "Content-Type": contentType } }));
+    } catch {}
+  }
+  return bytes;
+}
+
+async function boot() {
+  if (!navigator.gpu) {
+    fail("WebGPU is required.");
+    return;
+  }
+  try {
+    const [mod, manifest] = await Promise.all([
+      import("./pkg/app.js"),
+      fetch("./pkg/manifest.json", { cache: "no-cache" })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ]);
+
+    const assets = [
+      { id: "wasm", url: "./pkg/app_bg.wasm", mime: "application/wasm" },
+      { id: "sans", url: "./fonts/sans.ttf", mime: "font/ttf" },
+      { id: "bold", url: "./fonts/sans-bold.ttf", mime: "font/ttf" },
+      { id: "italic", url: "./fonts/sans-italic.ttf", mime: "font/ttf" },
+      { id: "mono", url: "./fonts/mono.ttf", mime: "font/ttf" },
+    ];
+
+    let cache = null;
+    if (typeof caches !== "undefined") {
+      try {
+        cache = await caches.open("vibecord-assets-v1");
+        if (manifest) {
+          const valid = new Set(
+            assets.map((a) => new URL(`${a.url}?v=${manifest[a.id]?.hash || ""}`, location.href).href)
+          );
+          for (const req of await cache.keys()) {
+            if (!valid.has(req.url)) await cache.delete(req);
+          }
+        }
+      } catch {
+        cache = null;
+      }
+    }
+
+    const total = manifest
+      ? assets.reduce((sum, a) => sum + (manifest[a.id]?.bytes || 0), 0)
+      : 0;
+    const loaded = new Map();
+    const update = (id, n) => {
+      loaded.set(id, n);
+      let sum = 0;
+      for (const v of loaded.values()) sum += v;
+      if (total > 0) {
+        const ratio = Math.min(1, sum / total);
+        barEl.value = ratio;
+        statusEl.textContent = `Loading… ${Math.floor(ratio * 100)}%`;
+      }
+    };
+
+    const [wasm, sans, bold, italic, mono] = await Promise.all(
+      assets.map((a) => {
+        const ver = manifest?.[a.id]?.hash || "";
+        const keyUrl = new URL(ver ? `${a.url}?v=${ver}` : a.url, location.href).href;
+        return cachedAsset(cache, keyUrl, ver ? `${a.url}?v=${ver}` : a.url, a.mime, (n) =>
+          update(a.id, n)
+        );
+      })
+    );
+
+    barEl.removeAttribute("value");
+    statusEl.textContent = "Starting…";
+    await mod.default({
+      module_or_path: new Response(wasm, { headers: { "Content-Type": "application/wasm" } }),
+    });
+    window.addEventListener(
+      "chad-ready",
+      () => {
+        overlay.hidden = true;
+      },
+      { once: true }
+    );
+    mod.start_web(sans, bold, italic, mono);
+  } catch (err) {
+    fail(err);
   }
 }
 

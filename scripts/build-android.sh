@@ -72,6 +72,7 @@ PY
 "$tools/zipalign" -f -P 16 4 "$out/unsigned.apk" "$out/aligned.apk"
 "$tools/apksigner" sign --ks "$keystore" --ks-key-alias androiddebugkey \
     --ks-pass pass:android --key-pass pass:android --out "$apk" "$out/aligned.apk"
+rm -f "$apk.idsig"
 "$tools/apksigner" verify --verbose "$apk" >/dev/null
 "$tools/zipalign" -c -P 16 4 "$apk"
 chmod 644 "$apk"

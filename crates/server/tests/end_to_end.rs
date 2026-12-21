@@ -85,7 +85,7 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .text()
         .await
         .unwrap();
-    assert!(rel_html.contains("Leeknet Releases"));
+    assert!(rel_html.contains("Vibecord Releases"));
 
     // 1. Admin creates user invite, bot invite, and a forum channel.
     let user_inv: AdminCreateInviteResponse = http
