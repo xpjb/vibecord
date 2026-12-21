@@ -7,8 +7,12 @@ class VibenetRtc {
     this.iceServers = [{ urls: ["stun:stun.l.google.com:19302"] }];
     this.sendSignal = null;
     this.onStreamChanged = null;
+    this.sendFrame = null;
     this.localAudio = null;
     this.screenStream = null;
+    this.captureTimer = null;
+    this.captureVideo = null;
+    this.captureCanvas = null;
     this.muted = false;
     this.deafened = false;
     this.peers = new Map(); // deviceId -> { pc, audioEl, videoEl, makingOffer }
@@ -16,7 +20,7 @@ class VibenetRtc {
     this.videoHost = document.getElementById("stream-videos");
   }
 
-  configure(selfDeviceId, iceServersJson, sendSignal, onStreamChanged) {
+  configure(selfDeviceId, iceServersJson, sendSignal, onStreamChanged, sendFrame) {
     this.selfDeviceId = selfDeviceId || "";
     try {
       const parsed = JSON.parse(iceServersJson);
@@ -26,6 +30,7 @@ class VibenetRtc {
     } catch {}
     this.sendSignal = sendSignal;
     this.onStreamChanged = onStreamChanged;
+    this.sendFrame = sendFrame || null;
   }
 
   async joinVoice(peerDeviceIdsJson) {
@@ -66,6 +71,7 @@ class VibenetRtc {
   }
 
   leaveVoice() {
+    this._stopRelayCapture();
     for (const [id] of Array.from(this.peers)) {
       this._closePeer(id);
     }
@@ -118,6 +124,7 @@ class VibenetRtc {
         }
         await this._renegotiate(id, peer);
       }
+      this._startRelayCapture(stream);
       if (this.onStreamChanged) this.onStreamChanged(true);
       return true;
     } catch (err) {
@@ -126,7 +133,62 @@ class VibenetRtc {
     }
   }
 
+  _startRelayCapture(stream) {
+    this._stopRelayCapture();
+    if (!this.sendFrame) return;
+    const video = document.createElement("video");
+    video.srcObject = stream;
+    video.muted = true;
+    video.playsInline = true;
+    video.play().catch(() => {});
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    this.captureVideo = video;
+    this.captureCanvas = canvas;
+    let inflight = false;
+    this.captureTimer = window.setInterval(() => {
+      if (inflight || !this.screenStream || !video.videoWidth || !video.videoHeight) return;
+      const maxW = 960;
+      const scale = Math.min(1, maxW / video.videoWidth);
+      const w = Math.max(16, Math.round(video.videoWidth * scale));
+      const h = Math.max(16, Math.round(video.videoHeight * scale));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      ctx.drawImage(video, 0, 0, w, h);
+      inflight = true;
+      canvas.toBlob(
+        async (blob) => {
+          try {
+            if (blob && this.sendFrame && this.screenStream) {
+              const buf = await blob.arrayBuffer();
+              this.sendFrame(new Uint8Array(buf));
+            }
+          } finally {
+            inflight = false;
+          }
+        },
+        "image/jpeg",
+        0.72
+      );
+    }, 85);
+  }
+
+  _stopRelayCapture() {
+    if (this.captureTimer) {
+      window.clearInterval(this.captureTimer);
+      this.captureTimer = null;
+    }
+    if (this.captureVideo) {
+      this.captureVideo.srcObject = null;
+      this.captureVideo = null;
+    }
+    this.captureCanvas = null;
+  }
+
   _stopScreenShare() {
+    this._stopRelayCapture();
     if (!this.screenStream) return;
     const tracks = this.screenStream.getTracks();
     this.screenStream = null;
@@ -300,3 +362,71 @@ window.__vibenetPickFile = (onPicked) => {
   };
   input.click();
 };
+
+class VibenetIme {
+  constructor() {
+    this.el = document.getElementById("mobile-ime");
+    this.onText = null;
+    this.onBackspace = null;
+    this.onEnter = null;
+    this.composing = false;
+    if (this.el) {
+      this.el.addEventListener("compositionstart", () => {
+        this.composing = true;
+      });
+      this.el.addEventListener("compositionend", () => {
+        this.composing = false;
+        this._flush();
+      });
+      this.el.addEventListener("input", (ev) => {
+        if (this.composing) return;
+        if (ev.inputType === "deleteContentBackward" && !this.el.value) {
+          if (this.onBackspace) this.onBackspace();
+          return;
+        }
+        this._flush();
+      });
+      this.el.addEventListener("keydown", (ev) => {
+        if (this.composing) return;
+        if (ev.key === "Backspace" && !this.el.value) {
+          ev.preventDefault();
+          if (this.onBackspace) this.onBackspace();
+        } else if (ev.key === "Enter") {
+          ev.preventDefault();
+          if (this.onEnter) this.onEnter(!!ev.shiftKey);
+        }
+      });
+    }
+  }
+
+  _flush() {
+    if (!this.el || !this.el.value) return;
+    const val = this.el.value;
+    this.el.value = "";
+    if (val === "\n" && this.onEnter) {
+      this.onEnter(false);
+    } else if (this.onText) {
+      this.onText(val);
+    }
+  }
+
+  configure(onText, onBackspace, onEnter) {
+    this.onText = onText;
+    this.onBackspace = onBackspace;
+    this.onEnter = onEnter;
+  }
+
+  focus(multiline) {
+    if (!this.el) return;
+    this.el.enterKeyHint = multiline ? "send" : "done";
+    this.el.value = "";
+    this.el.focus({ preventScroll: true });
+  }
+
+  blur() {
+    if (!this.el) return;
+    this.el.blur();
+  }
+}
+
+window.__vibenetIme = new VibenetIme();

@@ -11,6 +11,8 @@ pub enum Hit {
     VoiceDeafen,
     VoiceShare,
     VoiceLeave,
+    ToggleStreamStage,
+    CloseStreamStage,
     Thread(String),
     ForumNewPostToggle,
     ForumPostField(usize),
@@ -183,16 +185,18 @@ pub struct Layout {
 
 impl Layout {
     pub fn compute(
-        size: (u32, u32),
+        viewport: Rect,
         scale: f32,
         show_rail: bool,
         sidebar_open: bool,
         composer_height: f32,
     ) -> Self {
         let s = scale.max(1.0);
-        let w = size.0.max(1) as f32;
-        let h = size.1.max(1) as f32;
-        let screen = Rect::new(0.0, 0.0, w, h);
+        let vx = viewport.x;
+        let vy = viewport.y;
+        let w = viewport.width.max(1.0);
+        let h = viewport.height.max(1.0);
+        let screen = Rect::new(vx, vy, w, h);
         let compact = (w / s) < 760.0;
 
         let rail_w = if show_rail && !compact { 54.0 * s } else { 0.0 };
@@ -209,18 +213,18 @@ impl Layout {
             composer_height.clamp(56.0 * s, 180.0 * s)
         };
 
-        let rail = Rect::new(0.0, 0.0, rail_w, h);
-        let sidebar = Rect::new(rail_w, 0.0, side_w, h);
-        let main_x = if compact { 0.0 } else { rail_w + side_w };
-        let main_w = (w - main_x).max(1.0);
+        let rail = Rect::new(vx, vy, rail_w, h);
+        let sidebar = Rect::new(vx + rail_w, vy, side_w, h);
+        let main_x = if compact { vx } else { vx + rail_w + side_w };
+        let main_w = (vx + w - main_x).max(1.0);
 
-        let header = Rect::new(main_x, 0.0, main_w, header_h);
-        let composer = Rect::new(main_x, (h - comp_h).max(header_h), main_w, comp_h);
+        let header = Rect::new(main_x, vy, main_w, header_h);
+        let composer = Rect::new(main_x, (vy + h - comp_h).max(vy + header_h), main_w, comp_h);
         let body = Rect::new(
             main_x,
-            header_h,
+            vy + header_h,
             main_w,
-            (composer.y - header_h).max(1.0),
+            (composer.y - (vy + header_h)).max(1.0),
         );
 
         Self {

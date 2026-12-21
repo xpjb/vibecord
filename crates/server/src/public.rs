@@ -1,4 +1,4 @@
-use crate::{AppState, db::StoreError, error_response};
+use crate::{AppState, db::StoreError, error_response, hub::Outbound};
 use axum::{
     Json, Router,
     body::Body,
@@ -227,7 +227,7 @@ async fn download_attachment(
 }
 
 async fn ws_upgrade(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(256 * 1024)
+    ws.max_message_size(1024 * 1024)
         .on_upgrade(move |socket| handle_ws(state, socket))
 }
 
@@ -313,8 +313,12 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
     }
 
     let send_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            if send_ws_frame(&mut ws_tx, &frame).await.is_err() {
+        while let Some(out) = out_rx.recv().await {
+            let res = match out {
+                Outbound::Frame(frame) => send_ws_frame(&mut ws_tx, &frame).await,
+                Outbound::Binary(bytes) => ws_tx.send(WsMessage::Binary(bytes.into())).await,
+            };
+            if res.is_err() {
                 break;
             }
         }
@@ -567,6 +571,11 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                             },
                         );
                     }
+                }
+            }
+            WsMessage::Binary(bytes) => {
+                if !bytes.is_empty() && bytes.len() <= 900 * 1024 {
+                    state.hub.relay_voice_binary(session_id, bytes.to_vec());
                 }
             }
             WsMessage::Close(_) => break,

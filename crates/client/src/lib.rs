@@ -1,3 +1,5 @@
+#[cfg(target_os = "android")]
+mod android;
 pub mod app;
 pub mod icons;
 pub mod net;
@@ -9,9 +11,10 @@ pub mod ui;
 pub use app::VibenetApp;
 pub use render::FontPack;
 
+#[cfg(not(target_os = "android"))]
 use chad::{Config, RedrawMode};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn run_native() -> Result<(), String> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cfg = Config {

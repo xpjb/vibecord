@@ -53,4 +53,20 @@ async function boot() {
   }
 }
 
+function bindVisualViewport() {
+  const sync = () => {
+    const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+    document.documentElement.style.height = `${Math.round(h)}px`;
+    document.body.style.height = `${Math.round(h)}px`;
+    window.scrollTo(0, 0);
+    window.dispatchEvent(new Event("resize"));
+  };
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", sync);
+    window.visualViewport.addEventListener("scroll", sync);
+    sync();
+  }
+}
+
+bindVisualViewport();
 boot();

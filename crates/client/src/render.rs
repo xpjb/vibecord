@@ -158,15 +158,19 @@ impl FontPack {
         };
 
         let sans = pick(fontdb::Family::SansSerif, fontdb::Weight::NORMAL, fontdb::Style::Normal)
+            .or_else(|| sanscale::read_font_file("/system/fonts/Roboto-Regular.ttf").ok())
             .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSans.ttf").ok())
             .ok_or("no sans-serif font found on system")?;
         let sans_bold = pick(fontdb::Family::SansSerif, fontdb::Weight::BOLD, fontdb::Style::Normal)
+            .or_else(|| sanscale::read_font_file("/system/fonts/Roboto-Bold.ttf").ok())
             .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf").ok())
             .unwrap_or_else(|| sans.clone());
         let sans_italic = pick(fontdb::Family::SansSerif, fontdb::Weight::NORMAL, fontdb::Style::Italic)
+            .or_else(|| sanscale::read_font_file("/system/fonts/Roboto-Italic.ttf").ok())
             .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf").ok())
             .unwrap_or_else(|| sans.clone());
         let mono = pick(fontdb::Family::Monospace, fontdb::Weight::NORMAL, fontdb::Style::Normal)
+            .or_else(|| sanscale::read_font_file("/system/fonts/DroidSansMono.ttf").ok())
             .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSansMono.ttf").ok())
             .unwrap_or_else(|| sans.clone());
 
@@ -180,6 +184,7 @@ impl FontPack {
 }
 
 struct CachedImage {
+    texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     pub size: (u32, u32),
 }
@@ -480,7 +485,111 @@ impl Renderer {
                 },
             ],
         });
-        self.images.insert(id, CachedImage { bind_group, size: (w, h) });
+        self.images.insert(
+            id,
+            CachedImage {
+                texture,
+                bind_group,
+                size: (w, h),
+            },
+        );
+    }
+
+    pub fn update_stream_frame(&mut self, ctx: &Ctx, device_id: &str, encoded: &[u8]) -> bool {
+        let Ok(img) = image::load_from_memory(encoded) else {
+            return false;
+        };
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let key = format!("stream:{device_id}");
+        if let Some(existing) = self.images.get(&key) {
+            if existing.size == (w, h) {
+                ctx.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &existing.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * w),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                return true;
+            }
+        }
+        let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vibenet-stream-frame"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        ctx.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * w),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vibenet-stream-bg"),
+            layout: &self.image_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                },
+            ],
+        });
+        self.images.insert(
+            key,
+            CachedImage {
+                texture,
+                bind_group,
+                size: (w, h),
+            },
+        );
+        true
+    }
+
+    pub fn remove_stream(&mut self, device_id: &str) {
+        self.images.remove(&format!("stream:{device_id}"));
     }
 
     pub fn image_size(&self, id: &str) -> Option<(u32, u32)> {

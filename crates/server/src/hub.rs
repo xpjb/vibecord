@@ -8,10 +8,16 @@ use std::{
 use tokio::sync::mpsc;
 use vibenet_proto::{ServerFrame, VoiceParticipant};
 
+#[derive(Clone)]
+pub enum Outbound {
+    Frame(ServerFrame),
+    Binary(Vec<u8>),
+}
+
 struct Session {
     member_id: String,
     device_id: String,
-    tx: mpsc::UnboundedSender<ServerFrame>,
+    tx: mpsc::UnboundedSender<Outbound>,
     voice: Option<VoiceParticipant>,
 }
 
@@ -32,7 +38,7 @@ impl Hub {
         &self,
         member_id: String,
         device_id: String,
-    ) -> (u64, mpsc::UnboundedReceiver<ServerFrame>, bool) {
+    ) -> (u64, mpsc::UnboundedReceiver<Outbound>, bool) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         let mut sessions = self.sessions.lock().unwrap();
@@ -58,24 +64,26 @@ impl Hub {
 
     pub fn broadcast(&self, frame: ServerFrame) {
         let sessions = self.sessions.lock().unwrap();
+        let msg = Outbound::Frame(frame);
         for session in sessions.values() {
-            let _ = session.tx.send(frame.clone());
+            let _ = session.tx.send(msg.clone());
         }
     }
 
     pub fn send_to(&self, session_id: u64, frame: ServerFrame) {
         let sessions = self.sessions.lock().unwrap();
         if let Some(session) = sessions.get(&session_id) {
-            let _ = session.tx.send(frame);
+            let _ = session.tx.send(Outbound::Frame(frame));
         }
     }
 
     pub fn send_to_device(&self, device_id: &str, frame: ServerFrame) -> bool {
         let sessions = self.sessions.lock().unwrap();
+        let msg = Outbound::Frame(frame);
         let mut sent = false;
         for session in sessions.values() {
             if session.device_id == device_id {
-                let _ = session.tx.send(frame.clone());
+                let _ = session.tx.send(msg.clone());
                 sent = true;
             }
         }
@@ -84,9 +92,41 @@ impl Hub {
 
     pub fn broadcast_except(&self, skip_session_id: u64, frame: ServerFrame) {
         let sessions = self.sessions.lock().unwrap();
+        let msg = Outbound::Frame(frame);
         for (id, session) in sessions.iter() {
             if *id != skip_session_id {
-                let _ = session.tx.send(frame.clone());
+                let _ = session.tx.send(msg.clone());
+            }
+        }
+    }
+
+    /// Relays a binary screen-share frame from `sender_session_id` to all other
+    /// sessions currently in the same voice channel.
+    pub fn relay_voice_binary(&self, sender_session_id: u64, payload: Vec<u8>) {
+        let sessions = self.sessions.lock().unwrap();
+        let Some(sender) = sessions.get(&sender_session_id) else {
+            return;
+        };
+        let Some(channel_id) = sender.voice.as_ref().map(|v| v.channel_id.as_str()) else {
+            return;
+        };
+        // Tag binary frame with the authenticated sender's device_id:
+        // [0x01][dev_id_len: u16 BE][dev_id UTF-8][jpeg payload]
+        let dev_bytes = sender.device_id.as_bytes();
+        let mut packet = Vec::with_capacity(3 + dev_bytes.len() + payload.len());
+        packet.push(0x01);
+        packet.extend_from_slice(&(dev_bytes.len() as u16).to_be_bytes());
+        packet.extend_from_slice(dev_bytes);
+        packet.extend_from_slice(&payload);
+        let msg = Outbound::Binary(packet);
+        for (&id, session) in sessions.iter() {
+            if id != sender_session_id
+                && session
+                    .voice
+                    .as_ref()
+                    .is_some_and(|v| v.channel_id == channel_id)
+            {
+                let _ = session.tx.send(msg.clone());
             }
         }
     }

@@ -12,8 +12,18 @@ use crate::{
 use chad::{
     ChadApp, Ctx, Waker, wgpu,
     winit::{
-        event::{ButtonSource, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+        event::{
+            ButtonSource, ElementState, MouseButton, MouseScrollDelta, PointerSource, WindowEvent,
+        },
         keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
+    },
+};
+#[cfg(target_os = "android")]
+use chad::{
+    android::{MobileViewport, PhysicalRect, TextInputConfig, TextInputOptions},
+    winit::text_input::{
+        TextInputApplyResult, TextInputEdit, TextInputRequest, TextInputResponse,
+        TextInputSessionId, TextInputState as PlatformTextInputState, TextSelection, TextSnapshot,
     },
 };
 use chrono::{Local, TimeZone, Utc};
@@ -39,12 +49,27 @@ enum LocalAction {
         payload: serde_json::Value,
     },
     StreamChanged(bool),
+    SendStreamFrame(Vec<u8>),
+    #[cfg(target_arch = "wasm32")]
+    ImeText(String),
+    #[cfg(target_arch = "wasm32")]
+    ImeBackspace,
+    #[cfg(target_arch = "wasm32")]
+    ImeEnter(bool),
     #[cfg(target_arch = "wasm32")]
     UploadPickedFile {
         filename: String,
         mime: String,
         bytes: Vec<u8>,
     },
+}
+
+struct TouchDrag {
+    finger_id: usize,
+    start: Vec2,
+    last: Vec2,
+    scrolling: bool,
+    in_sidebar: bool,
 }
 
 enum Modal {
@@ -91,6 +116,9 @@ pub struct VibenetApp {
     voice_muted: bool,
     voice_deafened: bool,
     voice_streaming: bool,
+    active_streams: Vec<String>,
+    stream_expanded: bool,
+    stream_hidden: bool,
     active_channel_id: Option<String>,
     active_thread_id: Option<String>,
     threads: HashMap<String, Vec<Thread>>,
@@ -118,8 +146,19 @@ pub struct VibenetApp {
     controls: Controls,
     hit_rects: Vec<(Hit, Rect)>,
     cursor: Vec2,
+    touch: Option<TouchDrag>,
     modifiers: ModifiersState,
     toast: Option<String>,
+    #[cfg(target_os = "android")]
+    android_input_id: u64,
+    #[cfg(target_os = "android")]
+    android_input_revision: u64,
+    #[cfg(target_os = "android")]
+    android_last_focus_key: u8,
+    #[cfg(target_os = "android")]
+    android_keyboard_request: bool,
+    #[cfg(target_os = "android")]
+    android_caret_rect: Rect,
 }
 
 impl VibenetApp {
@@ -153,6 +192,9 @@ impl VibenetApp {
             voice_muted: false,
             voice_deafened: false,
             voice_streaming: false,
+            active_streams: Vec::new(),
+            stream_expanded: false,
+            stream_hidden: false,
             active_channel_id: None,
             active_thread_id: None,
             threads: HashMap::new(),
@@ -180,9 +222,44 @@ impl VibenetApp {
             controls: Controls::default(),
             hit_rects: Vec::new(),
             cursor: Vec2::default(),
+            touch: None,
             modifiers: ModifiersState::empty(),
             toast: None,
+            #[cfg(target_os = "android")]
+            android_input_id: 1,
+            #[cfg(target_os = "android")]
+            android_input_revision: 1,
+            #[cfg(target_os = "android")]
+            android_last_focus_key: 0,
+            #[cfg(target_os = "android")]
+            android_keyboard_request: false,
+            #[cfg(target_os = "android")]
+            android_caret_rect: Rect::new(0.0, 0.0, 2.0, 20.0),
         };
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let act_t = app.local_actions.clone();
+            let wk_t = app.waker.clone();
+            let act_b = app.local_actions.clone();
+            let wk_b = app.waker.clone();
+            let act_e = app.local_actions.clone();
+            let wk_e = app.waker.clone();
+            crate::platform::configure_web_ime(
+                move |text| {
+                    act_t.lock().unwrap().push(LocalAction::ImeText(text));
+                    wk_t.wake();
+                },
+                move || {
+                    act_b.lock().unwrap().push(LocalAction::ImeBackspace);
+                    wk_b.wake();
+                },
+                move |shift| {
+                    act_e.lock().unwrap().push(LocalAction::ImeEnter(shift));
+                    wk_e.wake();
+                },
+            );
+        }
 
         if let Some(code) = web_invite {
             app.modal = Some(Modal::ConnectInvite {
@@ -207,6 +284,25 @@ impl VibenetApp {
         }
 
         Ok(app)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn init_android(ctx: &mut Ctx) -> Result<Self, String> {
+        crate::storage::set_android_files_dir(ctx.files_dir().to_path_buf());
+        let fonts = FontPack::load_native()?;
+        Self::new(ctx, fonts)
+    }
+
+    fn viewport_rect(&self, ctx: &Ctx) -> Rect {
+        #[cfg(target_os = "android")]
+        {
+            let v = ctx.mobile_viewport().visible;
+            if v.width > 1.0 && v.height > 1.0 {
+                return Rect::new(v.x, v.y, v.width, v.height);
+            }
+        }
+        let (w, h) = ctx.size();
+        Rect::new(0.0, 0.0, w.max(1) as f32, h.max(1) as f32)
     }
 
     pub fn inject_demo_state(
@@ -286,6 +382,10 @@ impl VibenetApp {
         self.online_members.clear();
         self.voice_participants.clear();
         self.active_voice_channel_id = None;
+        for dev in self.active_streams.drain(..) {
+            self.renderer.remove_stream(&dev);
+        }
+        self.stream_hidden = false;
         self.threads.clear();
         self.messages.clear();
         self.unread_counts.clear();
@@ -362,6 +462,10 @@ impl VibenetApp {
             return;
         }
         self.voice.leave();
+        for dev in self.active_streams.drain(..) {
+            self.renderer.remove_stream(&dev);
+        }
+        self.stream_hidden = false;
         self.active_voice_channel_id = Some(channel_id.clone());
         self.voice_muted = false;
         self.voice_deafened = false;
@@ -371,10 +475,12 @@ impl VibenetApp {
         }));
         let peer_ids = self.voice_peers_in(&channel_id);
         self.voice.join(&peer_ids);
-        if !self.voice.supports_media() {
-            self.toast = Some("Joined voice channel (use web client for live WebRTC audio/screen-share)".into());
-        } else {
+        if self.voice.supports_media() {
             self.toast = Some("Connected to voice channel".into());
+        } else if self.voice.supports_screen_share() {
+            self.toast = Some("Joined voice channel (screen share & live viewing active)".into());
+        } else {
+            self.toast = Some("Joined voice channel (live screen viewing active)".into());
         }
     }
 
@@ -382,6 +488,10 @@ impl VibenetApp {
         if self.active_voice_channel_id.take().is_some() {
             self.voice.leave();
             self.voice_streaming = false;
+            for dev in self.active_streams.drain(..) {
+                self.renderer.remove_stream(&dev);
+            }
+            self.stream_hidden = false;
             self.net.send(NetCommand::Send(ClientFrame::VoiceLeave));
         }
     }
@@ -476,7 +586,7 @@ impl VibenetApp {
         let Some(profile) = self.store.active_profile().cloned() else {
             return;
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         {
             if let Some(path) = rfd::FileDialog::new().pick_file() {
                 if let Ok(bytes) = std::fs::read(&path) {
@@ -496,6 +606,11 @@ impl VibenetApp {
                     self.toast = Some("Uploading attachment...".into());
                 }
             }
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = profile;
+            self.toast = Some("File uploads use web or desktop for now".into());
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -530,6 +645,31 @@ impl VibenetApp {
                 LocalAction::StreamChanged(streaming) => {
                     self.voice_streaming = streaming;
                     self.send_voice_state();
+                }
+                LocalAction::SendStreamFrame(jpeg) => {
+                    if self.active_voice_channel_id.is_some() {
+                        self.net.send(NetCommand::SendBinary(jpeg));
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                LocalAction::ImeText(text) => {
+                    let in_composer = self.modal.is_none() && self.composer_focused;
+                    if let Some(inp) = self.active_input_mut() {
+                        inp.insert(&text);
+                        if in_composer {
+                            self.maybe_send_typing();
+                        }
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                LocalAction::ImeBackspace => {
+                    if let Some(inp) = self.active_input_mut() {
+                        inp.backspace();
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                LocalAction::ImeEnter(shift) => {
+                    self.handle_enter_key(shift, ctx);
                 }
                 #[cfg(target_arch = "wasm32")]
                 LocalAction::UploadPickedFile {
@@ -585,6 +725,9 @@ impl VibenetApp {
                     self.status_line = reason;
                     self.voice.leave();
                     self.active_voice_channel_id = None;
+                    for dev in self.active_streams.drain(..) {
+                        self.renderer.remove_stream(&dev);
+                    }
                 }
                 NetEvent::Paired(info) => {
                     self.modal = Some(Modal::Settings {
@@ -598,6 +741,16 @@ impl VibenetApp {
                 }
                 NetEvent::AttachmentDownloaded { id, bytes } => {
                     self.renderer.upload_image(ctx, id, &bytes);
+                }
+                NetEvent::StreamFrame { device_id, jpeg } => {
+                    if self.active_voice_channel_id.is_some()
+                        && self.renderer.update_stream_frame(ctx, &device_id, &jpeg)
+                    {
+                        if !self.active_streams.iter().any(|d| d == &device_id) {
+                            self.active_streams.push(device_id);
+                            self.stream_hidden = false;
+                        }
+                    }
                 }
                 NetEvent::FeedbackSent => {
                     let return_connect = match self.modal.take() {
@@ -674,6 +827,8 @@ impl VibenetApp {
                 let waker_sig = self.waker.clone();
                 let actions_st = self.local_actions.clone();
                 let waker_st = self.waker.clone();
+                let actions_fr = self.local_actions.clone();
+                let waker_fr = self.waker.clone();
                 self.voice.configure(
                     &device_id,
                     &ice_servers,
@@ -693,6 +848,13 @@ impl VibenetApp {
                             .unwrap()
                             .push(LocalAction::StreamChanged(streaming));
                         waker_st.wake();
+                    },
+                    move |jpeg| {
+                        actions_fr
+                            .lock()
+                            .unwrap()
+                            .push(LocalAction::SendStreamFrame(jpeg));
+                        waker_fr.wake();
                     },
                 );
 
@@ -893,6 +1055,22 @@ impl VibenetApp {
                 if let Some(ch_id) = self.active_voice_channel_id.clone() {
                     let peers = self.voice_peers_in(&ch_id);
                     self.voice.sync_peers(&peers);
+                    let live_devs: HashSet<&str> = self
+                        .voice_participants
+                        .iter()
+                        .filter(|p| p.channel_id == ch_id && p.streaming)
+                        .map(|p| p.device_id.as_str())
+                        .collect();
+                    let stale: Vec<String> = self
+                        .active_streams
+                        .iter()
+                        .filter(|d| !live_devs.contains(d.as_str()))
+                        .cloned()
+                        .collect();
+                    for dev in stale {
+                        self.active_streams.retain(|d| d != &dev);
+                        self.renderer.remove_stream(&dev);
+                    }
                 }
             }
             ServerFrame::RtcSignal {
@@ -977,6 +1155,8 @@ impl VibenetApp {
                 *busy = true;
                 let device_label = if cfg!(target_arch = "wasm32") {
                     "web-client".into()
+                } else if cfg!(target_os = "android") {
+                    "android-client".into()
                 } else {
                     "desktop-client".into()
                 };
@@ -1021,6 +1201,8 @@ impl VibenetApp {
                     .map(|p| p.access_token.clone());
                 let target = if cfg!(target_arch = "wasm32") {
                     "web"
+                } else if cfg!(target_os = "android") {
+                    "android"
                 } else {
                     "desktop"
                 };
@@ -1071,13 +1253,27 @@ impl VibenetApp {
                 self.send_voice_state();
             }
             Hit::VoiceShare => {
-                if self.voice.supports_media() {
-                    self.voice.toggle_screen_share();
-                } else {
-                    self.toast = Some("Screen share runs in the WebGPU web client".into());
+                match self.voice.toggle_screen_share() {
+                    Ok(true) => {
+                        if !self.voice.supports_media() {
+                            self.toast = Some("Sharing screen to voice channel".into());
+                        }
+                    }
+                    Ok(false) => {
+                        self.toast = Some("Stopped screen share".into());
+                    }
+                    Err(msg) => {
+                        self.toast = Some(msg);
+                    }
                 }
             }
             Hit::VoiceLeave => self.leave_voice_channel(),
+            Hit::ToggleStreamStage => {
+                self.stream_expanded = !self.stream_expanded;
+            }
+            Hit::CloseStreamStage => {
+                self.stream_hidden = true;
+            }
             Hit::Thread(id) => self.select_thread(id),
             Hit::BackToForum => {
                 self.active_thread_id = None;
@@ -1299,6 +1495,85 @@ impl VibenetApp {
         }
     }
 
+    fn handle_enter_key(&mut self, shift: bool, ctx: &mut Ctx) {
+        if self.modal.is_some() {
+            if let Some(Modal::Feedback { body, .. }) = &mut self.modal {
+                if shift {
+                    body.insert("\n");
+                    return;
+                }
+            }
+            self.submit_modal();
+        } else if self.forum_compose_open && self.active_thread_id.is_none() {
+            if self.forum_focus == 0 {
+                self.forum_focus = 1;
+            } else if shift {
+                self.forum_body.insert("\n");
+            } else {
+                self.activate_hit(Hit::ForumPostSubmit, ctx);
+            }
+        } else if shift {
+            if let Some(inp) = self.active_input_mut() {
+                inp.insert("\n");
+            }
+        } else {
+            self.send_composer_message();
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+    fn focus_input_state(&self) -> Option<(u8, bool)> {
+        let has_stream = self.active_stream_key().is_some();
+        let in_forum_compose = self.forum_compose_open
+            && self.active_thread_id.is_none()
+            && self
+                .active_channel()
+                .is_some_and(|c| c.kind == ChannelKind::Forum);
+        if let Some(modal) = &self.modal {
+            return match modal {
+                Modal::ConnectInvite { focus, .. } => Some((10 + (*focus as u8), false)),
+                Modal::Feedback { .. } => Some((20, true)),
+                Modal::Settings { .. } => None,
+            };
+        }
+        if in_forum_compose {
+            return Some((30 + (self.forum_focus as u8), self.forum_focus != 0));
+        }
+        if self.composer_focused && has_stream {
+            Some((1, true))
+        } else {
+            None
+        }
+    }
+
+    fn request_soft_keyboard(&mut self, hit: &Hit) {
+        let is_text_hit = matches!(
+            hit,
+            Hit::Composer
+                | Hit::ModalField(_)
+                | Hit::ForumPostField(_)
+                | Hit::ReplyMessage(_)
+                | Hit::EditMessage(_)
+        );
+        #[cfg(target_arch = "wasm32")]
+        {
+            if is_text_hit {
+                let multiline = self.focus_input_state().is_some_and(|(_, m)| m);
+                crate::platform::focus_web_ime(multiline);
+            } else {
+                crate::platform::blur_web_ime();
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            if is_text_hit {
+                self.android_keyboard_request = true;
+            }
+        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        let _ = is_text_hit;
+    }
+
     fn paint_icon_button(
         &mut self,
         layer: &mut Layer,
@@ -1481,12 +1756,17 @@ impl VibenetApp {
             if focused {
                 let cx = text_rect.x + if value.is_empty() { 0.0 } else { w } + 1.5;
                 let caret_h = size * 1.15;
-                layer.rect(
-                    Rect::new(cx, inner.y + (inner.height - caret_h) * 0.5, 1.5 * s, caret_h),
-                    color(0x67d4ff),
-                    text_clip,
-                );
+                let caret = Rect::new(cx, inner.y + (inner.height - caret_h) * 0.5, 1.5 * s, caret_h);
+                layer.rect(caret, color(0x67d4ff), text_clip);
+                #[cfg(target_os = "android")]
+                {
+                    self.android_caret_rect = caret;
+                }
             }
+        }
+        #[cfg(target_os = "android")]
+        if focused && multiline {
+            self.android_caret_rect = Rect::new(text_rect.x, inner.y + 9.0 * s, 2.0 * s, size * 1.25);
         }
         self.hit_rects.push((hit, intersect(rect, clip)));
     }
@@ -1501,6 +1781,39 @@ impl ChadApp for VibenetApp {
         match event {
             WindowEvent::CloseRequested => ctx.exit(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::PointerMoved {
+                position,
+                source: PointerSource::Touch { finger_id, .. },
+                ..
+            } => {
+                let pos = Vec2::new(position.x as f32, position.y as f32);
+                self.cursor = pos;
+                let fid = finger_id.into_raw();
+                if let Some(t) = &mut self.touch {
+                    if t.finger_id == fid {
+                        let scale = ctx.scale_factor() as f32;
+                        let dx = pos.x - t.start.x;
+                        let dy_total = pos.y - t.start.y;
+                        if !t.scrolling && (dx * dx + dy_total * dy_total).sqrt() > 8.0 * scale {
+                            t.scrolling = true;
+                            self.controls.press(None);
+                        }
+                        if t.scrolling {
+                            let step = pos.y - t.last.y;
+                            if t.in_sidebar {
+                                self.sidebar_scroll = (self.sidebar_scroll - step).max(0.0);
+                            } else {
+                                self.scroll_y = (self.scroll_y - step).max(0.0);
+                                if step > 0.0 {
+                                    self.stick_to_bottom = false;
+                                }
+                            }
+                            ctx.request_redraw();
+                        }
+                        t.last = pos;
+                    }
+                }
+            }
             WindowEvent::PointerMoved { position, .. } => {
                 self.cursor = Vec2::new(position.x as f32, position.y as f32);
                 let hit = hit_test(&self.hit_rects, self.cursor);
@@ -1516,9 +1829,72 @@ impl ChadApp for VibenetApp {
             WindowEvent::PointerButton {
                 state: ElementState::Pressed,
                 position,
+                button: ButtonSource::Touch { finger_id, .. },
+                ..
+            } => {
+                let pos = Vec2::new(position.x as f32, position.y as f32);
+                self.cursor = pos;
+                let scale = ctx.scale_factor() as f32;
+                let show_rail = !cfg!(any(target_arch = "wasm32", target_os = "android"));
+                let layout = Layout::compute(
+                    self.viewport_rect(ctx),
+                    scale,
+                    show_rail,
+                    self.sidebar_open,
+                    68.0 * scale,
+                );
+                let in_sidebar = layout.sidebar.width > 0.0 && contains(layout.sidebar, pos);
+                self.touch = Some(TouchDrag {
+                    finger_id: finger_id.into_raw(),
+                    start: pos,
+                    last: pos,
+                    scrolling: false,
+                    in_sidebar,
+                });
+                let hit = hit_test(&self.hit_rects, pos);
+                self.controls.move_pointer(hit.clone());
+                self.controls.press(hit);
+                ctx.request_redraw();
+            }
+            WindowEvent::PointerButton {
+                state: ElementState::Released,
+                position,
+                button: ButtonSource::Touch { finger_id, .. },
+                ..
+            } => {
+                let pos = Vec2::new(position.x as f32, position.y as f32);
+                self.cursor = pos;
+                let fid = finger_id.into_raw();
+                let was_scrolling = self
+                    .touch
+                    .take()
+                    .is_some_and(|t| t.finger_id == fid && t.scrolling);
+                if !was_scrolling {
+                    let hit = hit_test(&self.hit_rects, pos);
+                    if let Some(activated) = self.controls.release(hit) {
+                        self.activate_hit(activated.clone(), ctx);
+                        self.request_soft_keyboard(&activated);
+                    } else {
+                        #[cfg(target_arch = "wasm32")]
+                        crate::platform::blur_web_ime();
+                        #[cfg(target_os = "android")]
+                        ctx.hide_keyboard();
+                        ctx.request_redraw();
+                    }
+                } else {
+                    self.controls.press(None);
+                    ctx.request_redraw();
+                }
+                self.controls.move_pointer(None);
+            }
+            WindowEvent::PointerButton {
+                state: ElementState::Pressed,
+                position,
                 button: ButtonSource::Mouse(MouseButton::Left),
                 ..
             } => {
+                #[cfg(target_arch = "wasm32")]
+                crate::platform::blur_web_ime();
                 self.cursor = Vec2::new(position.x as f32, position.y as f32);
                 let hit = hit_test(&self.hit_rects, self.cursor);
                 self.controls.press(hit);
@@ -1545,9 +1921,14 @@ impl ChadApp for VibenetApp {
                     _ => 0.0,
                 };
                 let scale = ctx.scale_factor() as f32;
-                let show_rail = !cfg!(target_arch = "wasm32");
-                let layout =
-                    Layout::compute(ctx.size(), scale, show_rail, self.sidebar_open, 68.0 * scale);
+                let show_rail = !cfg!(any(target_arch = "wasm32", target_os = "android"));
+                let layout = Layout::compute(
+                    self.viewport_rect(ctx),
+                    scale,
+                    show_rail,
+                    self.sidebar_open,
+                    68.0 * scale,
+                );
                 if contains(layout.sidebar, self.cursor) {
                     self.sidebar_scroll = (self.sidebar_scroll - dy).max(0.0);
                 } else if contains(layout.body, self.cursor) {
@@ -1648,30 +2029,7 @@ impl ChadApp for VibenetApp {
 
                 match &event.logical_key {
                     Key::Named(NamedKey::Enter) => {
-                        if self.modal.is_some() {
-                            if let Some(Modal::Feedback { body, .. }) = &mut self.modal {
-                                if shift {
-                                    body.insert("\n");
-                                    ctx.request_redraw();
-                                    return;
-                                }
-                            }
-                            self.submit_modal();
-                        } else if self.forum_compose_open && self.active_thread_id.is_none() {
-                            if self.forum_focus == 0 {
-                                self.forum_focus = 1;
-                            } else if shift {
-                                self.forum_body.insert("\n");
-                            } else {
-                                self.activate_hit(Hit::ForumPostSubmit, ctx);
-                            }
-                        } else if shift {
-                            if let Some(inp) = self.active_input_mut() {
-                                inp.insert("\n");
-                            }
-                        } else {
-                            self.send_composer_message();
-                        }
+                        self.handle_enter_key(shift, ctx);
                         ctx.request_redraw();
                     }
                     Key::Named(NamedKey::Backspace) => {
@@ -1738,7 +2096,7 @@ impl ChadApp for VibenetApp {
         self.typing_until.retain(|_, exp| *exp > now);
 
         let scale = ctx.scale_factor() as f32;
-        let show_rail = !cfg!(target_arch = "wasm32");
+        let show_rail = !cfg!(any(target_arch = "wasm32", target_os = "android"));
         let lines = self.composer.text.lines().count().max(1).min(5) as f32;
         let pending_h = if self.pending_attachments.is_empty() {
             0.0
@@ -1771,7 +2129,13 @@ impl ChadApp for VibenetApp {
         } else {
             0.0
         };
-        let layout = Layout::compute(ctx.size(), scale, show_rail, self.sidebar_open, composer_h);
+        let layout = Layout::compute(
+            self.viewport_rect(ctx),
+            scale,
+            show_rail,
+            self.sidebar_open,
+            composer_h,
+        );
         let s = layout.scale;
 
         let mut layer = Layer::default();
@@ -1779,7 +2143,7 @@ impl ChadApp for VibenetApp {
         // 1. Server rail (native multi-server)
         if layout.rail.width > 0.0 {
             layer.rect(layout.rail, color(0x0b0e14), layout.screen);
-            let mut y = 12.0 * s;
+            let mut y = layout.rail.y + 12.0 * s;
             for (idx, prof) in self.store.profiles.iter().enumerate() {
                 let rect = Rect::new(layout.rail.x + 8.0 * s, y, 38.0 * s, 38.0 * s);
                 let active = idx == self.store.active;
@@ -1835,7 +2199,7 @@ impl ChadApp for VibenetApp {
             layer.rect(
                 Rect::new(
                     layout.rail.x + layout.rail.width - 1.0,
-                    0.0,
+                    layout.rail.y,
                     1.0,
                     layout.rail.height,
                 ),
@@ -1846,7 +2210,7 @@ impl ChadApp for VibenetApp {
 
         // 2. Main pane background + header
         layer.rect(
-            Rect::new(layout.header.x, 0.0, layout.header.width, layout.screen.height),
+            Rect::new(layout.header.x, layout.screen.y, layout.header.width, layout.screen.height),
             color(0x161c26),
             layout.screen,
         );
@@ -1970,7 +2334,7 @@ impl ChadApp for VibenetApp {
         if show_web_download {
             let dl_h = 28.0 * s;
             let dl_w = 96.0 * s;
-            let dl_x = layout.screen.width - fb_d - 22.0 * s - dl_w;
+            let dl_x = layout.screen.x + layout.screen.width - fb_d - 22.0 * s - dl_w;
             let dl_rect = Rect::new(
                 dl_x,
                 layout.header.y + (layout.header.height - dl_h) * 0.5,
@@ -2000,8 +2364,117 @@ impl ChadApp for VibenetApp {
             self.hit_rects.push((Hit::OpenReleases, dl_rect));
         }
 
-        // 3. Body: Forum feed (Discord-style inline New Post composer + thread cards) OR Chat bubbles
-        let body = layout.body;
+        // 3. Body: Optional GPU Live Stream Stage (works on Web, Desktop, Android) + Forum feed OR Chat bubbles
+        let mut body = layout.body;
+        if self.active_voice_channel_id.is_some()
+            && !self.active_streams.is_empty()
+            && !self.stream_hidden
+        {
+            let stage_h = if self.stream_expanded {
+                (body.height * 0.72).max(160.0 * s)
+            } else {
+                (body.height * 0.44).clamp(170.0 * s, 360.0 * s)
+            }
+            .min((body.height - 60.0 * s).max(120.0 * s));
+            let stage = Rect::new(body.x, body.y, body.width, stage_h);
+            body = Rect::new(
+                body.x,
+                body.y + stage_h,
+                body.width,
+                (body.height - stage_h).max(1.0),
+            );
+
+            layer.rect(stage, color(0x0c1017), layout.screen);
+            layer.rect(
+                Rect::new(stage.x, stage.y + stage.height - 1.0, stage.width, 1.0),
+                color(0x26354a),
+                layout.screen,
+            );
+            let bar_h = 34.0 * s;
+            let bar = Rect::new(stage.x, stage.y, stage.width, bar_h);
+            let dev_id = self.active_streams[0].clone();
+            let streamer = self
+                .voice_participants
+                .iter()
+                .find(|p| p.device_id == dev_id)
+                .and_then(|p| self.members.get(&p.member_id))
+                .map(|m| m.handle.clone())
+                .unwrap_or_else(|| "screen".into());
+            let badge = Rect::new(bar.x + 12.0 * s, bar.y + 8.0 * s, 38.0 * s, 18.0 * s);
+            layer.rounded(badge, [5.0 * s; 4], color(0xc93b4b), stage);
+            self.renderer.centered_label(
+                &mut layer,
+                "LIVE",
+                badge,
+                10.0 * s,
+                color(0xffffff),
+                true,
+                true,
+                stage,
+            );
+            self.renderer.centered_label(
+                &mut layer,
+                &format!("@{streamer}'s screen"),
+                Rect::new(bar.x + 58.0 * s, bar.y, (bar.width - 140.0 * s).max(40.0), bar.height),
+                12.5 * s,
+                color(0xdbe8f8),
+                true,
+                false,
+                stage,
+            );
+            let btn_sz = 24.0 * s;
+            let close_r = Rect::new(
+                bar.x + bar.width - btn_sz - 10.0 * s,
+                bar.y + (bar.height - btn_sz) * 0.5,
+                btn_sz,
+                btn_sz,
+            );
+            let exp_r = Rect::new(close_r.x - btn_sz - 6.0 * s, close_r.y, btn_sz, btn_sz);
+            self.paint_icon_button(
+                &mut layer,
+                Hit::ToggleStreamStage,
+                exp_r,
+                Icon::Expand,
+                14.0 * s,
+                true,
+                self.stream_expanded,
+                false,
+                false,
+                stage,
+            );
+            self.paint_icon_button(
+                &mut layer,
+                Hit::CloseStreamStage,
+                close_r,
+                Icon::Close,
+                14.0 * s,
+                true,
+                false,
+                false,
+                false,
+                stage,
+            );
+
+            let vid_area = Rect::new(
+                stage.x + 12.0 * s,
+                stage.y + bar_h + 2.0 * s,
+                (stage.width - 24.0 * s).max(16.0),
+                (stage.height - bar_h - 12.0 * s).max(16.0),
+            );
+            let img_key = format!("stream:{dev_id}");
+            if let Some((iw, ih)) = self.renderer.image_size(&img_key) {
+                let fit = (vid_area.width / iw as f32).min(vid_area.height / ih as f32);
+                let dw = (iw as f32 * fit).max(1.0);
+                let dh = (ih as f32 * fit).max(1.0);
+                let dst = Rect::new(
+                    vid_area.x + (vid_area.width - dw) * 0.5,
+                    vid_area.y + (vid_area.height - dh) * 0.5,
+                    dw,
+                    dh,
+                );
+                layer.image(img_key, dst, stage);
+            }
+        }
         let show_forum_list = active_ch
             .as_ref()
             .is_some_and(|c| c.kind == ChannelKind::Forum)
@@ -3352,8 +3825,8 @@ impl ChadApp for VibenetApp {
                 _ => 320.0 * s,
             };
             let card = Rect::new(
-                (layout.screen.width - cw) * 0.5,
-                (layout.screen.height - ch) * 0.5,
+                layout.screen.x + (layout.screen.width - cw) * 0.5,
+                layout.screen.y + (layout.screen.height - ch) * 0.5,
                 cw,
                 ch,
             );
@@ -3746,8 +4219,8 @@ impl ChadApp for VibenetApp {
         if !matches!(self.modal, Some(Modal::Feedback { .. })) {
             layer.above();
             let fb_rect = Rect::new(
-                layout.screen.width - fb_d - 12.0 * s,
-                (layout.header.height - fb_d) * 0.5,
+                layout.screen.x + layout.screen.width - fb_d - 12.0 * s,
+                layout.header.y + (layout.header.height - fb_d) * 0.5,
                 fb_d,
                 fb_d,
             );
@@ -3785,7 +4258,178 @@ impl ChadApp for VibenetApp {
         }
 
         self.renderer.submit(ctx, view, color(0x11151c), &layer);
+
+        #[cfg(target_os = "android")]
+        {
+            if let Some((focus_key, multiline)) = self.focus_input_state() {
+                if self.android_last_focus_key != focus_key {
+                    self.android_last_focus_key = focus_key;
+                    self.android_input_id = self.android_input_id.wrapping_add(1).max(1);
+                    self.android_input_revision = self.android_input_revision.wrapping_add(1).max(1);
+                }
+                let caret = self.android_caret_rect;
+                let _ = ctx.set_text_input(TextInputConfig {
+                    id: self.android_input_id,
+                    revision: self.android_input_revision,
+                    caret_rect: PhysicalRect::new(caret.x, caret.y, caret.width, caret.height),
+                    options: TextInputOptions {
+                        multiline,
+                        secure: false,
+                    },
+                });
+                if std::mem::take(&mut self.android_keyboard_request) {
+                    let _ = ctx.show_keyboard();
+                }
+            } else {
+                self.android_last_focus_key = 0;
+                self.android_keyboard_request = false;
+                let _ = ctx.clear_text_input();
+            }
+        }
     }
+
+    #[cfg(target_os = "android")]
+    fn viewport_changed(&mut self, ctx: &mut Ctx, _viewport: MobileViewport) {
+        ctx.request_redraw();
+    }
+
+    #[cfg(target_os = "android")]
+    fn text_input_request(
+        &mut self,
+        ctx: &mut Ctx,
+        session_id: TextInputSessionId,
+        request: TextInputRequest,
+    ) -> TextInputResponse {
+        if session_id.into_raw() != self.android_input_id {
+            return match request {
+                TextInputRequest::Apply(_) => {
+                    TextInputResponse::Applied(TextInputApplyResult::StaleSession)
+                }
+                _ => TextInputResponse::Unsupported,
+            };
+        }
+        let in_composer = self.modal.is_none() && self.composer_focused;
+        let Some(field) = self.active_input_mut() else {
+            return TextInputResponse::Unsupported;
+        };
+        let Some(current) = android_string_state(&field.text, field.cursor) else {
+            return TextInputResponse::Unsupported;
+        };
+        match request {
+            TextInputRequest::State => TextInputResponse::State(current),
+            TextInputRequest::Read { range } => android_string_read(&field.text, range, current)
+                .map(TextInputResponse::Text)
+                .unwrap_or(TextInputResponse::Unsupported),
+            TextInputRequest::Apply(TextInputEdit {
+                replacement,
+                selection,
+                ..
+            }) => {
+                let mut next = field.text.clone();
+                if let Some(rep) = replacement {
+                    let Some(start) = android_utf16_to_byte(&next, rep.range.start) else {
+                        return TextInputResponse::Applied(TextInputApplyResult::Rejected(current));
+                    };
+                    let Some(end) = android_utf16_to_byte(&next, rep.range.end) else {
+                        return TextInputResponse::Applied(TextInputApplyResult::Rejected(current));
+                    };
+                    let filtered: String = if field.multiline {
+                        rep.text
+                            .chars()
+                            .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+                            .collect()
+                    } else {
+                        rep.text.chars().filter(|c| !c.is_control()).collect()
+                    };
+                    next.replace_range(start..end, &filtered);
+                }
+                let next_focus = android_utf16_to_byte(&next, selection.focus).unwrap_or(next.len());
+                field.text = next;
+                field.cursor = next_focus;
+                let state = android_string_state(&field.text, field.cursor).unwrap_or(current);
+                self.android_input_revision = self.android_input_revision.wrapping_add(1).max(1);
+                if in_composer {
+                    self.maybe_send_typing();
+                }
+                ctx.request_redraw();
+                TextInputResponse::Applied(TextInputApplyResult::Applied(state))
+            }
+            TextInputRequest::RectForRange { .. } => TextInputResponse::Rect(None),
+            TextInputRequest::IndexForPoint { .. } => TextInputResponse::Index(None),
+            _ => TextInputResponse::Unsupported,
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_byte_to_utf16(text: &str, byte: usize) -> Option<usize> {
+    if byte > text.len() || !text.is_char_boundary(byte) {
+        return None;
+    }
+    Some(text[..byte].encode_utf16().count())
+}
+
+#[cfg(target_os = "android")]
+fn android_utf16_to_byte(text: &str, index: usize) -> Option<usize> {
+    let mut units = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if units == index {
+            return Some(byte);
+        }
+        units += ch.len_utf16();
+        if units > index {
+            return None;
+        }
+    }
+    (units == index).then_some(text.len())
+}
+
+#[cfg(target_os = "android")]
+fn android_string_state(text: &str, cursor: usize) -> Option<PlatformTextInputState> {
+    let pos = android_byte_to_utf16(text, cursor.min(text.len()))?;
+    Some(PlatformTextInputState {
+        text_len: text.encode_utf16().count(),
+        selection: TextSelection::new(pos, pos),
+        composition: None,
+    })
+}
+
+#[cfg(target_os = "android")]
+fn android_string_read(
+    text: &str,
+    range: std::ops::Range<usize>,
+    state: PlatformTextInputState,
+) -> Option<TextSnapshot> {
+    let total = text.encode_utf16().count();
+    if range.start > range.end || range.end > total {
+        return None;
+    }
+    let mut start_u16 = 0;
+    let mut start_b = 0;
+    let mut end_u16 = total;
+    let mut end_b = text.len();
+    let mut units = 0;
+    for (byte, ch) in text.char_indices() {
+        let next = units + ch.len_utf16();
+        if units <= range.start && range.start < next {
+            start_u16 = units;
+            start_b = byte;
+        }
+        if units < range.end && range.end <= next {
+            end_u16 = next;
+            end_b = byte + ch.len_utf8();
+        }
+        units = next;
+    }
+    if range.start == total {
+        start_u16 = total;
+        start_b = text.len();
+    }
+    Some(TextSnapshot {
+        range: start_u16..end_u16,
+        text: text[start_b..end_b].to_string(),
+        state,
+    })
 }
 
 fn fmt_ts(unix: i64) -> String {
@@ -3796,7 +4440,7 @@ fn fmt_ts(unix: i64) -> String {
         .unwrap_or_default()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn guess_mime(filename: &str) -> &'static str {
     match filename
         .rsplit('.')

@@ -25,6 +25,8 @@ pub enum Icon {
     Trash,
     Back,
     Menu,
+    Expand,
+    Close,
 }
 
 impl Icon {
@@ -307,6 +309,26 @@ impl Icon {
                 p.line_to(19.5, 12.0);
                 p.move_to(4.5, 17.0);
                 p.line_to(19.5, 17.0);
+                stroke_into(&mut pixmap, p, &paint, &stroke, transform);
+            }
+            Self::Expand => {
+                p.move_to(14.5, 4.5);
+                p.line_to(19.5, 4.5);
+                p.line_to(19.5, 9.5);
+                p.move_to(19.5, 4.5);
+                p.line_to(13.5, 10.5);
+                p.move_to(9.5, 19.5);
+                p.line_to(4.5, 19.5);
+                p.line_to(4.5, 14.5);
+                p.move_to(4.5, 19.5);
+                p.line_to(10.5, 13.5);
+                stroke_into(&mut pixmap, p, &paint, &thin_stroke, transform);
+            }
+            Self::Close => {
+                p.move_to(6.0, 6.0);
+                p.line_to(18.0, 18.0);
+                p.move_to(18.0, 6.0);
+                p.line_to(6.0, 18.0);
                 stroke_into(&mut pixmap, p, &paint, &stroke, transform);
             }
         }

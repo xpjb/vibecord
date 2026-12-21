@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+[[ $# == 0 ]] || { echo "Usage: $0" >&2; exit 2; }
+
+sdk=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/android-sdk}}
+ndk=${ANDROID_NDK_HOME:-$sdk/ndk/27.2.12479018}
+tools=${ANDROID_BUILD_TOOLS:-$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)}
+platform=${ANDROID_PLATFORM:-$(find "$sdk/platforms" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)}
+llvm=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin
+abi=${ANDROID_ABI:-arm64-v8a}
+case "$abi" in
+    arm64-v8a) triple=aarch64-linux-android; clang=aarch64-linux-android30-clang; suffix=arm64 ;;
+    x86_64) triple=x86_64-linux-android; clang=x86_64-linux-android30-clang; suffix=x86_64 ;;
+    *) echo "Unsupported ABI: $abi" >&2; exit 1 ;;
+esac
+
+jar=$platform/android.jar
+target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+out=$target/android/$abi
+apk=$root/dist/Ripcord-$suffix.apk
+keystore=${ANDROID_KEYSTORE:-$HOME/.android/debug.keystore}
+for tool in "$llvm/$clang" "$llvm/llvm-ar" "$llvm/llvm-strip" "$tools/aapt2" "$tools/d8" "$tools/zipalign" "$tools/apksigner"; do
+    test -x "$tool" || { echo "Missing Android build tool: $tool" >&2; exit 1; }
+done
+test -f "$jar" || { echo "Missing Android platform jar: $jar" >&2; exit 1; }
+if ! test -f "$keystore"; then
+    mkdir -p "$(dirname "$keystore")"
+    keytool -genkeypair -keystore "$keystore" -storepass android -alias androiddebugkey \
+        -keypass android -dname 'CN=Android Debug,O=Android,C=US' -keyalg RSA \
+        -keysize 2048 -validity 10000 >/dev/null
+fi
+
+triple_env=${triple//-/_}
+export "CC_${triple_env}=$llvm/$clang"
+export "AR_${triple_env}=$llvm/llvm-ar"
+
+cargo build --release -p vibenet-client --lib --target "$triple" \
+    --config "target.$triple.linker=\"$llvm/$clang\"" \
+    --config "target.$triple.rustflags=[\"-C\", \"link-arg=-Wl,-z,max-page-size=16384\", \"-C\", \"link-arg=-Wl,-z,common-page-size=16384\"]"
+
+chad=$(cargo metadata --format-version 1 | python3 -c '
+import json,sys
+packages=json.load(sys.stdin)["packages"]
+print(next(p["manifest_path"] for p in packages if p["name"] == "chad").rsplit("/",1)[0])
+')
+java_dir=$chad/android/java
+test -d "$java_dir" || { echo "Chad Android Java sources not found: $java_dir" >&2; exit 1; }
+mapfile -t java_sources < <(find "$java_dir" -name '*.java' | sort)
+((${#java_sources[@]} > 0)) || { echo "No Chad Android Java sources found" >&2; exit 1; }
+
+rm -rf "$out"
+mkdir -p "$out/classes" "$out/dex" "$root/dist"
+cp "$target/$triple/release/libvibenet_client.so" "$out/libvibenet_client.so"
+"$llvm/llvm-strip" --strip-unneeded "$out/libvibenet_client.so"
+javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -classpath "$jar" \
+    -d "$out/classes" "${java_sources[@]}"
+mapfile -t classes < <(find "$out/classes" -name '*.class' | sort)
+"$tools/d8" --release --min-api 30 --lib "$jar" --output "$out/dex" "${classes[@]}"
+"$tools/aapt2" compile --dir "$root/android/res" -o "$out/resources.zip"
+"$tools/aapt2" link -I "$jar" --manifest "$root/android/AndroidManifest.xml" \
+    -o "$out/unsigned.apk" "$out/resources.zip"
+python3 - "$out/unsigned.apk" "$out/libvibenet_client.so" "$abi" "$out/dex/classes.dex" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'a', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as apk:
+    apk.write(sys.argv[2], 'lib/' + sys.argv[3] + '/libvibenet_client.so')
+    apk.write(sys.argv[4], 'classes.dex')
+PY
+"$tools/zipalign" -f -P 16 4 "$out/unsigned.apk" "$out/aligned.apk"
+"$tools/apksigner" sign --ks "$keystore" --ks-key-alias androiddebugkey \
+    --ks-pass pass:android --key-pass pass:android --out "$apk" "$out/aligned.apk"
+"$tools/apksigner" verify --verbose "$apk" >/dev/null
+"$tools/zipalign" -c -P 16 4 "$apk"
+chmod 644 "$apk"
+ls -lh "$apk"

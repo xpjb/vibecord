@@ -1,5 +1,7 @@
 /target
 /web-dist
+/dist
+/assets
 *.db
 *.db-wal
 *.db-shm

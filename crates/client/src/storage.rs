@@ -46,10 +46,24 @@ impl ClientStore {
 mod imp {
     use super::ClientStore;
     use std::{env, fs, path::PathBuf};
+    #[cfg(target_os = "android")]
+    use std::sync::OnceLock;
+
+    #[cfg(target_os = "android")]
+    static ANDROID_FILES_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+    #[cfg(target_os = "android")]
+    pub fn set_android_files_dir(dir: PathBuf) {
+        let _ = ANDROID_FILES_DIR.set(dir);
+    }
 
     fn config_path() -> PathBuf {
         if let Ok(path) = env::var("VIBENET_CONFIG") {
             return PathBuf::from(path);
+        }
+        #[cfg(target_os = "android")]
+        if let Some(dir) = ANDROID_FILES_DIR.get() {
+            return dir.join("profiles.json");
         }
         let base = env::var("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -88,13 +102,23 @@ mod imp {
     }
 
     pub fn copy_to_clipboard(text: &str) {
+        #[cfg(not(target_os = "android"))]
         if let Ok(mut cb) = arboard::Clipboard::new() {
             let _ = cb.set_text(text.to_owned());
         }
+        #[cfg(target_os = "android")]
+        let _ = text;
     }
 
     pub fn read_from_clipboard() -> Option<String> {
-        arboard::Clipboard::new().ok()?.get_text().ok()
+        #[cfg(not(target_os = "android"))]
+        {
+            arboard::Clipboard::new().ok()?.get_text().ok()
+        }
+        #[cfg(target_os = "android")]
+        {
+            None
+        }
     }
 }
 
@@ -167,3 +191,5 @@ mod imp {
 }
 
 pub use imp::{copy_to_clipboard, initial_web_invite, initial_web_origin, read_from_clipboard};
+#[cfg(target_os = "android")]
+pub use imp::set_android_files_dir;

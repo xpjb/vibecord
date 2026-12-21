@@ -396,6 +396,40 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         other => panic!("expected RtcSignal, got {other:?}"),
     }
 
+    // 5b. Binary screen-share frame relay between voice channel participants.
+    sink_b
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::VoiceJoin {
+                channel_id: voice_id.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut stream_a).await;
+    let _ = recv_frame(&mut stream_b).await;
+
+    let fake_jpeg = b"\xff\xd8\xff\xe0SCREENFRAME\xff\xd9".to_vec();
+    sink_a
+        .send(WsMessage::Binary(fake_jpeg.clone().into()))
+        .await
+        .unwrap();
+    let relayed = loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), stream_b.next())
+            .await
+            .expect("binary relay timeout")
+            .expect("ws ended")
+            .expect("ws err");
+        if let WsMessage::Binary(bytes) = msg {
+            break bytes;
+        }
+    };
+    assert_eq!(relayed[0], 0x01);
+    let id_len = u16::from_be_bytes([relayed[1], relayed[2]]) as usize;
+    assert_eq!(&relayed[3..3 + id_len], alice.device_id.as_bytes());
+    assert_eq!(&relayed[3 + id_len..], fake_jpeg.as_slice());
+
     // 6. Forum thread creation by user + reply by bot.
     sink_a
         .send(WsMessage::Text(
