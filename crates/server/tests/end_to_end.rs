@@ -480,6 +480,30 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     assert_eq!(alice_phone.member.id, alice.member.id);
     assert_ne!(alice_phone.device_id, alice.device_id);
 
+    // 7b. Feedback endpoint stores entry in SQLite + feedback.log + Tailnet admin API.
+    let fb_resp = http
+        .post(format!("{pub_url}/api/feedback"))
+        .bearer_auth(&alice.access_token)
+        .json(&vibenet_proto::SubmitFeedbackRequest {
+            body: "Send button looks way cleaner now!".into(),
+            context: Some("web · #general".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fb_resp.status(), reqwest::StatusCode::CREATED);
+    let fb_list: Vec<vibenet_proto::FeedbackEntry> = http
+        .get(format!("{adm_url}/admin/api/feedback"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fb_list.len(), 1);
+    assert_eq!(fb_list[0].handle, "alice");
+    assert!(fb_list[0].body.contains("Send button"));
+
     // 8. Admin status & member revocation disconnects active sessions and blocks reconnect.
     let status: AdminStatus = http
         .get(format!("{adm_url}/admin/api/status"))

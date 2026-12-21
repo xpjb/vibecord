@@ -15,13 +15,15 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::fs;
 use vibenet_proto::{
     ClientFrame, ErrorResponse, Member, MemberKind, PairDeviceRequest, PairDeviceResponse,
-    RedeemInviteRequest, RedeemInviteResponse, ServerFrame, ServerInfo, UploadAttachmentResponse,
+    RedeemInviteRequest, RedeemInviteResponse, ServerFrame, ServerInfo, SubmitFeedbackRequest,
+    UploadAttachmentResponse,
 };
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/ws", get(ws_upgrade))
         .route("/api/info", get(server_info))
+        .route("/api/feedback", post(submit_feedback))
         .route("/api/invites/redeem", post(redeem_invite))
         .route("/api/devices/pair", post(pair_device))
         .route(
@@ -45,6 +47,26 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
         server_name: state.server_name.clone(),
         public_url: state.public_url.clone(),
     })
+}
+
+async fn submit_feedback(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SubmitFeedbackRequest>,
+) -> Response {
+    let member = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|tok| state.store.authenticate_token(tok).ok())
+        .map(|(m, _)| m);
+    match state
+        .store
+        .save_feedback(member.as_ref(), &req.body, req.context.as_deref())
+    {
+        Ok(entry) => (StatusCode::CREATED, Json(entry)).into_response(),
+        Err(err) => error_response(err),
+    }
 }
 
 fn bearer_auth(state: &AppState, headers: &HeaderMap) -> Result<(Member, String), Response> {

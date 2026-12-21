@@ -16,6 +16,7 @@ pub enum Hit {
     BackToForum,
     PairDevice,
     OpenReleases,
+    FeedbackButton,
     MessageBubble(String),
     ReplyMessage(String),
     EditMessage(String),

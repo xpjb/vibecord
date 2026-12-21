@@ -33,6 +33,12 @@ pub enum NetCommand {
         token: String,
         attachment_id: String,
     },
+    SubmitFeedback {
+        server_url: String,
+        token: Option<String>,
+        body: String,
+        context: String,
+    },
 }
 
 #[derive(Debug)]
@@ -50,6 +56,7 @@ pub enum NetEvent {
         id: String,
         bytes: Vec<u8>,
     },
+    FeedbackSent,
     Error(String),
 }
 
@@ -84,8 +91,9 @@ mod imp {
     use tokio::sync::mpsc as async_mpsc;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
     use vibenet_proto::{
-        ClientFrame, ErrorResponse, PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest,
-        RedeemInviteResponse, ServerFrame, UploadAttachmentResponse,
+        ClientFrame, ErrorResponse, FeedbackEntry, PairDeviceRequest, PairDeviceResponse,
+        RedeemInviteRequest, RedeemInviteResponse, ServerFrame, SubmitFeedbackRequest,
+        UploadAttachmentResponse,
     };
 
     pub struct NetClient {
@@ -372,6 +380,44 @@ mod imp {
                                         }
                                     });
                                 }
+                                NetCommand::SubmitFeedback {
+                                    server_url,
+                                    token,
+                                    body,
+                                    context,
+                                } => {
+                                    let http = http.clone();
+                                    let ev_tx = ev_tx.clone();
+                                    let waker = waker.clone();
+                                    tokio::spawn(async move {
+                                        let url = http_url_for(&server_url, "/api/feedback");
+                                        let mut req = http.post(&url).json(&SubmitFeedbackRequest {
+                                            body,
+                                            context: Some(context),
+                                        });
+                                        if let Some(tok) = token {
+                                            req = req.bearer_auth(tok);
+                                        }
+                                        match req.send().await {
+                                            Ok(resp) if resp.status().is_success() => {
+                                                let _ = resp.json::<FeedbackEntry>().await;
+                                                let _ = ev_tx.send(NetEvent::FeedbackSent);
+                                            }
+                                            Ok(resp) => {
+                                                let msg = resp
+                                                    .json::<ErrorResponse>()
+                                                    .await
+                                                    .map(|e| e.message)
+                                                    .unwrap_or_else(|_| "feedback failed".into());
+                                                let _ = ev_tx.send(NetEvent::Error(msg));
+                                            }
+                                            Err(err) => {
+                                                let _ = ev_tx.send(NetEvent::Error(err.to_string()));
+                                            }
+                                        }
+                                        waker.wake();
+                                    });
+                                }
                             }
                         }
                     });
@@ -401,8 +447,9 @@ mod imp {
     use chad::Waker;
     use std::{cell::RefCell, rc::Rc};
     use vibenet_proto::{
-        ClientFrame, ErrorResponse, PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest,
-        RedeemInviteResponse, ServerFrame, UploadAttachmentResponse,
+        ClientFrame, ErrorResponse, FeedbackEntry, PairDeviceRequest, PairDeviceResponse,
+        RedeemInviteRequest, RedeemInviteResponse, ServerFrame, SubmitFeedbackRequest,
+        UploadAttachmentResponse,
     };
     use wasm_bindgen::{JsCast, JsValue, closure::Closure};
     use wasm_bindgen_futures::JsFuture;
@@ -584,6 +631,35 @@ mod imp {
                             });
                             waker.wake();
                         }
+                    });
+                }
+                NetCommand::SubmitFeedback {
+                    server_url,
+                    token,
+                    body,
+                    context,
+                } => {
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let url = http_url_for(&server_url, "/api/feedback");
+                        let body_json = serde_json::to_string(&SubmitFeedbackRequest {
+                            body,
+                            context: Some(context),
+                        })
+                        .unwrap();
+                        match fetch_json::<FeedbackEntry>(
+                            &url,
+                            "POST",
+                            token.as_deref(),
+                            Some(body_json),
+                        )
+                        .await
+                        {
+                            Ok(_) => events.borrow_mut().push(NetEvent::FeedbackSent),
+                            Err(err) => events.borrow_mut().push(NetEvent::Error(err)),
+                        }
+                        waker.wake();
                     });
                 }
             }

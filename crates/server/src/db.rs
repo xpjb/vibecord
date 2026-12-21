@@ -9,7 +9,8 @@ use std::{
 use uuid::Uuid;
 use vibenet_proto::{
     AdminDeviceSummary, AdminInviteSummary, AdminMemberSummary, Attachment, Channel, ChannelKind,
-    Member, MemberKind, Message, ReactionGroup, Thread, normalize_channel_name, normalize_handle,
+    FeedbackEntry, Member, MemberKind, Message, ReactionGroup, Thread, normalize_channel_name,
+    normalize_handle,
 };
 
 #[derive(Debug)]
@@ -62,6 +63,7 @@ pub struct StatusCounts {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    data_dir: PathBuf,
     blob_dir: PathBuf,
 }
 
@@ -156,6 +158,14 @@ impl Store {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_attachments_msg ON attachments(message_id);
+            CREATE TABLE IF NOT EXISTS feedback (
+                id TEXT PRIMARY KEY,
+                member_id TEXT REFERENCES members(id) ON DELETE SET NULL,
+                handle TEXT NOT NULL,
+                body TEXT NOT NULL,
+                context TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
             ",
         )?;
 
@@ -184,6 +194,7 @@ impl Store {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            data_dir: data_dir.to_path_buf(),
             blob_dir,
         })
     }
@@ -1212,6 +1223,89 @@ impl Store {
             total_messages,
             blob_bytes,
         })
+    }
+
+    pub fn save_feedback(
+        &self,
+        member: Option<&Member>,
+        body: &str,
+        context: Option<&str>,
+    ) -> Result<FeedbackEntry, StoreError> {
+        let body = body.trim();
+        if body.is_empty() {
+            return Err(StoreError::BadRequest("empty_feedback", "feedback cannot be empty".into()));
+        }
+        if body.len() > 4096 {
+            return Err(StoreError::BadRequest("feedback_too_long", "feedback exceeds 4 KiB".into()));
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+        let member_id = member.map(|m| m.id.clone());
+        let handle = member
+            .map(|m| m.handle.clone())
+            .unwrap_or_else(|| "guest".into());
+        let ctx_clean: String = context
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO feedback (id, member_id, handle, body, context, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, member_id, handle, body, ctx_clean, now],
+        )?;
+        drop(conn);
+
+        let entry = FeedbackEntry {
+            id,
+            member_id,
+            handle,
+            body: body.to_owned(),
+            context: ctx_clean,
+            created_at: now,
+        };
+        if let Ok(line) = serde_json::to_string(&entry) {
+            use std::io::Write;
+            if let Ok(mut f) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.data_dir.join("feedback.log"))
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+        log::info!(
+            "[feedback] from=@{} ctx={:?} body={:?}",
+            entry.handle,
+            entry.context,
+            entry.body
+        );
+        Ok(entry)
+    }
+
+    pub fn list_feedback(&self) -> Result<Vec<FeedbackEntry>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, member_id, handle, body, context, created_at FROM feedback ORDER BY created_at DESC LIMIT 200",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(FeedbackEntry {
+                id: r.get(0)?,
+                member_id: r.get(1)?,
+                handle: r.get(2)?,
+                body: r.get(3)?,
+                context: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 }
 

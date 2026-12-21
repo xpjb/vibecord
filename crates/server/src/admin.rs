@@ -23,6 +23,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/admin/api/devices/{id}/revoke", post(revoke_device))
         .route("/admin/api/channels", get(list_channels).post(create_channel))
         .route("/admin/api/channels/{id}", delete(delete_channel))
+        .route("/admin/api/feedback", get(list_feedback))
         .with_state(state)
 }
 
@@ -191,6 +192,13 @@ async fn delete_channel(
     }
 }
 
+async fn list_feedback(State(state): State<Arc<AppState>>) -> Response {
+    match state.store.list_feedback() {
+        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
 const ADMIN_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -281,11 +289,19 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   </table>
 </section>
 
-<section class="card">
+<section class="card" style="margin-bottom:16px">
   <h2>Invites</h2>
   <table>
     <thead><tr><th>Label</th><th>Kind</th><th>Status</th><th>Expires</th><th></th></tr></thead>
     <tbody id="invites-body"></tbody>
+  </table>
+</section>
+
+<section class="card">
+  <h2>Feedback Log</h2>
+  <table>
+    <thead><tr><th>Time</th><th>From</th><th>Context</th><th>Feedback</th></tr></thead>
+    <tbody id="feedback-body"></tbody>
   </table>
 </section>
 
@@ -372,11 +388,12 @@ async function revokeInvite(id) {
 }
 
 async function refreshAll() {
-  const [st, channels, members, invites] = await Promise.all([
+  const [st, channels, members, invites, feedback] = await Promise.all([
     api('/admin/api/status'),
     api('/admin/api/channels'),
     api('/admin/api/members'),
-    api('/admin/api/invites')
+    api('/admin/api/invites'),
+    api('/admin/api/feedback')
   ]);
   document.title = (st.server_name || 'Vibenet') + ' Admin';
   document.querySelector('h1 span').textContent = (st.server_name || 'Vibenet') + ' Admin Dashboard';
@@ -431,6 +448,15 @@ async function refreshAll() {
       <td>${action}</td>
     </tr>`;
   }).join('');
+
+  document.getElementById('feedback-body').innerHTML = feedback.length
+    ? feedback.map(fb => `<tr>
+        <td class="muted">${fmtTime(fb.created_at)}</td>
+        <td><strong>@${esc(fb.handle)}</strong></td>
+        <td class="muted">${esc(fb.context || '-')}</td>
+        <td style="white-space:pre-wrap">${esc(fb.body)}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="4" class="muted">No feedback submitted yet.</td></tr>';
 }
 
 refreshAll();

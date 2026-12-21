@@ -183,6 +183,23 @@ pub struct ServerInfo {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SubmitFeedbackRequest {
+    pub body: String,
+    #[serde(default)]
+    pub context: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FeedbackEntry {
+    pub id: String,
+    pub member_id: Option<String>,
+    pub handle: String,
+    pub body: String,
+    pub context: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AdminStatus {
     #[serde(default)]
     pub server_name: String,

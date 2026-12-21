@@ -66,6 +66,12 @@ enum Modal {
         info: Option<PairDeviceResponse>,
         status: String,
     },
+    Feedback {
+        body: TextInput,
+        error: Option<String>,
+        busy: bool,
+        return_to_connect: Option<(String, String, String)>,
+    },
 }
 
 const QUICK_REACTIONS: [&str; 3] = ["+1", "fire", "haha"];
@@ -587,8 +593,33 @@ impl VibenetApp {
                 NetEvent::AttachmentDownloaded { id, bytes } => {
                     self.renderer.upload_image(ctx, id, &bytes);
                 }
+                NetEvent::FeedbackSent => {
+                    let return_connect = match self.modal.take() {
+                        Some(Modal::Feedback {
+                            return_to_connect, ..
+                        }) => return_to_connect,
+                        other => {
+                            self.modal = other;
+                            None
+                        }
+                    };
+                    if let Some((u, c, h)) = return_connect {
+                        self.modal = Some(Modal::ConnectInvite {
+                            url: TextInput::single(u),
+                            code: TextInput::single(c),
+                            handle: TextInput::single(h),
+                            focus: 1,
+                            error: None,
+                            busy: false,
+                        });
+                    }
+                    self.toast = Some("Feedback sent — thanks!".into());
+                }
                 NetEvent::Error(msg) => {
                     if let Some(Modal::ConnectInvite { error, busy, .. }) = &mut self.modal {
+                        *error = Some(msg);
+                        *busy = false;
+                    } else if let Some(Modal::Feedback { error, busy, .. }) = &mut self.modal {
                         *error = Some(msg);
                         *busy = false;
                     } else if let Some(Modal::PairCode { status, .. }) = &mut self.modal {
@@ -910,6 +941,10 @@ impl VibenetApp {
     }
 
     fn submit_modal(&mut self) {
+        let ch_ctx = self
+            .active_channel()
+            .map(|c| format!("#{}", c.name))
+            .unwrap_or_else(|| "join".into());
         let Some(modal) = &mut self.modal else {
             return;
         };
@@ -975,6 +1010,45 @@ impl VibenetApp {
             }
             Modal::PairCode { .. } => {
                 self.modal = None;
+            }
+            Modal::Feedback {
+                body,
+                error,
+                busy,
+                return_to_connect,
+            } => {
+                if *busy {
+                    return;
+                }
+                let text = body.text.trim().to_owned();
+                if text.is_empty() {
+                    *error = Some("Please write a note first".into());
+                    return;
+                }
+                let server_url = self
+                    .store
+                    .active_profile()
+                    .map(|p| p.url.clone())
+                    .or_else(|| return_to_connect.as_ref().map(|(u, _, _)| u.clone()))
+                    .or_else(initial_web_origin)
+                    .unwrap_or_else(|| "http://127.0.0.1:8080".into());
+                let token = self
+                    .store
+                    .active_profile()
+                    .map(|p| p.access_token.clone());
+                let target = if cfg!(target_arch = "wasm32") {
+                    "web"
+                } else {
+                    "desktop"
+                };
+                *error = None;
+                *busy = true;
+                self.net.send(NetCommand::SubmitFeedback {
+                    server_url,
+                    token,
+                    body: text,
+                    context: format!("{target} · {ch_ctx}"),
+                });
             }
         }
     }
@@ -1059,6 +1133,20 @@ impl VibenetApp {
                     open_url(&url);
                 }
             }
+            Hit::FeedbackButton => {
+                let return_to_connect = match self.modal.take() {
+                    Some(Modal::ConnectInvite {
+                        url, code, handle, ..
+                    }) => Some((url.text, code.text, handle.text)),
+                    _ => None,
+                };
+                self.modal = Some(Modal::Feedback {
+                    body: TextInput::multi(),
+                    error: None,
+                    busy: false,
+                    return_to_connect,
+                });
+            }
             Hit::MessageBubble(msg_id) => {
                 if let Some(url) = self.renderer.hit_markdown_link(&msg_id, self.cursor) {
                     open_url(&url);
@@ -1113,7 +1201,20 @@ impl VibenetApp {
                 }
             }
             Hit::ModalBackdrop | Hit::ModalCancel => {
-                if self.store.active_profile().is_some() {
+                if let Some(Modal::Feedback {
+                    return_to_connect: Some((u, c, h)),
+                    ..
+                }) = self.modal.take()
+                {
+                    self.modal = Some(Modal::ConnectInvite {
+                        url: TextInput::single(u),
+                        code: TextInput::single(c),
+                        handle: TextInput::single(h),
+                        focus: 1,
+                        error: None,
+                        busy: false,
+                    });
+                } else if self.store.active_profile().is_some() {
                     self.modal = None;
                 }
             }
@@ -1170,6 +1271,7 @@ impl VibenetApp {
                     0 => Some(title),
                     _ => Some(body),
                 },
+                Modal::Feedback { body, .. } => Some(body),
                 Modal::PairCode { .. } => None,
             };
         }
@@ -1383,7 +1485,21 @@ impl ChadApp for VibenetApp {
                 let ctrl = self.modifiers.control_key() || self.modifiers.meta_key();
 
                 if event.logical_key == Key::Named(NamedKey::Escape) {
-                    if self.modal.is_some() && self.store.active_profile().is_some() {
+                    if let Some(Modal::Feedback {
+                        return_to_connect: Some((u, c, h)),
+                        ..
+                    }) = self.modal.take()
+                    {
+                        self.modal = Some(Modal::ConnectInvite {
+                            url: TextInput::single(u),
+                            code: TextInput::single(c),
+                            handle: TextInput::single(h),
+                            focus: 1,
+                            error: None,
+                            busy: false,
+                        });
+                        ctx.request_redraw();
+                    } else if self.modal.is_some() && self.store.active_profile().is_some() {
                         self.modal = None;
                         ctx.request_redraw();
                     } else if self.replying_to.is_some() || self.editing_message_id.is_some() {
@@ -1452,6 +1568,13 @@ impl ChadApp for VibenetApp {
                     Key::Named(NamedKey::Enter) => {
                         if self.modal.is_some() {
                             if let Some(Modal::NewThread { body, focus: 1, .. }) = &mut self.modal {
+                                if shift {
+                                    body.insert("\n");
+                                    ctx.request_redraw();
+                                    return;
+                                }
+                            }
+                            if let Some(Modal::Feedback { body, .. }) = &mut self.modal {
                                 if shift {
                                     body.insert("\n");
                                     ctx.request_redraw();
@@ -1725,7 +1848,9 @@ impl ChadApp for VibenetApp {
             }
         }
 
-        let mut rx = layout.header.x + layout.header.width - 14.0 * s;
+        // Reserve space on the right for the always-visible round feedback button.
+        let fb_d = 30.0 * s;
+        let mut rx = layout.header.x + layout.header.width - fb_d - 24.0 * s;
         let pill_color = if self.connected { 0x57c985 } else { 0xd9736c };
         let status_label = if self.connected {
             self.self_member
@@ -2896,6 +3021,7 @@ impl ChadApp for VibenetApp {
             let ch = match &self.modal {
                 Some(Modal::NewThread { .. }) => 340.0 * s,
                 Some(Modal::PairCode { .. }) => 240.0 * s,
+                Some(Modal::Feedback { .. }) => 280.0 * s,
                 _ => 320.0 * s,
             };
             let card = Rect::new(
@@ -2952,6 +3078,18 @@ impl ChadApp for VibenetApp {
                     None,
                     false,
                     info.clone(),
+                )),
+                Some(Modal::Feedback {
+                    body, error, busy, ..
+                }) => Some((
+                    3u8,
+                    body.text.clone(),
+                    String::new(),
+                    String::new(),
+                    0,
+                    error.clone(),
+                    *busy,
+                    None,
                 )),
                 None => None,
             };
@@ -3160,7 +3298,7 @@ impl ChadApp for VibenetApp {
                             card,
                         );
                     }
-                    _ => {
+                    2 => {
                         self.renderer.label(
                             &mut layer,
                             "Pair Another Device",
@@ -3229,8 +3367,147 @@ impl ChadApp for VibenetApp {
                             card,
                         );
                     }
+                    _ => {
+                        self.renderer.label(
+                            &mut layer,
+                            "Send Feedback",
+                            Vec2::new(card.x + pad, card.y + pad),
+                            17.0 * s,
+                            color(0xeff5fc),
+                            true,
+                            card,
+                        );
+                        self.renderer.label(
+                            &mut layer,
+                            "Bugs, alignment issues, or feature ideas go straight to the server log.",
+                            Vec2::new(card.x + pad, card.y + 46.0 * s),
+                            11.5 * s,
+                            color(0x8c9cb3),
+                            false,
+                            card,
+                        );
+                        self.paint_field(
+                            &mut layer,
+                            Hit::ModalField(0),
+                            Rect::new(card.x + pad, card.y + 72.0 * s, fw, 126.0 * s),
+                            &a,
+                            "Write your feedback (Shift+Enter for newline, Enter to send)...",
+                            true,
+                            13.5 * s,
+                            card,
+                        );
+                        if let Some(err) = err {
+                            self.renderer.label(
+                                &mut layer,
+                                &err,
+                                Vec2::new(card.x + pad, card.y + 204.0 * s),
+                                12.0 * s,
+                                color(0xeb7882),
+                                false,
+                                card,
+                            );
+                        }
+                        self.paint_button(
+                            &mut layer,
+                            Hit::ModalCancel,
+                            Rect::new(
+                                card.x + pad,
+                                card.y + card.height - pad - 34.0 * s,
+                                88.0 * s,
+                                34.0 * s,
+                            ),
+                            "Cancel",
+                            13.0 * s,
+                            false,
+                            card,
+                        );
+                        let submit_label = if busy { "Sending..." } else { "Send" };
+                        self.paint_button_styled(
+                            &mut layer,
+                            Hit::ModalSubmit,
+                            Rect::new(
+                                card.x + card.width - pad - 110.0 * s,
+                                card.y + card.height - pad - 34.0 * s,
+                                110.0 * s,
+                                34.0 * s,
+                            ),
+                            submit_label,
+                            13.5 * s,
+                            !busy && !a.trim().is_empty(),
+                            true,
+                            card,
+                        );
+                    }
                 }
             }
+        }
+
+        // 7. Subtle toast notification pill (top-center of body)
+        if self.modal.is_none() {
+            if let Some(toast) = self.toast.clone() {
+                layer.above();
+                let tw = self.renderer.measure_text(&toast, 12.0 * s, false).x + 24.0 * s;
+                let th = 28.0 * s;
+                let tr = Rect::new(
+                    layout.body.x + (layout.body.width - tw) * 0.5,
+                    layout.body.y + 10.0 * s,
+                    tw,
+                    th,
+                );
+                layer.rounded(tr, [14.0 * s; 4], color(0x28475e), layout.screen);
+                let inner = Rect::new(tr.x + 1.0, tr.y + 1.0, tr.width - 2.0, tr.height - 2.0);
+                layer.rounded(inner, [13.0 * s; 4], color(0x162938), layout.screen);
+                self.renderer.centered_label(
+                    &mut layer,
+                    &toast,
+                    tr,
+                    12.0 * s,
+                    color(0xd4ecff),
+                    false,
+                    true,
+                    layout.screen,
+                );
+            }
+        }
+
+        // 8. Always-visible small round Feedback button (top-right corner)
+        if !matches!(self.modal, Some(Modal::Feedback { .. })) {
+            layer.above();
+            let fb_rect = Rect::new(
+                layout.screen.width - fb_d - 12.0 * s,
+                (layout.header.height - fb_d) * 0.5,
+                fb_d,
+                fb_d,
+            );
+            let hovered = self.controls.is_hovered(&Hit::FeedbackButton);
+            let pressed = self.controls.is_pressed(&Hit::FeedbackButton);
+            let border = if hovered { 0x67d4ff } else { 0x2f3d52 };
+            let fill = if pressed {
+                0x141d29
+            } else if hovered {
+                0x223146
+            } else {
+                0x1a2332
+            };
+            layer.rounded(fb_rect, [fb_d * 0.5; 4], color(border), layout.screen);
+            let inner = Rect::new(
+                fb_rect.x + 1.0,
+                fb_rect.y + 1.0,
+                fb_rect.width - 2.0,
+                fb_rect.height - 2.0,
+            );
+            layer.rounded(inner, [fb_d * 0.5; 4], color(fill), layout.screen);
+            self.renderer.centered_label(
+                &mut layer,
+                "\u{2709}",
+                fb_rect,
+                14.5 * s,
+                color(if hovered { 0x67d4ff } else { 0xc5d4e8 }),
+                false,
+                true,
+                layout.screen,
+            );
+            self.hit_rects.push((Hit::FeedbackButton, fb_rect));
         }
 
         self.renderer.submit(ctx, view, color(0x11151c), &layer);
