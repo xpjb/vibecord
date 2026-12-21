@@ -16,8 +16,6 @@
     .foot { margin-top:14px; font-size:12px; color:#6d7d94; }
     .foot a { color:#67d4ff; text-decoration:none; }
     .foot a:hover { text-decoration:underline; }
-    #releases-pill { position:fixed; left:12px; bottom:6px; z-index:12; font-size:11px; color:#6c7d94; text-decoration:none; opacity:0.85; }
-    #releases-pill:hover { color:#67d4ff; opacity:1; }
     #stream-stage { position:fixed; right:18px; top:60px; z-index:15; background:#0d1118e8; border:1px solid #2b3c54; border-radius:10px; padding:8px; max-width:520px; box-shadow:0 12px 32px rgba(0,0,0,0.55); }
     #stream-stage[hidden] { display:none; }
     .stage-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:6px; font-size:12px; color:#9ec8ea; font-weight:600; }
@@ -32,10 +30,9 @@
       <h1 id="title">Starting Vibenet</h1>
       <p id="detail">Loading WebGPU client and fonts...</p>
       <p id="error" class="err"></p>
-      <p class="foot"><a href="./releases">Desktop Releases</a></p>
+      <p class="foot"><a href="./releases">Download Desktop Client</a></p>
     </div>
   </div>
-  <a id="releases-pill" href="./releases" target="_blank" rel="noopener">Releases</a>
   <div id="stream-stage" hidden>
     <div class="stage-head">
       <span>LIVE STREAM</span>

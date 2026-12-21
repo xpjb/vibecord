@@ -1,0 +1,18 @@
+[Unit]
+Description=Leeknet Qwenbot (OpenRouter Qwen assistant on Vibenet wire protocol)
+After=network-online.target leeknet.service
+Wants=leeknet.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/leeknet
+EnvironmentFile=/opt/leeknet/qwenbot.env
+ExecStart=/opt/leeknet/vibenet-qwenbot \
+  --server http://127.0.0.1:3075 \
+  --token-file /opt/leeknet/qwenbot-token.txt \
+  --handle qwenbot
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

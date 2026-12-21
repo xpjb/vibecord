@@ -1,4 +1,5 @@
 use crate::{
+    icons::Icon,
     net::{NetClient, NetCommand, NetEvent},
     platform::{VoiceBridge, open_url, read_clipboard_png},
     render::{FontPack, Layer, Renderer, avatar_color, color, color_alpha, contains, intersect},
@@ -55,16 +56,9 @@ enum Modal {
         error: Option<String>,
         busy: bool,
     },
-    NewThread {
-        channel_id: String,
-        title: TextInput,
-        body: TextInput,
-        focus: usize,
-        error: Option<String>,
-    },
-    PairCode {
-        info: Option<PairDeviceResponse>,
-        status: String,
+    Settings {
+        pair_info: Option<PairDeviceResponse>,
+        pair_status: Option<String>,
     },
     Feedback {
         body: TextInput,
@@ -74,7 +68,7 @@ enum Modal {
     },
 }
 
-const QUICK_REACTIONS: [&str; 3] = ["+1", "fire", "haha"];
+const QUICK_REACTIONS: [&str; 2] = ["+1", "fire"];
 
 pub struct VibenetApp {
     renderer: Renderer,
@@ -100,6 +94,11 @@ pub struct VibenetApp {
     active_channel_id: Option<String>,
     active_thread_id: Option<String>,
     threads: HashMap<String, Vec<Thread>>,
+    forum_compose_open: bool,
+    forum_title: TextInput,
+    forum_body: TextInput,
+    forum_focus: usize,
+    forum_error: Option<String>,
     messages: HashMap<StreamKey, Vec<Message>>,
     unread_counts: HashMap<String, u32>,
     mention_counts: HashMap<String, u32>,
@@ -157,6 +156,11 @@ impl VibenetApp {
             active_channel_id: None,
             active_thread_id: None,
             threads: HashMap::new(),
+            forum_compose_open: false,
+            forum_title: TextInput::single(""),
+            forum_body: TextInput::multi(),
+            forum_focus: 0,
+            forum_error: None,
             messages: HashMap::new(),
             unread_counts: HashMap::new(),
             mention_counts: HashMap::new(),
@@ -325,6 +329,8 @@ impl VibenetApp {
             }
             self.active_channel_id = Some(ch.id.clone());
             self.active_thread_id = None;
+            self.forum_compose_open = false;
+            self.forum_error = None;
             self.replying_to = None;
             self.editing_message_id = None;
             self.unread_counts.remove(&ch.id);
@@ -581,9 +587,9 @@ impl VibenetApp {
                     self.active_voice_channel_id = None;
                 }
                 NetEvent::Paired(info) => {
-                    self.modal = Some(Modal::PairCode {
-                        info: Some(info),
-                        status: "Single-use pair code ready (expires in 10 min)".into(),
+                    self.modal = Some(Modal::Settings {
+                        pair_info: Some(info),
+                        pair_status: Some("Single-use pair link ready (expires in 10 min)".into()),
                     });
                 }
                 NetEvent::AttachmentUploaded(att) => {
@@ -622,8 +628,8 @@ impl VibenetApp {
                     } else if let Some(Modal::Feedback { error, busy, .. }) = &mut self.modal {
                         *error = Some(msg);
                         *busy = false;
-                    } else if let Some(Modal::PairCode { status, .. }) = &mut self.modal {
-                        *status = msg;
+                    } else if let Some(Modal::Settings { pair_status, .. }) = &mut self.modal {
+                        *pair_status = Some(msg);
                     } else {
                         self.toast = Some(msg);
                     }
@@ -985,30 +991,7 @@ impl VibenetApp {
                     device_label,
                 });
             }
-            Modal::NewThread {
-                channel_id,
-                title,
-                body,
-                error,
-                ..
-            } => {
-                let t = title.text.trim().to_owned();
-                let b = body.text.trim().to_owned();
-                if t.is_empty() || b.is_empty() {
-                    *error = Some("Title and opening post are required".into());
-                    return;
-                }
-                let ch_id = channel_id.clone();
-                self.modal = None;
-                self.net.send(NetCommand::Send(ClientFrame::CreateThread {
-                    channel_id: ch_id,
-                    title: t,
-                    body: b,
-                    attachment_ids: Vec::new(),
-                    client_nonce: None,
-                }));
-            }
-            Modal::PairCode { .. } => {
+            Modal::Settings { .. } => {
                 self.modal = None;
             }
             Modal::Feedback {
@@ -1100,22 +1083,52 @@ impl VibenetApp {
                 self.active_thread_id = None;
                 self.scroll_y = 0.0;
             }
-            Hit::NewThread => {
-                if let Some(ch_id) = self.active_channel_id.clone() {
-                    self.modal = Some(Modal::NewThread {
+            Hit::ForumNewPostToggle => {
+                self.forum_compose_open = !self.forum_compose_open;
+                self.forum_focus = 0;
+                self.forum_error = None;
+            }
+            Hit::ForumPostField(idx) => {
+                self.forum_compose_open = true;
+                self.forum_focus = idx;
+            }
+            Hit::ForumPostCancel => {
+                self.forum_compose_open = false;
+                self.forum_error = None;
+            }
+            Hit::ForumPostSubmit => {
+                let Some(ch_id) = self.active_channel_id.clone() else {
+                    return;
+                };
+                let t = self.forum_title.text.trim().to_owned();
+                let b = self.forum_body.text.trim().to_owned();
+                if t.is_empty() || b.is_empty() {
+                    self.forum_error = Some("Title and post body are required".into());
+                } else {
+                    self.forum_title.clear();
+                    self.forum_body.clear();
+                    self.forum_compose_open = false;
+                    self.forum_error = None;
+                    self.net.send(NetCommand::Send(ClientFrame::CreateThread {
                         channel_id: ch_id,
-                        title: TextInput::single(""),
-                        body: TextInput::multi(),
-                        focus: 0,
-                        error: None,
-                    });
+                        title: t,
+                        body: b,
+                        attachment_ids: Vec::new(),
+                        client_nonce: None,
+                    }));
                 }
+            }
+            Hit::OpenSettings => {
+                self.modal = Some(Modal::Settings {
+                    pair_info: None,
+                    pair_status: None,
+                });
             }
             Hit::PairDevice => {
                 if let Some(profile) = self.store.active_profile().cloned() {
-                    self.modal = Some(Modal::PairCode {
-                        info: None,
-                        status: "Generating single-use pair code...".into(),
+                    self.modal = Some(Modal::Settings {
+                        pair_info: None,
+                        pair_status: Some("Generating single-use pair link...".into()),
                     });
                     self.net.send(NetCommand::PairDevice {
                         server_url: profile.url,
@@ -1219,31 +1232,29 @@ impl VibenetApp {
                 }
             }
             Hit::ModalField(idx) => {
-                if let Some(Modal::ConnectInvite { focus, .. } | Modal::NewThread { focus, .. }) =
-                    &mut self.modal
-                {
+                if let Some(Modal::ConnectInvite { focus, .. }) = &mut self.modal {
                     *focus = idx;
                 }
             }
             Hit::ModalSubmit => self.submit_modal(),
             Hit::ModalCopyUrl => {
-                if let Some(Modal::PairCode {
-                    info: Some(info),
-                    status,
+                if let Some(Modal::Settings {
+                    pair_info: Some(info),
+                    pair_status,
                 }) = &mut self.modal
                 {
                     copy_to_clipboard(&info.invite_url);
-                    *status = "Copied pair link to clipboard".into();
+                    *pair_status = Some("Copied pair link to clipboard".into());
                 }
             }
             Hit::ModalCopyCode => {
-                if let Some(Modal::PairCode {
-                    info: Some(info),
-                    status,
+                if let Some(Modal::Settings {
+                    pair_info: Some(info),
+                    pair_status,
                 }) = &mut self.modal
                 {
                     copy_to_clipboard(&info.code);
-                    *status = "Copied raw pair code to clipboard".into();
+                    *pair_status = Some("Copied raw pair code to clipboard".into());
                 }
             }
         }
@@ -1252,6 +1263,11 @@ impl VibenetApp {
 
     fn active_input_mut(&mut self) -> Option<&mut TextInput> {
         let has_stream = self.active_stream_key().is_some();
+        let in_forum_compose = self.forum_compose_open
+            && self.active_thread_id.is_none()
+            && self
+                .active_channel()
+                .is_some_and(|c| c.kind == ChannelKind::Forum);
         if let Some(modal) = &mut self.modal {
             return match modal {
                 Modal::ConnectInvite {
@@ -1265,20 +1281,82 @@ impl VibenetApp {
                     1 => Some(code),
                     _ => Some(handle),
                 },
-                Modal::NewThread {
-                    title, body, focus, ..
-                } => match *focus {
-                    0 => Some(title),
-                    _ => Some(body),
-                },
                 Modal::Feedback { body, .. } => Some(body),
-                Modal::PairCode { .. } => None,
+                Modal::Settings { .. } => None,
+            };
+        }
+        if in_forum_compose {
+            return if self.forum_focus == 0 {
+                Some(&mut self.forum_title)
+            } else {
+                Some(&mut self.forum_body)
             };
         }
         if self.composer_focused && has_stream {
             Some(&mut self.composer)
         } else {
             None
+        }
+    }
+
+    fn paint_icon_button(
+        &mut self,
+        layer: &mut Layer,
+        hit: Hit,
+        rect: Rect,
+        icon: Icon,
+        icon_size: f32,
+        enabled: bool,
+        primary: bool,
+        danger: bool,
+        round: bool,
+        clip: Rect,
+    ) {
+        let radius = if round {
+            rect.width.min(rect.height) * 0.5
+        } else {
+            7.0 * (rect.height / 34.0).clamp(0.7, 1.4)
+        };
+        let (bg, ink) = if !enabled {
+            (0x1b2330, 0x5c6b80)
+        } else if danger {
+            let b = if self.controls.is_pressed(&hit) {
+                0x6e2830
+            } else if self.controls.is_hovered(&hit) {
+                0x8c333d
+            } else {
+                0x522127
+            };
+            (b, 0xffd0d5)
+        } else if primary {
+            let b = if self.controls.is_pressed(&hit) {
+                0x4bbce8
+            } else if self.controls.is_hovered(&hit) {
+                0x80ddff
+            } else {
+                0x67d4ff
+            };
+            (b, 0x042636)
+        } else {
+            let b = if self.controls.is_pressed(&hit) {
+                0x161e2a
+            } else if self.controls.is_hovered(&hit) {
+                0x263448
+            } else {
+                0x1c2534
+            };
+            (b, 0xd8e5f5)
+        };
+        layer.rounded(rect, [radius; 4], color(bg), clip);
+        let ir = Rect::new(
+            rect.x + (rect.width - icon_size) * 0.5,
+            rect.y + (rect.height - icon_size) * 0.5,
+            icon_size,
+            icon_size,
+        );
+        layer.icon(icon, ink, ir, intersect(rect, clip));
+        if enabled {
+            self.hit_rects.push((hit, intersect(rect, clip)));
         }
     }
 
@@ -1502,6 +1580,10 @@ impl ChadApp for VibenetApp {
                     } else if self.modal.is_some() && self.store.active_profile().is_some() {
                         self.modal = None;
                         ctx.request_redraw();
+                    } else if self.forum_compose_open {
+                        self.forum_compose_open = false;
+                        self.forum_error = None;
+                        ctx.request_redraw();
                     } else if self.replying_to.is_some() || self.editing_message_id.is_some() {
                         if self.editing_message_id.take().is_some() {
                             self.composer.clear();
@@ -1518,8 +1600,8 @@ impl ChadApp for VibenetApp {
                         ctx.request_redraw();
                         return;
                     }
-                    if let Some(Modal::NewThread { focus, .. }) = &mut self.modal {
-                        *focus = (*focus + 1) % 2;
+                    if self.modal.is_none() && self.forum_compose_open {
+                        self.forum_focus = (self.forum_focus + 1) % 2;
                         ctx.request_redraw();
                         return;
                     }
@@ -1567,13 +1649,6 @@ impl ChadApp for VibenetApp {
                 match &event.logical_key {
                     Key::Named(NamedKey::Enter) => {
                         if self.modal.is_some() {
-                            if let Some(Modal::NewThread { body, focus: 1, .. }) = &mut self.modal {
-                                if shift {
-                                    body.insert("\n");
-                                    ctx.request_redraw();
-                                    return;
-                                }
-                            }
                             if let Some(Modal::Feedback { body, .. }) = &mut self.modal {
                                 if shift {
                                     body.insert("\n");
@@ -1582,6 +1657,14 @@ impl ChadApp for VibenetApp {
                                 }
                             }
                             self.submit_modal();
+                        } else if self.forum_compose_open && self.active_thread_id.is_none() {
+                            if self.forum_focus == 0 {
+                                self.forum_focus = 1;
+                            } else if shift {
+                                self.forum_body.insert("\n");
+                            } else {
+                                self.activate_hit(Hit::ForumPostSubmit, ctx);
+                            }
                         } else if shift {
                             if let Some(inp) = self.active_input_mut() {
                                 inp.insert("\n");
@@ -1737,12 +1820,15 @@ impl ChadApp for VibenetApp {
                 y += 46.0 * s;
             }
             let add_rect = Rect::new(layout.rail.x + 8.0 * s, y, 38.0 * s, 38.0 * s);
-            self.paint_button(
+            self.paint_icon_button(
                 &mut layer,
                 Hit::AddServer,
                 add_rect,
-                "+",
+                Icon::Plus,
                 18.0 * s,
+                true,
+                false,
+                false,
                 false,
                 layout.rail,
             );
@@ -1779,12 +1865,15 @@ impl ChadApp for VibenetApp {
         let mut hx = layout.header.x + 14.0 * s;
         if layout.compact {
             let toggle = Rect::new(hx, layout.header.y + 8.0 * s, 32.0 * s, 32.0 * s);
-            self.paint_button(
+            self.paint_icon_button(
                 &mut layer,
                 Hit::SidebarToggle,
                 toggle,
-                "=",
-                15.0 * s,
+                Icon::Menu,
+                18.0 * s,
+                true,
+                false,
+                false,
                 false,
                 layout.header,
             );
@@ -1802,26 +1891,52 @@ impl ChadApp for VibenetApp {
         });
 
         if active_th.is_some() {
-            let back = Rect::new(hx, layout.header.y + 9.0 * s, 72.0 * s, 30.0 * s);
-            self.paint_button(
+            let back = Rect::new(hx, layout.header.y + 9.0 * s, 30.0 * s, 30.0 * s);
+            self.paint_icon_button(
                 &mut layer,
                 Hit::BackToForum,
                 back,
-                "< Forum",
-                12.5 * s,
+                Icon::Back,
+                16.0 * s,
+                true,
+                false,
+                false,
                 false,
                 layout.header,
             );
-            hx += 82.0 * s;
+            hx += 38.0 * s;
+        }
+
+        if let Some(ch) = &active_ch {
+            let ch_icon = match ch.kind {
+                ChannelKind::Forum => Icon::Forum,
+                ChannelKind::Voice => Icon::Speaker,
+                ChannelKind::Text => Icon::Hash,
+            };
+            let isz = 17.0 * s;
+            layer.icon(
+                ch_icon,
+                0x8a9ab0,
+                Rect::new(hx, layout.header.y + (layout.header.height - isz) * 0.5, isz, isz),
+                layout.header,
+            );
+            hx += isz + 8.0 * s;
         }
 
         let header_title = match (&active_ch, &active_th) {
-            (Some(ch), Some(th)) => format!("forum/{}  /  {}", ch.name, th.title),
-            (Some(ch), None) if ch.kind == ChannelKind::Forum => format!("forum/{}", ch.name),
-            (Some(ch), None) => format!("#{}", ch.name),
+            (Some(ch), Some(th)) => format!("{}  /  {}", ch.name, th.title),
+            (Some(ch), None) => ch.name.clone(),
             _ => self.server_name.clone(),
         };
-        let title_rect = Rect::new(hx, layout.header.y, (layout.header.width - 240.0 * s).max(80.0), layout.header.height);
+        let fb_d = 30.0 * s;
+        let show_web_download = cfg!(target_arch = "wasm32");
+        let right_reserve = fb_d + 24.0 * s + if show_web_download { 108.0 * s } else { 0.0 };
+        let title_rect = Rect::new(
+            hx,
+            layout.header.y,
+            (layout.header.x + layout.header.width - hx - right_reserve).max(80.0),
+            layout.header.height,
+        );
         let title_w = self.renderer.centered_label(
             &mut layer,
             &header_title,
@@ -1834,73 +1949,58 @@ impl ChadApp for VibenetApp {
         );
         if let Some(ch) = &active_ch {
             if active_th.is_none() && !ch.topic.is_empty() {
-                let topic_rect = Rect::new(hx + title_w + 14.0 * s, layout.header.y, (layout.header.width - title_w - 260.0 * s).max(40.0), layout.header.height);
-                self.renderer.centered_label(
-                    &mut layer,
-                    &ch.topic,
-                    topic_rect,
-                    12.5 * s,
-                    color(0x7c8aa0),
-                    false,
-                    false,
-                    layout.header,
-                );
+                let topic_x = hx + title_w + 14.0 * s;
+                let topic_w = (layout.header.x + layout.header.width - topic_x - right_reserve).max(0.0);
+                if topic_w > 40.0 * s {
+                    self.renderer.centered_label(
+                        &mut layer,
+                        &ch.topic,
+                        Rect::new(topic_x, layout.header.y, topic_w, layout.header.height),
+                        12.5 * s,
+                        color(0x7c8aa0),
+                        false,
+                        false,
+                        layout.header,
+                    );
+                }
             }
         }
 
-        // Reserve space on the right for the always-visible round feedback button.
-        let fb_d = 30.0 * s;
-        let mut rx = layout.header.x + layout.header.width - fb_d - 24.0 * s;
-        let pill_color = if self.connected { 0x57c985 } else { 0xd9736c };
-        let status_label = if self.connected {
-            self.self_member
-                .as_ref()
-                .map(|m| m.handle.as_str())
-                .unwrap_or("online")
-        } else {
-            "offline"
-        };
-        let sm = self.renderer.measure_text(status_label, 12.5 * s, false);
-        rx -= sm.x + 20.0 * s;
-        let dot_sz = 8.0 * s;
-        layer.rounded(
-            Rect::new(rx, layout.header.y + (layout.header.height - dot_sz) * 0.5, dot_sz, dot_sz),
-            [dot_sz * 0.5; 4],
-            color(pill_color),
-            layout.header,
-        );
-        self.renderer.centered_label(
-            &mut layer,
-            status_label,
-            Rect::new(rx + 13.0 * s, layout.header.y, sm.x + 6.0 * s, layout.header.height),
-            12.5 * s,
-            color(0xa5b6cc),
-            false,
-            false,
-            layout.header,
-        );
-
-        if active_ch
-            .as_ref()
-            .is_some_and(|c| c.kind == ChannelKind::Forum)
-            && active_th.is_none()
-        {
-            let btn_w = 112.0 * s;
-            let btn_h = 30.0 * s;
-            rx -= btn_w + 14.0 * s;
-            let btn = Rect::new(rx, layout.header.y + (layout.header.height - btn_h) * 0.5, btn_w, btn_h);
-            self.paint_button(
-                &mut layer,
-                Hit::NewThread,
-                btn,
-                "+ New Thread",
-                12.5 * s,
-                true,
+        // Top-right bar: web-only "Download" button (left of the round Feedback icon button).
+        if show_web_download {
+            let dl_h = 28.0 * s;
+            let dl_w = 96.0 * s;
+            let dl_x = layout.screen.width - fb_d - 22.0 * s - dl_w;
+            let dl_rect = Rect::new(
+                dl_x,
+                layout.header.y + (layout.header.height - dl_h) * 0.5,
+                dl_w,
+                dl_h,
+            );
+            let hovered = self.controls.is_hovered(&Hit::OpenReleases);
+            let bg = if hovered { 0x243245 } else { 0x1a2331 };
+            layer.rounded(dl_rect, [7.0 * s; 4], color(bg), layout.header);
+            let isz = 14.0 * s;
+            layer.icon(
+                Icon::Download,
+                if hovered { 0x67d4ff } else { 0xb5c6db },
+                Rect::new(dl_rect.x + 9.0 * s, dl_rect.y + (dl_rect.height - isz) * 0.5, isz, isz),
                 layout.header,
             );
+            self.renderer.centered_label(
+                &mut layer,
+                "Download",
+                Rect::new(dl_rect.x + 27.0 * s, dl_rect.y, dl_rect.width - 32.0 * s, dl_rect.height),
+                11.5 * s,
+                color(if hovered { 0xeff6ff } else { 0xc5d4e8 }),
+                false,
+                false,
+                layout.header,
+            );
+            self.hit_rects.push((Hit::OpenReleases, dl_rect));
         }
 
-        // 3. Body: Forum thread list OR Chat bubbles transcript
+        // 3. Body: Forum feed (Discord-style inline New Post composer + thread cards) OR Chat bubbles
         let body = layout.body;
         let show_forum_list = active_ch
             .as_ref()
@@ -1914,22 +2014,150 @@ impl ChadApp for VibenetApp {
             let card_w = (body.width - pad * 2.0).max(100.0);
             let card_h = 72.0 * s;
             let gap = 10.0 * s;
-            let total_h = pad * 2.0 + threads.len() as f32 * (card_h + gap);
+            let compose_h = if self.forum_compose_open {
+                220.0 * s
+            } else {
+                50.0 * s
+            };
+            let total_h =
+                pad * 2.0 + compose_h + 14.0 * s + threads.len() as f32 * (card_h + gap);
             let max_scroll = (total_h - body.height).max(0.0);
             self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+
+            let mut y = body.y + pad - self.scroll_y;
+            let comp_rect = Rect::new(body.x + pad, y, card_w, compose_h);
+            layer.rounded(comp_rect, [10.0 * s; 4], color(0x283447), body);
+            let comp_inner = Rect::new(
+                comp_rect.x + 1.0,
+                comp_rect.y + 1.0,
+                comp_rect.width - 2.0,
+                comp_rect.height - 2.0,
+            );
+            layer.rounded(comp_inner, [9.0 * s; 4], color(0x131923), body);
+
+            if !self.forum_compose_open {
+                let isz = 16.0 * s;
+                layer.icon(
+                    Icon::Forum,
+                    0x75879e,
+                    Rect::new(
+                        comp_rect.x + 14.0 * s,
+                        comp_rect.y + (comp_rect.height - isz) * 0.5,
+                        isz,
+                        isz,
+                    ),
+                    intersect(comp_rect, body),
+                );
+                let btn_w = 92.0 * s;
+                let btn_h = 32.0 * s;
+                let prompt_rect = Rect::new(
+                    comp_rect.x + 38.0 * s,
+                    comp_rect.y,
+                    (comp_rect.width - btn_w - 58.0 * s).max(40.0),
+                    comp_rect.height,
+                );
+                self.renderer.centered_label(
+                    &mut layer,
+                    "Start a new post...",
+                    prompt_rect,
+                    13.5 * s,
+                    color(0x6e7f96),
+                    false,
+                    false,
+                    intersect(comp_rect, body),
+                );
+                self.hit_rects
+                    .push((Hit::ForumNewPostToggle, intersect(comp_rect, body)));
+                let btn = Rect::new(
+                    comp_rect.x + comp_rect.width - btn_w - 10.0 * s,
+                    comp_rect.y + (comp_rect.height - btn_h) * 0.5,
+                    btn_w,
+                    btn_h,
+                );
+                self.paint_button(
+                    &mut layer,
+                    Hit::ForumNewPostToggle,
+                    btn,
+                    "New Post",
+                    12.5 * s,
+                    true,
+                    intersect(comp_rect, body),
+                );
+            } else {
+                let ip = 14.0 * s;
+                let fw = (comp_rect.width - ip * 2.0).max(80.0);
+                let title_val = self.forum_title.text.clone();
+                let body_val = self.forum_body.text.clone();
+                let f_clip = intersect(comp_rect, body);
+                self.paint_field(
+                    &mut layer,
+                    Hit::ForumPostField(0),
+                    Rect::new(comp_rect.x + ip, comp_rect.y + ip, fw, 36.0 * s),
+                    &title_val,
+                    "Post title",
+                    self.forum_focus == 0,
+                    14.0 * s,
+                    f_clip,
+                );
+                self.paint_field(
+                    &mut layer,
+                    Hit::ForumPostField(1),
+                    Rect::new(comp_rect.x + ip, comp_rect.y + ip + 44.0 * s, fw, 102.0 * s),
+                    &body_val,
+                    "Enter a message (Markdown supported, Shift+Enter for newline)...",
+                    self.forum_focus == 1,
+                    13.5 * s,
+                    f_clip,
+                );
+                let foot_y = comp_rect.y + comp_rect.height - ip - 32.0 * s;
+                if let Some(err) = self.forum_error.clone() {
+                    self.renderer.centered_label(
+                        &mut layer,
+                        &err,
+                        Rect::new(comp_rect.x + ip, foot_y, (fw - 180.0 * s).max(40.0), 32.0 * s),
+                        12.0 * s,
+                        color(0xeb7882),
+                        false,
+                        false,
+                        f_clip,
+                    );
+                }
+                let post_w = 80.0 * s;
+                let cancel_w = 76.0 * s;
+                self.paint_button(
+                    &mut layer,
+                    Hit::ForumPostCancel,
+                    Rect::new(comp_rect.x + comp_rect.width - ip - post_w - cancel_w - 8.0 * s, foot_y, cancel_w, 32.0 * s),
+                    "Cancel",
+                    12.5 * s,
+                    false,
+                    f_clip,
+                );
+                self.paint_button_styled(
+                    &mut layer,
+                    Hit::ForumPostSubmit,
+                    Rect::new(comp_rect.x + comp_rect.width - ip - post_w, foot_y, post_w, 32.0 * s),
+                    "Post",
+                    12.5 * s,
+                    !title_val.trim().is_empty() && !body_val.trim().is_empty(),
+                    true,
+                    f_clip,
+                );
+            }
+
+            y += compose_h + 14.0 * s;
 
             if threads.is_empty() {
                 self.renderer.label(
                     &mut layer,
-                    "No forum threads yet. Click '+ New Thread' to start one.",
-                    Vec2::new(body.x + pad, body.y + pad),
-                    14.0 * s,
+                    "No posts yet. Start one above.",
+                    Vec2::new(body.x + pad + 4.0 * s, y),
+                    13.5 * s,
                     color(0x7c8aa0),
                     false,
                     body,
                 );
             } else {
-                let mut y = body.y + pad - self.scroll_y;
                 for th in &threads {
                     let rect = Rect::new(body.x + pad, y, card_w, card_h);
                     if rect.y + rect.height >= body.y && rect.y <= body.y + body.height {
@@ -1953,14 +2181,16 @@ impl ChadApp for VibenetApp {
                             color(if hovered { 0x202a39 } else { 0x1a2230 }),
                             body,
                         );
-                        self.renderer.label(
+                        let c_clip = intersect(rect, body);
+                        self.renderer.centered_label(
                             &mut layer,
                             &th.title,
-                            Vec2::new(rect.x + 16.0 * s, rect.y + 13.0 * s),
+                            Rect::new(rect.x + 16.0 * s, rect.y + 10.0 * s, rect.width - 32.0 * s, 24.0 * s),
                             15.0 * s,
                             color(0xedf4fc),
                             true,
-                            intersect(rect, body),
+                            false,
+                            c_clip,
                         );
                         let author = self
                             .members
@@ -1969,22 +2199,21 @@ impl ChadApp for VibenetApp {
                             .unwrap_or("unknown");
                         let replies = th.message_count.saturating_sub(1);
                         let meta = format!(
-                            "by @{}   {} {}   {}",
-                            author,
-                            replies,
+                            "by @{author}   ·   {replies} {}   ·   {}",
                             if replies == 1 { "reply" } else { "replies" },
                             fmt_ts(th.last_message_at)
                         );
-                        self.renderer.label(
+                        self.renderer.centered_label(
                             &mut layer,
                             &meta,
-                            Vec2::new(rect.x + 16.0 * s, rect.y + 41.0 * s),
+                            Rect::new(rect.x + 16.0 * s, rect.y + 38.0 * s, rect.width - 32.0 * s, 22.0 * s),
                             12.0 * s,
                             color(0x8899b0),
                             false,
-                            intersect(rect, body),
+                            false,
+                            c_clip,
                         );
-                        self.hit_rects.push((hit, intersect(rect, body)));
+                        self.hit_rects.push((hit, c_clip));
                     }
                     y += card_h + gap;
                 }
@@ -2365,69 +2594,50 @@ impl ChadApp for VibenetApp {
                             }
                         }
 
-                        // Hover action toolbar (Reply / Quick React / Copy / Edit / Del)
+                        // Hover action toolbar (crisp icon buttons like Discord)
                         if hovered_msg.as_deref() == Some(msg.id.as_str()) {
-                            let mut actions: Vec<(Hit, &str)> = vec![
-                                (Hit::ReplyMessage(msg.id.clone()), "Reply"),
+                            let mut actions: Vec<(Hit, Icon, bool)> = vec![
+                                (Hit::ReplyMessage(msg.id.clone()), Icon::Reply, false),
                                 (
                                     Hit::ToggleReaction {
                                         message_id: msg.id.clone(),
                                         emoji: QUICK_REACTIONS[0].into(),
                                     },
-                                    "+1",
+                                    Icon::Smile,
+                                    false,
                                 ),
-                                (
-                                    Hit::ToggleReaction {
-                                        message_id: msg.id.clone(),
-                                        emoji: QUICK_REACTIONS[1].into(),
-                                    },
-                                    "fire",
-                                ),
-                                (Hit::CopyMessage(msg.id.clone()), "Copy"),
+                                (Hit::CopyMessage(msg.id.clone()), Icon::Copy, false),
                             ];
                             if is_self {
-                                actions.push((Hit::EditMessage(msg.id.clone()), "Edit"));
-                                actions.push((Hit::DeleteMessage(msg.id.clone()), "Del"));
+                                actions.push((Hit::EditMessage(msg.id.clone()), Icon::Edit, false));
+                                actions.push((Hit::DeleteMessage(msg.id.clone()), Icon::Trash, true));
                             }
-                            let bar_h = 24.0 * s;
-                            let mut total_w = 6.0 * s;
-                            let widths: Vec<f32> = actions
-                                .iter()
-                                .map(|(_, lbl)| {
-                                    let w =
-                                        self.renderer.measure_text(lbl, 10.5 * s, false).x + 12.0 * s;
-                                    total_w += w + 3.0 * s;
-                                    w
-                                })
-                                .collect();
+                            let btn_sz = 24.0 * s;
+                            let bar_h = 28.0 * s;
+                            let total_w = 6.0 * s + actions.len() as f32 * (btn_sz + 3.0 * s);
                             let bar = Rect::new(
                                 rect.x + rect.width - total_w - 6.0 * s,
                                 (rect.y + 4.0 * s).max(body.y + 2.0),
                                 total_w,
                                 bar_h,
                             );
-                            layer.rounded(bar, [6.0 * s; 4], color(0x10151e), body);
-                            let mut ax = bar.x + 3.0 * s;
-                            for ((hit, lbl), w) in actions.into_iter().zip(widths) {
-                                let br = Rect::new(ax, bar.y + 2.0 * s, w, bar_h - 4.0 * s);
-                                let bg = if self.controls.is_hovered(&hit) {
-                                    0x273549
-                                } else {
-                                    0x171f2b
-                                };
-                                layer.rounded(br, [4.0 * s; 4], color(bg), body);
-                                self.renderer.centered_label(
+                            layer.rounded(bar, [7.0 * s; 4], color(0x10151e), body);
+                            let mut ax = bar.x + 4.0 * s;
+                            for (hit, icon, danger) in actions {
+                                let br = Rect::new(ax, bar.y + 2.0 * s, btn_sz, btn_sz);
+                                self.paint_icon_button(
                                     &mut layer,
-                                    lbl,
+                                    hit,
                                     br,
-                                    10.5 * s,
-                                    color(0xd8e6f7),
-                                    false,
+                                    icon,
+                                    14.0 * s,
                                     true,
-                                    intersect(br, body),
+                                    false,
+                                    danger,
+                                    false,
+                                    body,
                                 );
-                                self.hit_rects.push((hit, intersect(br, body)));
-                                ax += w + 3.0 * s;
+                                ax += btn_sz + 3.0 * s;
                             }
                         }
                     }
@@ -2543,17 +2753,20 @@ impl ChadApp for VibenetApp {
             let btn_h = 38.0 * s;
             let btn_y = cy + (row_h - btn_h).max(0.0);
             let attach_rect = Rect::new(layout.composer.x + 14.0 * s, btn_y, btn_h, btn_h);
-            self.paint_button(
+            self.paint_icon_button(
                 &mut layer,
                 Hit::AttachFile,
                 attach_rect,
-                "+",
-                18.0 * s,
+                Icon::Attach,
+                20.0 * s,
+                true,
+                false,
+                false,
                 false,
                 layout.composer,
             );
 
-            let send_w = 74.0 * s;
+            let send_w = 42.0 * s;
             let send_rect = Rect::new(
                 layout.composer.x + layout.composer.width - send_w - 14.0 * s,
                 btn_y,
@@ -2565,11 +2778,6 @@ impl ChadApp for VibenetApp {
             let field_rect = Rect::new(field_x, cy, field_w, row_h);
             let text_snapshot = self.composer.text.clone();
             let can_send = !text_snapshot.trim().is_empty() || !self.pending_attachments.is_empty();
-            let send_label = if self.editing_message_id.is_some() {
-                "Save"
-            } else {
-                "Send"
-            };
             self.paint_field(
                 &mut layer,
                 Hit::Composer,
@@ -2580,14 +2788,16 @@ impl ChadApp for VibenetApp {
                 13.5 * s,
                 layout.composer,
             );
-            self.paint_button_styled(
+            self.paint_icon_button(
                 &mut layer,
                 Hit::SendMessage,
                 send_rect,
-                send_label,
-                13.5 * s,
+                Icon::Send,
+                18.0 * s,
                 can_send,
                 true,
+                false,
+                false,
                 layout.composer,
             );
         }
@@ -2630,11 +2840,11 @@ impl ChadApp for VibenetApp {
             );
 
             let voice_bar_h = if self.active_voice_channel_id.is_some() {
-                72.0 * s
+                68.0 * s
             } else {
                 0.0
             };
-            let bottom_bar_h = 66.0 * s;
+            let bottom_bar_h = 54.0 * s;
             let footer_h = bottom_bar_h + voice_bar_h;
             let list_clip = Rect::new(
                 sb.x,
@@ -2658,6 +2868,7 @@ impl ChadApp for VibenetApp {
             y += 20.0 * s;
 
             let channels_clone = self.channels.clone();
+            let isz = 15.0 * s;
             for ch in channels_clone.iter().filter(|c| c.kind == ChannelKind::Text) {
                 let r = Rect::new(sb.x + 8.0 * s, y, sb.width - 16.0 * s, 30.0 * s);
                 let active = self.active_channel_id.as_deref() == Some(ch.id.as_str());
@@ -2672,15 +2883,22 @@ impl ChadApp for VibenetApp {
                         list_clip,
                     );
                 }
+                let r_clip = intersect(r, list_clip);
+                layer.icon(
+                    Icon::Hash,
+                    if active || unread > 0 { 0xb5c9e0 } else { 0x6f7f96 },
+                    Rect::new(r.x + 9.0 * s, r.y + (r.height - isz) * 0.5, isz, isz),
+                    r_clip,
+                );
                 self.renderer.centered_label(
                     &mut layer,
-                    &format!("# {}", ch.name),
-                    Rect::new(r.x + 10.0 * s, r.y, r.width - 42.0 * s, r.height),
+                    &ch.name,
+                    Rect::new(r.x + 30.0 * s, r.y, r.width - 60.0 * s, r.height),
                     13.5 * s,
                     color(if active || unread > 0 { 0xf0f6ff } else { 0x9aa9be }),
                     active || unread > 0,
                     false,
-                    intersect(r, list_clip),
+                    r_clip,
                 );
                 if mentions > 0 || unread > 0 {
                     let badge = if mentions > 0 {
@@ -2713,7 +2931,7 @@ impl ChadApp for VibenetApp {
                         list_clip,
                     );
                 }
-                self.hit_rects.push((hit, intersect(r, list_clip)));
+                self.hit_rects.push((hit, r_clip));
                 y += 33.0 * s;
             }
 
@@ -2744,15 +2962,22 @@ impl ChadApp for VibenetApp {
                         list_clip,
                     );
                 }
+                let r_clip = intersect(r, list_clip);
+                layer.icon(
+                    Icon::Forum,
+                    if active || unread > 0 { 0xb5c9e0 } else { 0x6f7f96 },
+                    Rect::new(r.x + 9.0 * s, r.y + (r.height - isz) * 0.5, isz, isz),
+                    r_clip,
+                );
                 self.renderer.centered_label(
                     &mut layer,
-                    &format!("F  {}", ch.name),
-                    Rect::new(r.x + 10.0 * s, r.y, r.width - 42.0 * s, r.height),
+                    &ch.name,
+                    Rect::new(r.x + 30.0 * s, r.y, r.width - 60.0 * s, r.height),
                     13.5 * s,
                     color(if active || unread > 0 { 0xf0f6ff } else { 0x9aa9be }),
                     active || unread > 0,
                     false,
-                    intersect(r, list_clip),
+                    r_clip,
                 );
                 if unread > 0 {
                     let badge = unread.to_string();
@@ -2776,7 +3001,7 @@ impl ChadApp for VibenetApp {
                         list_clip,
                     );
                 }
-                self.hit_rects.push((hit, intersect(r, list_clip)));
+                self.hit_rects.push((hit, r_clip));
                 y += 33.0 * s;
             }
 
@@ -2807,17 +3032,24 @@ impl ChadApp for VibenetApp {
                         list_clip,
                     );
                 }
+                let r_clip = intersect(r, list_clip);
+                layer.icon(
+                    Icon::Speaker,
+                    if in_voice { 0x7be8a8 } else { 0x6f7f96 },
+                    Rect::new(r.x + 9.0 * s, r.y + (r.height - isz) * 0.5, isz, isz),
+                    r_clip,
+                );
                 self.renderer.centered_label(
                     &mut layer,
-                    &format!("V  {}", ch.name),
-                    Rect::new(r.x + 10.0 * s, r.y, r.width - 20.0 * s, r.height),
+                    &ch.name,
+                    Rect::new(r.x + 30.0 * s, r.y, r.width - 36.0 * s, r.height),
                     13.5 * s,
                     color(if in_voice { 0x8ef0b5 } else { 0x9aa9be }),
                     in_voice,
                     false,
-                    intersect(r, list_clip),
+                    r_clip,
                 );
-                self.hit_rects.push((hit, intersect(r, list_clip)));
+                self.hit_rects.push((hit, r_clip));
                 y += 32.0 * s;
 
                 for vp in voice_parts.iter().filter(|p| p.channel_id == ch.id) {
@@ -2836,10 +3068,7 @@ impl ChadApp for VibenetApp {
                     );
                     let mut tags = String::new();
                     if vp.streaming {
-                        tags.push_str(" [LIVE]");
-                    }
-                    if vp.muted {
-                        tags.push_str(" [MUTE]");
+                        tags.push_str("  LIVE");
                     }
                     self.renderer.centered_label(
                         &mut layer,
@@ -2885,25 +3114,40 @@ impl ChadApp for VibenetApp {
                     color(if online { 0x57c985 } else { 0x4d596b }),
                     list_clip,
                 );
-                let label = if m.kind == MemberKind::Bot {
-                    format!("{} [BOT]", m.handle)
-                } else {
-                    m.handle
-                };
-                self.renderer.centered_label(
+                let nw = self.renderer.centered_label(
                     &mut layer,
-                    &label,
-                    Rect::new(row.x + 14.0 * s, row.y, row.width - 14.0 * s, row.height),
+                    &m.handle,
+                    Rect::new(row.x + 14.0 * s, row.y, row.width - 54.0 * s, row.height),
                     13.0 * s,
                     color(if online { 0xd8e4f2 } else { 0x6f7e94 }),
                     false,
                     false,
                     list_clip,
                 );
+                if m.kind == MemberKind::Bot {
+                    let pill_h = 15.0 * s;
+                    let pill = Rect::new(
+                        row.x + 14.0 * s + nw + 6.0 * s,
+                        row.y + (row.height - pill_h) * 0.5,
+                        30.0 * s,
+                        pill_h,
+                    );
+                    layer.rounded(pill, [4.0 * s; 4], color(0x52429c), list_clip);
+                    self.renderer.centered_label(
+                        &mut layer,
+                        "BOT",
+                        pill,
+                        9.0 * s,
+                        color(0xf0ebff),
+                        true,
+                        true,
+                        list_clip,
+                    );
+                }
                 y += 24.0 * s;
             }
 
-            // Voice Connected Dock + Pair Device + subtle Releases footer
+            // Voice Connected Dock (icon buttons!) + Discord-style bottom-left User Dock
             let footer_top = sb.y + sb.height - footer_h;
             if let Some(vch_id) = self.active_voice_channel_id.clone() {
                 let vbar = Rect::new(sb.x, footer_top, sb.width, voice_bar_h);
@@ -2922,93 +3166,171 @@ impl ChadApp for VibenetApp {
                 self.renderer.centered_label(
                     &mut layer,
                     &format!("Voice Connected · {vname}"),
-                    Rect::new(vbar.x + 12.0 * s, vbar.y + 4.0 * s, vbar.width - 24.0 * s, 22.0 * s),
+                    Rect::new(vbar.x + 12.0 * s, vbar.y + 4.0 * s, vbar.width - 24.0 * s, 20.0 * s),
                     11.5 * s,
                     color(0x7be8a8),
                     true,
                     false,
                     vbar,
                 );
-                let bw = ((vbar.width - 28.0 * s) / 4.0).max(36.0 * s);
-                let by = vbar.y + 32.0 * s;
+                let bw = ((vbar.width - 32.0 * s) / 4.0).max(34.0 * s);
+                let by = vbar.y + 30.0 * s;
                 let bh = 28.0 * s;
-                let mut bx = vbar.x + 8.0 * s;
-                self.paint_button(
+                let mut bx = vbar.x + 10.0 * s;
+                self.paint_icon_button(
                     &mut layer,
                     Hit::VoiceMute,
                     Rect::new(bx, by, bw, bh),
-                    if self.voice_muted { "Unmute" } else { "Mute" },
-                    10.5 * s,
+                    if self.voice_muted { Icon::MicOff } else { Icon::Mic },
+                    16.0 * s,
+                    true,
+                    false,
                     self.voice_muted,
+                    false,
                     vbar,
                 );
                 bx += bw + 4.0 * s;
-                self.paint_button(
+                self.paint_icon_button(
                     &mut layer,
                     Hit::VoiceDeafen,
                     Rect::new(bx, by, bw, bh),
-                    if self.voice_deafened { "Undeaf" } else { "Deaf" },
-                    10.5 * s,
+                    if self.voice_deafened {
+                        Icon::HeadphonesOff
+                    } else {
+                        Icon::Headphones
+                    },
+                    16.0 * s,
+                    true,
+                    false,
                     self.voice_deafened,
+                    false,
                     vbar,
                 );
                 bx += bw + 4.0 * s;
-                self.paint_button(
+                self.paint_icon_button(
                     &mut layer,
                     Hit::VoiceShare,
                     Rect::new(bx, by, bw, bh),
-                    if self.voice_streaming { "Stop" } else { "Share" },
-                    10.5 * s,
+                    Icon::Monitor,
+                    16.0 * s,
+                    true,
                     self.voice_streaming,
+                    false,
+                    false,
                     vbar,
                 );
                 bx += bw + 4.0 * s;
-                self.paint_button(
+                self.paint_icon_button(
                     &mut layer,
                     Hit::VoiceLeave,
                     Rect::new(bx, by, bw, bh),
-                    "Leave",
-                    10.5 * s,
+                    Icon::PhoneOff,
+                    16.0 * s,
+                    true,
+                    false,
+                    true,
                     false,
                     vbar,
                 );
             }
 
             let footer = Rect::new(sb.x, sb.y + sb.height - bottom_bar_h, sb.width, bottom_bar_h);
-            layer.rect(footer, color(0x10141c), sb);
+            layer.rect(footer, color(0x0f131b), sb);
             layer.rect(
                 Rect::new(footer.x, footer.y, footer.width, 1.0),
                 color(0x1f2735),
                 sb,
             );
-            let pair_rect = Rect::new(
+            let my_handle = self
+                .self_member
+                .as_ref()
+                .map(|m| m.handle.clone())
+                .unwrap_or_else(|| "offline".into());
+            let av_d = 30.0 * s;
+            let av_rect = Rect::new(
                 footer.x + 10.0 * s,
-                footer.y + 8.0 * s,
-                footer.width - 20.0 * s,
-                30.0 * s,
+                footer.y + (footer.height - av_d) * 0.5,
+                av_d,
+                av_d,
             );
-            self.paint_button(
-                &mut layer,
-                Hit::PairDevice,
-                pair_rect,
-                "Pair Another Device",
-                12.0 * s,
-                false,
+            layer.rounded(
+                av_rect,
+                [av_d * 0.5; 4],
+                color(avatar_color(&my_handle)),
                 footer,
             );
-            let rel_rect = Rect::new(footer.x + 10.0 * s, footer.y + 42.0 * s, footer.width - 20.0 * s, 20.0 * s);
-            let rel_hover = self.controls.is_hovered(&Hit::OpenReleases);
+            let init: String = my_handle
+                .chars()
+                .find(|c| c.is_ascii_alphanumeric())
+                .unwrap_or('?')
+                .to_ascii_uppercase()
+                .to_string();
             self.renderer.centered_label(
                 &mut layer,
-                "Desktop Releases",
-                rel_rect,
-                10.5 * s,
-                color(if rel_hover { 0x67d4ff } else { 0x67778e }),
-                false,
+                &init,
+                av_rect,
+                13.0 * s,
+                color(0xf5f8fd),
+                true,
                 true,
                 footer,
             );
-            self.hit_rects.push((Hit::OpenReleases, rel_rect));
+            let dot_d = 9.0 * s;
+            layer.rounded(
+                Rect::new(av_rect.x + av_d - dot_d + 1.0, av_rect.y + av_d - dot_d + 1.0, dot_d, dot_d),
+                [dot_d * 0.5; 4],
+                color(if self.connected { 0x57c985 } else { 0x808c9e }),
+                footer,
+            );
+            let gear_sz = 30.0 * s;
+            let gear_rect = Rect::new(
+                footer.x + footer.width - gear_sz - 10.0 * s,
+                footer.y + (footer.height - gear_sz) * 0.5,
+                gear_sz,
+                gear_sz,
+            );
+            self.renderer.centered_label(
+                &mut layer,
+                &my_handle,
+                Rect::new(
+                    av_rect.x + av_d + 10.0 * s,
+                    footer.y + 8.0 * s,
+                    (gear_rect.x - av_rect.x - av_d - 16.0 * s).max(20.0),
+                    20.0 * s,
+                ),
+                13.0 * s,
+                color(0xe6eef8),
+                true,
+                false,
+                footer,
+            );
+            self.renderer.centered_label(
+                &mut layer,
+                if self.connected { "Online" } else { "Offline" },
+                Rect::new(
+                    av_rect.x + av_d + 10.0 * s,
+                    footer.y + 27.0 * s,
+                    (gear_rect.x - av_rect.x - av_d - 16.0 * s).max(20.0),
+                    16.0 * s,
+                ),
+                10.5 * s,
+                color(0x7c8ea6),
+                false,
+                false,
+                footer,
+            );
+            self.paint_icon_button(
+                &mut layer,
+                Hit::OpenSettings,
+                gear_rect,
+                Icon::Gear,
+                17.0 * s,
+                true,
+                false,
+                false,
+                false,
+                footer,
+            );
         }
 
         // 6. Active modal overlay
@@ -3019,8 +3341,13 @@ impl ChadApp for VibenetApp {
 
             let cw = (440.0 * s).min(layout.screen.width - 32.0 * s);
             let ch = match &self.modal {
-                Some(Modal::NewThread { .. }) => 340.0 * s,
-                Some(Modal::PairCode { .. }) => 240.0 * s,
+                Some(Modal::Settings { pair_info, .. }) => {
+                    if pair_info.is_some() {
+                        300.0 * s
+                    } else {
+                        220.0 * s
+                    }
+                }
                 Some(Modal::Feedback { .. }) => 280.0 * s,
                 _ => 320.0 * s,
             };
@@ -3053,36 +3380,23 @@ impl ChadApp for VibenetApp {
                     *busy,
                     None,
                 )),
-                Some(Modal::NewThread {
-                    title,
-                    body,
-                    focus,
-                    error,
-                    ..
+                Some(Modal::Settings {
+                    pair_info,
+                    pair_status,
                 }) => Some((
                     1u8,
-                    title.text.clone(),
-                    body.text.clone(),
-                    String::new(),
-                    *focus,
-                    error.clone(),
-                    false,
-                    None,
-                )),
-                Some(Modal::PairCode { info, status }) => Some((
-                    2u8,
-                    status.clone(),
+                    pair_status.clone().unwrap_or_default(),
                     String::new(),
                     String::new(),
                     0,
                     None,
                     false,
-                    info.clone(),
+                    pair_info.clone(),
                 )),
                 Some(Modal::Feedback {
                     body, error, busy, ..
                 }) => Some((
-                    3u8,
+                    2u8,
                     body.text.clone(),
                     String::new(),
                     String::new(),
@@ -3213,115 +3527,52 @@ impl ChadApp for VibenetApp {
                     1 => {
                         self.renderer.label(
                             &mut layer,
-                            "Create Forum Thread",
+                            "Settings",
                             Vec2::new(card.x + pad, card.y + pad),
                             17.0 * s,
                             color(0xeff5fc),
                             true,
                             card,
                         );
+                        let who = self
+                            .self_member
+                            .as_ref()
+                            .map(|m| format!("Signed in as @{} on {}", m.handle, self.server_name))
+                            .unwrap_or_else(|| self.server_name.clone());
                         self.renderer.label(
                             &mut layer,
-                            "Title",
-                            Vec2::new(card.x + pad, card.y + 52.0 * s),
-                            12.0 * s,
-                            color(0x8c9cb3),
-                            false,
-                            card,
-                        );
-                        self.paint_field(
-                            &mut layer,
-                            Hit::ModalField(0),
-                            Rect::new(card.x + pad, card.y + 70.0 * s, fw, 34.0 * s),
-                            &a,
-                            "Thread title",
-                            focus == 0,
-                            13.5 * s,
-                            card,
-                        );
-                        self.renderer.label(
-                            &mut layer,
-                            "Opening Post (Markdown)",
-                            Vec2::new(card.x + pad, card.y + 114.0 * s),
-                            12.0 * s,
-                            color(0x8c9cb3),
-                            false,
-                            card,
-                        );
-                        self.paint_field(
-                            &mut layer,
-                            Hit::ModalField(1),
-                            Rect::new(card.x + pad, card.y + 132.0 * s, fw, 120.0 * s),
-                            &b,
-                            "Write your post...",
-                            focus == 1,
-                            13.5 * s,
-                            card,
-                        );
-                        if let Some(err) = err {
-                            self.renderer.label(
-                                &mut layer,
-                                &err,
-                                Vec2::new(card.x + pad, card.y + 258.0 * s),
-                                12.0 * s,
-                                color(0xeb7882),
-                                false,
-                                card,
-                            );
-                        }
-                        self.paint_button(
-                            &mut layer,
-                            Hit::ModalCancel,
-                            Rect::new(
-                                card.x + pad,
-                                card.y + card.height - pad - 34.0 * s,
-                                88.0 * s,
-                                34.0 * s,
-                            ),
-                            "Cancel",
-                            13.0 * s,
-                            false,
-                            card,
-                        );
-                        self.paint_button(
-                            &mut layer,
-                            Hit::ModalSubmit,
-                            Rect::new(
-                                card.x + card.width - pad - 130.0 * s,
-                                card.y + card.height - pad - 34.0 * s,
-                                130.0 * s,
-                                34.0 * s,
-                            ),
-                            "Create Thread",
-                            13.5 * s,
-                            true,
-                            card,
-                        );
-                    }
-                    2 => {
-                        self.renderer.label(
-                            &mut layer,
-                            "Pair Another Device",
-                            Vec2::new(card.x + pad, card.y + pad),
-                            17.0 * s,
-                            color(0xeff5fc),
-                            true,
-                            card,
-                        );
-                        self.renderer.label(
-                            &mut layer,
-                            &a,
-                            Vec2::new(card.x + pad, card.y + 52.0 * s),
+                            &who,
+                            Vec2::new(card.x + pad, card.y + 50.0 * s),
                             12.5 * s,
                             color(0x9fb0c7),
                             false,
                             card,
                         );
+                        self.renderer.label(
+                            &mut layer,
+                            "DEVICES",
+                            Vec2::new(card.x + pad, card.y + 84.0 * s),
+                            10.5 * s,
+                            color(0x6d7d94),
+                            true,
+                            card,
+                        );
                         if let Some(info) = pair_info {
+                            if !a.is_empty() {
+                                self.renderer.label(
+                                    &mut layer,
+                                    &a,
+                                    Vec2::new(card.x + pad, card.y + 104.0 * s),
+                                    12.0 * s,
+                                    color(0x7be8a8),
+                                    false,
+                                    card,
+                                );
+                            }
                             self.renderer.wrapped_text(
                                 &mut layer,
                                 &info.invite_url,
-                                Vec2::new(card.x + pad, card.y + 80.0 * s),
+                                Vec2::new(card.x + pad, card.y + 130.0 * s),
                                 fw,
                                 12.0 * s,
                                 color(0x88c8f5),
@@ -3331,7 +3582,7 @@ impl ChadApp for VibenetApp {
                             self.paint_button(
                                 &mut layer,
                                 Hit::ModalCopyUrl,
-                                Rect::new(card.x + pad, card.y + 132.0 * s, 110.0 * s, 32.0 * s),
+                                Rect::new(card.x + pad, card.y + 186.0 * s, 114.0 * s, 32.0 * s),
                                 "Copy Link",
                                 12.5 * s,
                                 true,
@@ -3341,9 +3592,9 @@ impl ChadApp for VibenetApp {
                                 &mut layer,
                                 Hit::ModalCopyCode,
                                 Rect::new(
-                                    card.x + pad + 120.0 * s,
-                                    card.y + 132.0 * s,
-                                    110.0 * s,
+                                    card.x + pad + 124.0 * s,
+                                    card.y + 186.0 * s,
+                                    114.0 * s,
                                     32.0 * s,
                                 ),
                                 "Copy Code",
@@ -3351,6 +3602,27 @@ impl ChadApp for VibenetApp {
                                 false,
                                 card,
                             );
+                        } else {
+                            self.paint_button(
+                                &mut layer,
+                                Hit::PairDevice,
+                                Rect::new(card.x + pad, card.y + 108.0 * s, 180.0 * s, 34.0 * s),
+                                "Pair Another Device",
+                                12.5 * s,
+                                true,
+                                card,
+                            );
+                            if !a.is_empty() {
+                                self.renderer.label(
+                                    &mut layer,
+                                    &a,
+                                    Vec2::new(card.x + pad, card.y + 150.0 * s),
+                                    12.0 * s,
+                                    color(0x9fb0c7),
+                                    false,
+                                    card,
+                                );
+                            }
                         }
                         self.paint_button(
                             &mut layer,
@@ -3497,14 +3769,16 @@ impl ChadApp for VibenetApp {
                 fb_rect.height - 2.0,
             );
             layer.rounded(inner, [fb_d * 0.5; 4], color(fill), layout.screen);
-            self.renderer.centered_label(
-                &mut layer,
-                "\u{2709}",
-                fb_rect,
-                14.5 * s,
-                color(if hovered { 0x67d4ff } else { 0xc5d4e8 }),
-                false,
-                true,
+            let isz = 15.0 * s;
+            layer.icon(
+                Icon::Mail,
+                if hovered { 0x67d4ff } else { 0xc5d4e8 },
+                Rect::new(
+                    fb_rect.x + (fb_rect.width - isz) * 0.5,
+                    fb_rect.y + (fb_rect.height - isz) * 0.5,
+                    isz,
+                    isz,
+                ),
                 layout.screen,
             );
             self.hit_rects.push((Hit::FeedbackButton, fb_rect));

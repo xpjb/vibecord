@@ -1,4 +1,5 @@
 pub mod app;
+pub mod icons;
 pub mod net;
 pub mod platform;
 pub mod render;

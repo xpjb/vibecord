@@ -1,3 +1,4 @@
+use crate::icons::Icon;
 use barkdown::{Document, Faces, Preview, Scene, Theme};
 use chad::{Ctx, wgpu};
 use sanscale::{
@@ -77,15 +78,21 @@ struct Shape {
 #[derive(Default)]
 pub struct Layer {
     rects: Vec<Shape>,
-    boundaries: Vec<(usize, usize, usize)>,
+    boundaries: Vec<(usize, usize, usize, usize)>,
     pub draws: Vec<Draw>,
     pub images: Vec<(String, Rect, Rect)>,
+    pub icons: Vec<(Icon, u32, Rect, Rect)>,
 }
 
 impl Layer {
     pub fn above(&mut self) {
-        let end = (self.rects.len(), self.draws.len(), self.images.len());
-        if end != (0, 0, 0) && self.boundaries.last() != Some(&end) {
+        let end = (
+            self.rects.len(),
+            self.draws.len(),
+            self.images.len(),
+            self.icons.len(),
+        );
+        if end != (0, 0, 0, 0) && self.boundaries.last() != Some(&end) {
             self.boundaries.push(end);
         }
     }
@@ -109,6 +116,12 @@ impl Layer {
     pub fn image(&mut self, id: String, rect: Rect, clip: Rect) {
         if intersect(rect, clip).width > 0.0 && intersect(rect, clip).height > 0.0 {
             self.images.push((id, rect, clip));
+        }
+    }
+
+    pub fn icon(&mut self, icon: Icon, hex_color: u32, rect: Rect, clip: Rect) {
+        if intersect(rect, clip).width > 0.0 && intersect(rect, clip).height > 0.0 {
+            self.icons.push((icon, hex_color, rect, clip));
         }
     }
 }
@@ -189,6 +202,7 @@ pub struct Renderer {
     pub ui_bold: FontChainHandle,
     pub mono: FontChainHandle,
     images: HashMap<String, CachedImage>,
+    icon_cache: HashMap<(Icon, u32, u32), wgpu::BindGroup>,
     markdown: HashMap<String, CachedMarkdown>,
     next_namespace: u32,
 }
@@ -400,6 +414,7 @@ impl Renderer {
             ui_bold,
             mono,
             images: HashMap::new(),
+            icon_cache: HashMap::new(),
             markdown: HashMap::new(),
             next_namespace: 1,
         })
@@ -712,16 +727,80 @@ impl Renderer {
         self.text.set_pixel_scale(ctx.scale_factor() as f32);
 
         let mut boundaries = layer.boundaries.clone();
-        let end = (layer.rects.len(), layer.draws.len(), layer.images.len());
+        let end = (
+            layer.rects.len(),
+            layer.draws.len(),
+            layer.images.len(),
+            layer.icons.len(),
+        );
         if boundaries.last() != Some(&end) {
             boundaries.push(end);
+        }
+
+        // Rasterize and cache any newly requested icons before encoding the render pass.
+        for &(icon, hex_color, rect, _) in &layer.icons {
+            let px = (rect.width.max(rect.height).round() as u32).clamp(8, 128);
+            let key = (icon, px, hex_color);
+            if !self.icon_cache.contains_key(&key) {
+                let rgba = icon.rasterize(px, hex_color);
+                let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("vibenet-icon"),
+                    size: wgpu::Extent3d {
+                        width: px,
+                        height: px,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                ctx.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * px),
+                        rows_per_image: Some(px),
+                    },
+                    wgpu::Extent3d {
+                        width: px,
+                        height: px,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let tex_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("vibenet-icon-bg"),
+                    layout: &self.image_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&tex_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                        },
+                    ],
+                });
+                self.icon_cache.insert(key, bg);
+            }
         }
 
         let mut quad_slices = Vec::with_capacity(boundaries.len());
         let mut text_batches = Vec::with_capacity(boundaries.len());
         let mut image_slices = Vec::with_capacity(boundaries.len());
+        let mut icon_slices = Vec::with_capacity(boundaries.len());
 
-        let mut prev = (0usize, 0usize, 0usize);
+        let mut prev = (0usize, 0usize, 0usize, 0usize);
         for next in boundaries {
             let mut verts_by_clip: Vec<(Rect, Vec<QuadVertex>)> = Vec::new();
             for shape in &layer.rects[prev.0..next.0] {
@@ -776,6 +855,22 @@ impl Renderer {
                 }
             }
             image_slices.push(img_draws);
+
+            let mut ic_draws = Vec::new();
+            for &(icon, hex_color, rect, clip) in &layer.icons[prev.3..next.3] {
+                let clip = intersect(clip, Rect::new(0.0, 0.0, sw_f, sh_f));
+                if clip.width > 0.0 && clip.height > 0.0 {
+                    let px = (rect.width.max(rect.height).round() as u32).clamp(8, 128);
+                    let iv = image_vertices(rect, sw_f, sh_f);
+                    let buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("vibenet-icon-quad"),
+                        contents: bytemuck::cast_slice(&iv),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                    ic_draws.push(((icon, px, hex_color), clip, buf));
+                }
+            }
+            icon_slices.push(ic_draws);
             prev = next;
         }
 
@@ -822,6 +917,17 @@ impl Renderer {
                         if let Some(img) = self.images.get(id) {
                             set_scissor(&mut pass, *clip, sw, sh);
                             pass.set_bind_group(0, &img.bind_group, &[]);
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            pass.draw(0..6, 0..1);
+                        }
+                    }
+                }
+                if !icon_slices[idx].is_empty() {
+                    pass.set_pipeline(&self.image_pipeline);
+                    for (key, clip, buf) in &icon_slices[idx] {
+                        if let Some(bg) = self.icon_cache.get(key) {
+                            set_scissor(&mut pass, *clip, sw, sh);
+                            pass.set_bind_group(0, bg, &[]);
                             pass.set_vertex_buffer(0, buf.slice(..));
                             pass.draw(0..6, 0..1);
                         }

@@ -3700,6 +3700,7 @@ dependencies = [
  "sanscale",
  "serde",
  "serde_json",
+ "tiny-skia 0.11.4",
  "tokio",
  "tokio-tungstenite 0.28.0",
  "vibenet-proto",
