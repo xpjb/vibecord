@@ -1,0 +1,34 @@
+[workspace]
+members = [
+    "crates/proto",
+    "crates/server",
+    "crates/client",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+vibenet-proto = { path = "crates/proto" }
+chad = { path = "../chad" }
+sanscale = { path = "../sanscale" }
+barkdown = { path = "../barkdown", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+log = "0.4"
+
+[patch."https://github.com/xpjb/sanscale"]
+sanscale = { path = "../sanscale" }
+
+[patch."https://github.com/xpjb/chad"]
+chad = { path = "../chad" }
+
+[patch."https://github.com/xpjb/barkdown"]
+barkdown = { path = "../barkdown" }
+
+[profile.release]
+strip = true
+lto = "thin"

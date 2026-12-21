@@ -1,0 +1,7 @@
+/target
+/web-dist
+*.db
+*.db-wal
+*.db-shm
+crash.log
+.DS_Store

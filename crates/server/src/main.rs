@@ -1,0 +1,73 @@
+use std::{env, net::SocketAddr, path::PathBuf};
+use vibenet_server::ServerConfig;
+
+#[tokio::main]
+async fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let mut public_listen: SocketAddr = env::var("VIBENET_PUBLIC_LISTEN")
+        .unwrap_or_else(|_| "127.0.0.1:8080".into())
+        .parse()
+        .expect("valid VIBENET_PUBLIC_LISTEN");
+    let mut admin_listen: SocketAddr = env::var("VIBENET_ADMIN_LISTEN")
+        .unwrap_or_else(|_| "127.0.0.1:8081".into())
+        .parse()
+        .expect("valid VIBENET_ADMIN_LISTEN");
+    let mut public_url =
+        env::var("VIBENET_PUBLIC_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+    let mut data_dir = PathBuf::from(env::var("VIBENET_DATA_DIR").unwrap_or_else(|_| "data".into()));
+    let mut web_dir =
+        PathBuf::from(env::var("VIBENET_WEB_DIR").unwrap_or_else(|_| "web-dist".into()));
+    let mut fonts_dir =
+        PathBuf::from(env::var("VIBENET_FONTS_DIR").unwrap_or_else(|_| "assets/fonts".into()));
+
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--public-listen" => {
+                public_listen = args
+                    .next()
+                    .expect("value for --public-listen")
+                    .parse()
+                    .expect("valid socket addr");
+            }
+            "--admin-listen" => {
+                admin_listen = args
+                    .next()
+                    .expect("value for --admin-listen")
+                    .parse()
+                    .expect("valid socket addr");
+            }
+            "--public-url" => public_url = args.next().expect("value for --public-url"),
+            "--data-dir" => data_dir = PathBuf::from(args.next().expect("value for --data-dir")),
+            "--web-dir" => web_dir = PathBuf::from(args.next().expect("value for --web-dir")),
+            "--fonts-dir" => {
+                fonts_dir = PathBuf::from(args.next().expect("value for --fonts-dir"));
+            }
+            "--help" | "-h" => {
+                eprintln!(
+                    "vibenetd [--public-listen ADDR] [--admin-listen ADDR] [--public-url URL] [--data-dir DIR] [--web-dir DIR] [--fonts-dir DIR]"
+                );
+                return;
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let config = ServerConfig {
+        public_listen,
+        admin_listen,
+        public_url,
+        data_dir,
+        web_dir,
+        fonts_dir,
+    };
+
+    if let Err(err) = vibenet_server::serve(config).await {
+        log::error!("{err}");
+        std::process::exit(1);
+    }
+}

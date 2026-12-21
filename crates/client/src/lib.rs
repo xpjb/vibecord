@@ -1,0 +1,50 @@
+pub mod app;
+pub mod net;
+pub mod render;
+pub mod storage;
+pub mod ui;
+
+pub use app::VibenetApp;
+pub use render::FontPack;
+
+use chad::{Config, RedrawMode};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_native() -> Result<(), String> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let cfg = Config {
+        title: "Vibenet".into(),
+        size: (1220, 780),
+        redraw: RedrawMode::OnDemand,
+        ..Default::default()
+    };
+    chad::run(cfg, |ctx| {
+        let fonts = FontPack::load_native()?;
+        VibenetApp::new(ctx, fonts)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn start_web(sans: Vec<u8>, bold: Vec<u8>, italic: Vec<u8>, mono: Vec<u8>) -> Result<(), String> {
+    use sanscale::FontData;
+    use std::sync::Arc;
+
+    let fonts = FontPack {
+        sans: Arc::new(sans) as FontData,
+        sans_bold: Arc::new(bold) as FontData,
+        sans_italic: Arc::new(italic) as FontData,
+        mono: Arc::new(mono) as FontData,
+    };
+    let mut fonts_opt = Some(fonts);
+    let cfg = Config {
+        title: "Vibenet".into(),
+        size: (1280, 800),
+        redraw: RedrawMode::OnDemand,
+        ..Default::default()
+    };
+    chad::run(cfg, move |ctx| {
+        let f = fonts_opt.take().ok_or("fonts already consumed")?;
+        VibenetApp::new(ctx, f)
+    })
+}

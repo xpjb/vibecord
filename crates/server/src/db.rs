@@ -1,0 +1,1183 @@
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use uuid::Uuid;
+use vibenet_proto::{
+    AdminDeviceSummary, AdminInviteSummary, AdminMemberSummary, Attachment, Channel, ChannelKind,
+    Member, MemberKind, Message, Thread, normalize_channel_name, normalize_handle,
+};
+
+#[derive(Debug)]
+pub enum StoreError {
+    BadRequest(&'static str, String),
+    Unauthorized(&'static str, String),
+    Forbidden(&'static str, String),
+    NotFound(&'static str, String),
+    Conflict(&'static str, String),
+    Internal(String),
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Internal(err.to_string())
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Internal(err.to_string())
+    }
+}
+
+pub struct CreatedInvite {
+    pub id: String,
+    pub code: String,
+    pub expires_at: i64,
+}
+
+pub struct RedeemedInvite {
+    pub member: Member,
+    pub device_id: String,
+    pub access_token: String,
+    pub created_member: bool,
+}
+
+pub struct StoredAttachment {
+    pub meta: Attachment,
+    pub path: PathBuf,
+}
+
+pub struct StatusCounts {
+    pub total_members: usize,
+    pub total_channels: usize,
+    pub total_threads: i64,
+    pub total_messages: i64,
+    pub blob_bytes: u64,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+    blob_dir: PathBuf,
+}
+
+impl Store {
+    pub fn open(data_dir: &Path) -> Result<Self, StoreError> {
+        fs::create_dir_all(data_dir)?;
+        let blob_dir = data_dir.join("blobs");
+        fs::create_dir_all(&blob_dir)?;
+
+        let db_path = data_dir.join("vibenet.db");
+        let conn = Connection::open(db_path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000i64)?;
+
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS members (
+                id TEXT PRIMARY KEY,
+                handle TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                kind TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                revoked_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS devices (
+                id TEXT PRIMARY KEY,
+                member_id TEXT NOT NULL REFERENCES members(id),
+                label TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL,
+                last_seen_at INTEGER,
+                revoked_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS invites (
+                id TEXT PRIMARY KEY,
+                code_hash TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL,
+                label TEXT NOT NULL,
+                target_member_id TEXT REFERENCES members(id),
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                redeemed_at INTEGER,
+                revoked_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS channels (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                kind TEXT NOT NULL,
+                topic TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS threads (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                author_id TEXT NOT NULL REFERENCES members(id),
+                created_at INTEGER NOT NULL,
+                last_message_at INTEGER NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_threads_channel ON threads(channel_id, last_message_at DESC);
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                author_id TEXT NOT NULL REFERENCES members(id),
+                body TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                edited_at INTEGER,
+                deleted_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_stream ON messages(channel_id, thread_id, seq);
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY,
+                message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+                uploader_id TEXT NOT NULL REFERENCES members(id),
+                filename TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                blake3_hex TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_attachments_msg ON attachments(message_id);
+            ",
+        )?;
+
+        let channel_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0))?;
+        if channel_count == 0 {
+            let now = Utc::now().timestamp();
+            conn.execute(
+                "INSERT INTO channels (id, name, kind, topic, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![Uuid::new_v4().to_string(), "general", "text", "General chat", 0i64, now],
+            )?;
+            conn.execute(
+                "INSERT INTO channels (id, name, kind, topic, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![Uuid::new_v4().to_string(), "forum", "forum", "Threaded discussions", 1i64, now],
+            )?;
+        }
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+            blob_dir,
+        })
+    }
+
+    pub fn create_invite(
+        &self,
+        kind: MemberKind,
+        label: &str,
+        target_member_id: Option<&str>,
+        ttl_secs: i64,
+    ) -> Result<CreatedInvite, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        let expires_at = now + ttl_secs.clamp(60, 30 * 86400);
+        if let Some(member_id) = target_member_id {
+            let exists: Option<Option<i64>> = conn
+                .query_row(
+                    "SELECT revoked_at FROM members WHERE id = ?1",
+                    params![member_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match exists {
+                None => return Err(StoreError::NotFound("member_not_found", "member not found".into())),
+                Some(Some(_)) => return Err(StoreError::BadRequest("member_revoked", "cannot pair a revoked member".into())),
+                Some(None) => {}
+            }
+        }
+        let id = Uuid::new_v4().to_string();
+        let code = mint_secret();
+        let code_hash = hash_secret(&code);
+        conn.execute(
+            "INSERT INTO invites (id, code_hash, kind, label, target_member_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, code_hash, kind.as_str(), label.trim(), target_member_id, now, expires_at],
+        )?;
+        Ok(CreatedInvite { id, code, expires_at })
+    }
+
+    pub fn list_invites(&self) -> Result<Vec<AdminInviteSummary>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, label, target_member_id, created_at, expires_at, redeemed_at, revoked_at
+             FROM invites ORDER BY created_at DESC LIMIT 200",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let kind_str: String = r.get(1)?;
+            Ok(AdminInviteSummary {
+                id: r.get(0)?,
+                kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
+                label: r.get(2)?,
+                target_member_id: r.get(3)?,
+                created_at: r.get(4)?,
+                expires_at: r.get(5)?,
+                redeemed_at: r.get(6)?,
+                revoked_at: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn revoke_invite(&self, invite_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        let updated = conn.execute(
+            "UPDATE invites SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2",
+            params![now, invite_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound("invite_not_found", "invite not found".into()));
+        }
+        Ok(())
+    }
+
+    pub fn redeem_invite(
+        &self,
+        code: &str,
+        handle: Option<&str>,
+        device_label: &str,
+    ) -> Result<RedeemedInvite, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = Utc::now().timestamp();
+        let code_hash = hash_secret(code.trim());
+
+        let invite: Option<(String, String, Option<String>, i64, Option<i64>, Option<i64>)> = tx
+            .query_row(
+                "SELECT id, kind, target_member_id, expires_at, redeemed_at, revoked_at FROM invites WHERE code_hash = ?1",
+                params![code_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+
+        let (invite_id, kind_str, target_member_id, expires_at, redeemed_at, revoked_at) = invite
+            .ok_or_else(|| StoreError::Unauthorized("invalid_invite", "invite code is invalid".into()))?;
+
+        if revoked_at.is_some() {
+            return Err(StoreError::Unauthorized("invite_revoked", "invite has been revoked".into()));
+        }
+        if redeemed_at.is_some() {
+            return Err(StoreError::Unauthorized("invite_used", "invite has already been redeemed".into()));
+        }
+        if expires_at < now {
+            return Err(StoreError::Unauthorized("invite_expired", "invite has expired".into()));
+        }
+
+        let (member, created_member) = if let Some(member_id) = target_member_id {
+            let row: Option<(String, String, String, i64, Option<i64>)> = tx
+                .query_row(
+                    "SELECT id, handle, kind, created_at, revoked_at FROM members WHERE id = ?1",
+                    params![member_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let (id, handle, mk, created_at, m_revoked) =
+                row.ok_or_else(|| StoreError::NotFound("member_not_found", "target member missing".into()))?;
+            if m_revoked.is_some() {
+                return Err(StoreError::Forbidden("member_revoked", "member is revoked".into()));
+            }
+            (
+                Member {
+                    id,
+                    handle,
+                    kind: MemberKind::from_str(&mk).unwrap_or(MemberKind::User),
+                    created_at,
+                },
+                false,
+            )
+        } else {
+            let raw_handle = handle.unwrap_or("");
+            let normalized = normalize_handle(raw_handle)
+                .map_err(|msg| StoreError::BadRequest("invalid_handle", msg.into()))?;
+            let taken: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM members WHERE handle = ?1",
+                    params![normalized],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if taken.is_some() {
+                return Err(StoreError::Conflict("handle_taken", "handle is already in use".into()));
+            }
+            let kind = MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User);
+            let id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO members (id, handle, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![id, normalized, kind.as_str(), now],
+            )?;
+            (
+                Member {
+                    id,
+                    handle: normalized,
+                    kind,
+                    created_at: now,
+                },
+                true,
+            )
+        };
+
+        let device_id = Uuid::new_v4().to_string();
+        let access_token = mint_secret();
+        let token_hash = hash_secret(&access_token);
+        let label = {
+            let trimmed = device_label.trim();
+            if trimmed.is_empty() {
+                "device"
+            } else {
+                &trimmed[..trimmed.len().min(64)]
+            }
+        };
+
+        tx.execute(
+            "INSERT INTO devices (id, member_id, label, token_hash, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![device_id, member.id, label, token_hash, now],
+        )?;
+        tx.execute(
+            "UPDATE invites SET redeemed_at = ?1 WHERE id = ?2",
+            params![now, invite_id],
+        )?;
+        tx.commit()?;
+
+        Ok(RedeemedInvite {
+            member,
+            device_id,
+            access_token,
+            created_member,
+        })
+    }
+
+    pub fn authenticate_token(&self, token: &str) -> Result<(Member, String), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let token_hash = hash_secret(token.trim());
+        let row: Option<(String, String, String, String, i64, Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT d.id, m.id, m.handle, m.kind, m.created_at, d.revoked_at, m.revoked_at
+                 FROM devices d JOIN members m ON m.id = d.member_id
+                 WHERE d.token_hash = ?1",
+                params![token_hash],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (device_id, member_id, handle, kind_str, created_at, d_revoked, m_revoked) = row
+            .ok_or_else(|| StoreError::Unauthorized("invalid_token", "invalid bearer token".into()))?;
+        if d_revoked.is_some() || m_revoked.is_some() {
+            return Err(StoreError::Unauthorized("token_revoked", "access has been revoked".into()));
+        }
+        let now = Utc::now().timestamp();
+        let _ = conn.execute(
+            "UPDATE devices SET last_seen_at = ?1 WHERE id = ?2",
+            params![now, device_id],
+        );
+        Ok((
+            Member {
+                id: member_id,
+                handle,
+                kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
+                created_at,
+            },
+            device_id,
+        ))
+    }
+
+    pub fn list_active_members(&self) -> Result<Vec<Member>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, handle, kind, created_at FROM members WHERE revoked_at IS NULL ORDER BY handle ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let kind_str: String = r.get(2)?;
+            Ok(Member {
+                id: r.get(0)?,
+                handle: r.get(1)?,
+                kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
+                created_at: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_members_admin(&self, online_ids: &[String]) -> Result<Vec<AdminMemberSummary>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut m_stmt = conn.prepare(
+            "SELECT id, handle, kind, created_at, revoked_at FROM members ORDER BY created_at ASC",
+        )?;
+        let member_rows = m_stmt.query_map([], |r| {
+            let kind_str: String = r.get(2)?;
+            Ok((
+                Member {
+                    id: r.get(0)?,
+                    handle: r.get(1)?,
+                    kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
+                    created_at: r.get(3)?,
+                },
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        })?;
+
+        let mut d_stmt = conn.prepare(
+            "SELECT id, member_id, label, created_at, last_seen_at, revoked_at FROM devices ORDER BY created_at ASC",
+        )?;
+        let device_rows = d_stmt.query_map([], |r| {
+            Ok(AdminDeviceSummary {
+                id: r.get(0)?,
+                member_id: r.get(1)?,
+                label: r.get(2)?,
+                created_at: r.get(3)?,
+                last_seen_at: r.get(4)?,
+                revoked_at: r.get(5)?,
+            })
+        })?;
+
+        let mut devices_all = Vec::new();
+        for d in device_rows {
+            devices_all.push(d?);
+        }
+
+        let mut out = Vec::new();
+        for m in member_rows {
+            let (member, revoked_at) = m?;
+            let online = online_ids.iter().any(|id| id == &member.id);
+            let devices = devices_all
+                .iter()
+                .filter(|d| d.member_id == member.id)
+                .cloned()
+                .collect();
+            out.push(AdminMemberSummary {
+                member,
+                online,
+                revoked_at,
+                devices,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn revoke_member(&self, member_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        let updated = conn.execute(
+            "UPDATE members SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2",
+            params![now, member_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound("member_not_found", "member not found".into()));
+        }
+        conn.execute(
+            "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?1) WHERE member_id = ?2",
+            params![now, member_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_device(&self, device_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        let updated = conn.execute(
+            "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2",
+            params![now, device_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound("device_not_found", "device not found".into()));
+        }
+        Ok(())
+    }
+
+    pub fn list_channels(&self) -> Result<Vec<Channel>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, topic, position, created_at FROM channels ORDER BY position ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let kind_str: String = r.get(2)?;
+            Ok(Channel {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                kind: ChannelKind::from_str(&kind_str).unwrap_or(ChannelKind::Text),
+                topic: r.get(3)?,
+                position: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_channel(
+        &self,
+        raw_name: &str,
+        kind: ChannelKind,
+        topic: Option<&str>,
+    ) -> Result<Channel, StoreError> {
+        let name = normalize_channel_name(raw_name)
+            .map_err(|msg| StoreError::BadRequest("invalid_channel_name", msg.into()))?;
+        let conn = self.conn.lock().unwrap();
+        let taken: Option<String> = conn
+            .query_row(
+                "SELECT id FROM channels WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if taken.is_some() {
+            return Err(StoreError::Conflict("channel_exists", "channel name already exists".into()));
+        }
+        let max_pos: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(position), -1) FROM channels",
+            [],
+            |r| r.get(0),
+        )?;
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+        let topic_clean = topic.unwrap_or("").trim();
+        let topic_str = &topic_clean[..topic_clean.len().min(200)];
+        conn.execute(
+            "INSERT INTO channels (id, name, kind, topic, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, name, kind.as_str(), topic_str, max_pos + 1, now],
+        )?;
+        Ok(Channel {
+            id,
+            name,
+            kind,
+            topic: topic_str.to_owned(),
+            position: max_pos + 1,
+            created_at: now,
+        })
+    }
+
+    pub fn delete_channel(&self, channel_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute("DELETE FROM channels WHERE id = ?1", params![channel_id])?;
+        if deleted == 0 {
+            return Err(StoreError::NotFound("channel_not_found", "channel not found".into()));
+        }
+        Ok(())
+    }
+
+    pub fn list_threads(&self, channel_id: &str) -> Result<Vec<Thread>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let kind: Option<String> = conn
+            .query_row(
+                "SELECT kind FROM channels WHERE id = ?1",
+                params![channel_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match kind.as_deref().and_then(ChannelKind::from_str) {
+            None => return Err(StoreError::NotFound("channel_not_found", "channel not found".into())),
+            Some(ChannelKind::Text) => {
+                return Err(StoreError::BadRequest("not_a_forum", "channel is not a forum".into()));
+            }
+            Some(ChannelKind::Forum) => {}
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT id, channel_id, title, author_id, created_at, last_message_at, message_count
+             FROM threads WHERE channel_id = ?1 ORDER BY last_message_at DESC",
+        )?;
+        let rows = stmt.query_map(params![channel_id], |r| {
+            Ok(Thread {
+                id: r.get(0)?,
+                channel_id: r.get(1)?,
+                title: r.get(2)?,
+                author_id: r.get(3)?,
+                created_at: r.get(4)?,
+                last_message_at: r.get(5)?,
+                message_count: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_thread(
+        &self,
+        channel_id: &str,
+        author_id: &str,
+        title: &str,
+        body: &str,
+        attachment_ids: &[String],
+    ) -> Result<(Thread, Message), StoreError> {
+        let title = title.trim();
+        if title.is_empty() || title.len() > 140 {
+            return Err(StoreError::BadRequest("invalid_title", "thread title must be 1 to 140 chars".into()));
+        }
+        if body.trim().is_empty() && attachment_ids.is_empty() {
+            return Err(StoreError::BadRequest("empty_message", "opening post cannot be empty".into()));
+        }
+        if body.len() > 32 * 1024 {
+            return Err(StoreError::BadRequest("message_too_long", "message exceeds 32 KiB".into()));
+        }
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let kind: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM channels WHERE id = ?1",
+                params![channel_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match kind.as_deref().and_then(ChannelKind::from_str) {
+            None => return Err(StoreError::NotFound("channel_not_found", "channel not found".into())),
+            Some(ChannelKind::Text) => {
+                return Err(StoreError::BadRequest("not_a_forum", "threads can only be created in forum channels".into()));
+            }
+            Some(ChannelKind::Forum) => {}
+        }
+
+        let now = Utc::now().timestamp();
+        let thread_id = Uuid::new_v4().to_string();
+        let msg_id = Uuid::new_v4().to_string();
+
+        tx.execute(
+            "INSERT INTO threads (id, channel_id, title, author_id, created_at, last_message_at, message_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1)",
+            params![thread_id, channel_id, title, author_id, now],
+        )?;
+        tx.execute(
+            "INSERT INTO messages (id, channel_id, thread_id, seq, author_id, body, created_at)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)",
+            params![msg_id, channel_id, thread_id, author_id, body, now],
+        )?;
+        let attachments = link_attachments(&tx, &msg_id, author_id, attachment_ids)?;
+        tx.commit()?;
+
+        let thread = Thread {
+            id: thread_id.clone(),
+            channel_id: channel_id.to_owned(),
+            title: title.to_owned(),
+            author_id: author_id.to_owned(),
+            created_at: now,
+            last_message_at: now,
+            message_count: 1,
+        };
+        let message = Message {
+            id: msg_id,
+            channel_id: channel_id.to_owned(),
+            thread_id: Some(thread_id),
+            seq: 1,
+            author_id: author_id.to_owned(),
+            body: body.to_owned(),
+            attachments,
+            created_at: now,
+            edited_at: None,
+        };
+        Ok((thread, message))
+    }
+
+    pub fn list_messages(
+        &self,
+        channel_id: &str,
+        thread_id: Option<&str>,
+        before_seq: Option<i64>,
+        limit: u32,
+    ) -> Result<(Vec<Message>, bool), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let fetch_limit = i64::from(limit.clamp(1, 200)) + 1;
+
+        let mut rows_raw: Vec<(String, String, Option<String>, i64, String, String, i64, Option<i64>)> =
+            Vec::new();
+        match (thread_id, before_seq) {
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel_id, thread_id, seq, author_id, body, created_at, edited_at
+                     FROM messages
+                     WHERE channel_id = ?1 AND thread_id IS NULL AND deleted_at IS NULL
+                     ORDER BY seq DESC LIMIT ?2",
+                )?;
+                let iter = stmt.query_map(params![channel_id, fetch_limit], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                })?;
+                for row in iter {
+                    rows_raw.push(row?);
+                }
+            }
+            (None, Some(before)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel_id, thread_id, seq, author_id, body, created_at, edited_at
+                     FROM messages
+                     WHERE channel_id = ?1 AND thread_id IS NULL AND deleted_at IS NULL AND seq < ?2
+                     ORDER BY seq DESC LIMIT ?3",
+                )?;
+                let iter = stmt.query_map(params![channel_id, before, fetch_limit], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                })?;
+                for row in iter {
+                    rows_raw.push(row?);
+                }
+            }
+            (Some(tid), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel_id, thread_id, seq, author_id, body, created_at, edited_at
+                     FROM messages
+                     WHERE channel_id = ?1 AND thread_id = ?2 AND deleted_at IS NULL
+                     ORDER BY seq DESC LIMIT ?3",
+                )?;
+                let iter = stmt.query_map(params![channel_id, tid, fetch_limit], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                })?;
+                for row in iter {
+                    rows_raw.push(row?);
+                }
+            }
+            (Some(tid), Some(before)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel_id, thread_id, seq, author_id, body, created_at, edited_at
+                     FROM messages
+                     WHERE channel_id = ?1 AND thread_id = ?2 AND deleted_at IS NULL AND seq < ?3
+                     ORDER BY seq DESC LIMIT ?4",
+                )?;
+                let iter = stmt.query_map(params![channel_id, tid, before, fetch_limit], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                })?;
+                for row in iter {
+                    rows_raw.push(row?);
+                }
+            }
+        }
+
+        let has_more = rows_raw.len() as i64 == fetch_limit;
+        if has_more {
+            rows_raw.pop();
+        }
+        rows_raw.reverse();
+
+        let mut att_stmt = conn.prepare(
+            "SELECT id, filename, mime, size FROM attachments WHERE message_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let mut messages = Vec::with_capacity(rows_raw.len());
+        for (id, ch_id, th_id, seq, author_id, body, created_at, edited_at) in rows_raw {
+            let mut attachments = Vec::new();
+            let att_iter = att_stmt.query_map(params![id], |r| {
+                Ok(Attachment {
+                    id: r.get(0)?,
+                    filename: r.get(1)?,
+                    mime: r.get(2)?,
+                    size: r.get::<_, i64>(3)?.max(0) as u64,
+                })
+            })?;
+            for att in att_iter {
+                attachments.push(att?);
+            }
+            messages.push(Message {
+                id,
+                channel_id: ch_id,
+                thread_id: th_id,
+                seq,
+                author_id,
+                body,
+                attachments,
+                created_at,
+                edited_at,
+            });
+        }
+
+        Ok((messages, has_more))
+    }
+
+    pub fn create_message(
+        &self,
+        channel_id: &str,
+        thread_id: Option<&str>,
+        author_id: &str,
+        body: &str,
+        attachment_ids: &[String],
+    ) -> Result<Message, StoreError> {
+        if body.trim().is_empty() && attachment_ids.is_empty() {
+            return Err(StoreError::BadRequest("empty_message", "message cannot be empty".into()));
+        }
+        if body.len() > 32 * 1024 {
+            return Err(StoreError::BadRequest("message_too_long", "message exceeds 32 KiB".into()));
+        }
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let ch_kind: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM channels WHERE id = ?1",
+                params![channel_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match (ch_kind.as_deref().and_then(ChannelKind::from_str), thread_id) {
+            (None, _) => return Err(StoreError::NotFound("channel_not_found", "channel not found".into())),
+            (Some(ChannelKind::Text), Some(_)) => {
+                return Err(StoreError::BadRequest("invalid_thread", "text channels do not have threads".into()));
+            }
+            (Some(ChannelKind::Forum), None) => {
+                return Err(StoreError::BadRequest("thread_required", "forum messages must target a thread".into()));
+            }
+            (Some(ChannelKind::Forum), Some(tid)) => {
+                let exists: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM threads WHERE id = ?1 AND channel_id = ?2",
+                        params![tid, channel_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if exists.is_none() {
+                    return Err(StoreError::NotFound("thread_not_found", "thread not found".into()));
+                }
+            }
+            (Some(ChannelKind::Text), None) => {}
+        }
+
+        let next_seq: i64 = match thread_id {
+            None => tx.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE channel_id = ?1 AND thread_id IS NULL",
+                params![channel_id],
+                |r| r.get(0),
+            )?,
+            Some(tid) => tx.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE channel_id = ?1 AND thread_id = ?2",
+                params![channel_id, tid],
+                |r| r.get(0),
+            )?,
+        };
+
+        let now = Utc::now().timestamp();
+        let msg_id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO messages (id, channel_id, thread_id, seq, author_id, body, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![msg_id, channel_id, thread_id, next_seq, author_id, body, now],
+        )?;
+        if let Some(tid) = thread_id {
+            tx.execute(
+                "UPDATE threads SET last_message_at = ?1, message_count = message_count + 1 WHERE id = ?2",
+                params![now, tid],
+            )?;
+        }
+        let attachments = link_attachments(&tx, &msg_id, author_id, attachment_ids)?;
+        tx.commit()?;
+
+        Ok(Message {
+            id: msg_id,
+            channel_id: channel_id.to_owned(),
+            thread_id: thread_id.map(str::to_owned),
+            seq: next_seq,
+            author_id: author_id.to_owned(),
+            body: body.to_owned(),
+            attachments,
+            created_at: now,
+            edited_at: None,
+        })
+    }
+
+    pub fn edit_message(
+        &self,
+        message_id: &str,
+        author_id: &str,
+        body: &str,
+    ) -> Result<Message, StoreError> {
+        if body.trim().is_empty() {
+            return Err(StoreError::BadRequest("empty_message", "edited message cannot be empty".into()));
+        }
+        if body.len() > 32 * 1024 {
+            return Err(StoreError::BadRequest("message_too_long", "message exceeds 32 KiB".into()));
+        }
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, Option<String>, i64, String, i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT channel_id, thread_id, seq, author_id, created_at, deleted_at FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let (channel_id, thread_id, seq, owner_id, created_at, deleted_at) =
+            row.ok_or_else(|| StoreError::NotFound("message_not_found", "message not found".into()))?;
+        if deleted_at.is_some() {
+            return Err(StoreError::NotFound("message_deleted", "message was deleted".into()));
+        }
+        if owner_id != author_id {
+            return Err(StoreError::Forbidden("not_author", "only the author can edit a message".into()));
+        }
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3",
+            params![body, now, message_id],
+        )?;
+        let mut att_stmt = conn.prepare(
+            "SELECT id, filename, mime, size FROM attachments WHERE message_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let mut attachments = Vec::new();
+        for att in att_stmt.query_map(params![message_id], |r| {
+            Ok(Attachment {
+                id: r.get(0)?,
+                filename: r.get(1)?,
+                mime: r.get(2)?,
+                size: r.get::<_, i64>(3)?.max(0) as u64,
+            })
+        })? {
+            attachments.push(att?);
+        }
+        Ok(Message {
+            id: message_id.to_owned(),
+            channel_id,
+            thread_id,
+            seq,
+            author_id: owner_id,
+            body: body.to_owned(),
+            attachments,
+            created_at,
+            edited_at: Some(now),
+        })
+    }
+
+    pub fn delete_message(
+        &self,
+        message_id: &str,
+        author_id: &str,
+    ) -> Result<(String, Option<String>), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, Option<String>, String, Option<i64>)> = conn
+            .query_row(
+                "SELECT channel_id, thread_id, author_id, deleted_at FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (channel_id, thread_id, owner_id, deleted_at) =
+            row.ok_or_else(|| StoreError::NotFound("message_not_found", "message not found".into()))?;
+        if deleted_at.is_some() {
+            return Err(StoreError::NotFound("message_deleted", "message already deleted".into()));
+        }
+        if owner_id != author_id {
+            return Err(StoreError::Forbidden("not_author", "only the author can delete a message".into()));
+        }
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE messages SET deleted_at = ?1 WHERE id = ?2",
+            params![now, message_id],
+        )?;
+        if let Some(ref tid) = thread_id {
+            let _ = conn.execute(
+                "UPDATE threads SET message_count = MAX(0, message_count - 1) WHERE id = ?1",
+                params![tid],
+            );
+        }
+        Ok((channel_id, thread_id))
+    }
+
+    pub fn save_attachment(
+        &self,
+        uploader_id: &str,
+        filename: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<Attachment, StoreError> {
+        if bytes.is_empty() {
+            return Err(StoreError::BadRequest("empty_file", "attachment is empty".into()));
+        }
+        if bytes.len() > 25 * 1024 * 1024 {
+            return Err(StoreError::BadRequest("file_too_large", "attachment exceeds 25 MiB".into()));
+        }
+        let blake3_hex = blake3::hash(bytes).to_hex().to_string();
+        let blob_path = self.blob_dir.join(&blake3_hex);
+        if !blob_path.exists() {
+            let tmp_path = self.blob_dir.join(format!(".tmp-{}", Uuid::new_v4()));
+            fs::write(&tmp_path, bytes)?;
+            if fs::rename(&tmp_path, &blob_path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
+        let clean_name: String = filename
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("file")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        let clean_name = if clean_name.is_empty() {
+            "file".into()
+        } else {
+            clean_name
+        };
+        let clean_mime = if mime.trim().is_empty() {
+            "application/octet-stream"
+        } else {
+            mime.trim()
+        };
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+        let size = bytes.len() as u64;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO attachments (id, uploader_id, filename, mime, size, blake3_hex, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, uploader_id, clean_name, clean_mime, size as i64, blake3_hex, now],
+        )?;
+        Ok(Attachment {
+            id,
+            filename: clean_name,
+            mime: clean_mime.to_owned(),
+            size,
+        })
+    }
+
+    pub fn get_attachment(&self, attachment_id: &str) -> Result<StoredAttachment, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String, String, i64, String)> = conn
+            .query_row(
+                "SELECT id, filename, mime, size, blake3_hex FROM attachments WHERE id = ?1",
+                params![attachment_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let (id, filename, mime, size, blake3_hex) = row
+            .ok_or_else(|| StoreError::NotFound("attachment_not_found", "attachment not found".into()))?;
+        Ok(StoredAttachment {
+            meta: Attachment {
+                id,
+                filename,
+                mime,
+                size: size.max(0) as u64,
+            },
+            path: self.blob_dir.join(blake3_hex),
+        })
+    }
+
+    pub fn status_counts(&self) -> Result<StatusCounts, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let total_members: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM members WHERE revoked_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let total_channels: i64 =
+            conn.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0))?;
+        let total_threads: i64 =
+            conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))?;
+        let total_messages: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE deleted_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        drop(conn);
+
+        let mut blob_bytes = 0u64;
+        if let Ok(entries) = fs::read_dir(&self.blob_dir) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        blob_bytes = blob_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+        Ok(StatusCounts {
+            total_members: total_members.max(0) as usize,
+            total_channels: total_channels.max(0) as usize,
+            total_threads,
+            total_messages,
+            blob_bytes,
+        })
+    }
+}
+
+fn link_attachments(
+    tx: &rusqlite::Transaction<'_>,
+    message_id: &str,
+    uploader_id: &str,
+    attachment_ids: &[String],
+) -> Result<Vec<Attachment>, StoreError> {
+    let mut out = Vec::new();
+    for att_id in attachment_ids.iter().take(10) {
+        let row: Option<(String, String, i64, String, Option<String>)> = tx
+            .query_row(
+                "SELECT filename, mime, size, uploader_id, message_id FROM attachments WHERE id = ?1",
+                params![att_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let (filename, mime, size, owner, existing_msg) = row.ok_or_else(|| {
+            StoreError::BadRequest("invalid_attachment", format!("unknown attachment {att_id}"))
+        })?;
+        if owner != uploader_id || existing_msg.is_some() {
+            return Err(StoreError::Forbidden(
+                "attachment_unavailable",
+                "attachment cannot be attached to this message".into(),
+            ));
+        }
+        tx.execute(
+            "UPDATE attachments SET message_id = ?1 WHERE id = ?2",
+            params![message_id, att_id],
+        )?;
+        out.push(Attachment {
+            id: att_id.clone(),
+            filename,
+            mime,
+            size: size.max(0) as u64,
+        });
+    }
+    Ok(out)
+}
+
+fn mint_secret() -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    let mut out = String::with_capacity(43);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn hash_secret(secret: &str) -> String {
+    let digest = Sha256::digest(secret.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}

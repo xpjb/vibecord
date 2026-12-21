@@ -1,0 +1,42 @@
+const overlay = document.getElementById("overlay");
+const title = document.getElementById("title");
+const detail = document.getElementById("detail");
+const errorEl = document.getElementById("error");
+
+function fail(msg, err) {
+  overlay.hidden = false;
+  title.textContent = msg;
+  detail.textContent = "WebGPU is required to run the Vibenet web client.";
+  errorEl.textContent = err instanceof Error ? err.message : String(err ?? "");
+}
+
+async function fetchBytes(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch ${url} (${res.status})`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+async function boot() {
+  if (!navigator.gpu) {
+    fail("WebGPU unavailable", "Use a WebGPU-capable browser with hardware acceleration enabled.");
+    return;
+  }
+  try {
+    const [mod, sans, bold, italic, mono] = await Promise.all([
+      import("/pkg/app.js"),
+      fetchBytes("/fonts/sans.ttf"),
+      fetchBytes("/fonts/sans-bold.ttf"),
+      fetchBytes("/fonts/sans-italic.ttf"),
+      fetchBytes("/fonts/mono.ttf"),
+    ]);
+    await mod.default();
+    window.addEventListener("chad-ready", () => {
+      overlay.hidden = true;
+    }, { once: true });
+    mod.start_web(sans, bold, italic, mono);
+  } catch (err) {
+    fail("Vibenet failed to start", err);
+  }
+}
+
+boot();

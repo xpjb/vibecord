@@ -1,0 +1,160 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ServerProfile {
+    pub name: String,
+    pub url: String,
+    pub access_token: String,
+    pub member_id: String,
+    pub handle: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ClientStore {
+    pub active: usize,
+    pub profiles: Vec<ServerProfile>,
+}
+
+impl ClientStore {
+    pub fn active_profile(&self) -> Option<&ServerProfile> {
+        self.profiles.get(self.active)
+    }
+
+    pub fn upsert_profile(&mut self, profile: ServerProfile) {
+        if let Some(idx) = self.profiles.iter().position(|p| p.url == profile.url) {
+            self.profiles[idx] = profile;
+            self.active = idx;
+        } else {
+            self.profiles.push(profile);
+            self.active = self.profiles.len() - 1;
+        }
+        self.save();
+    }
+
+    pub fn remove_active(&mut self) {
+        if self.active < self.profiles.len() {
+            self.profiles.remove(self.active);
+            if self.active >= self.profiles.len() && !self.profiles.is_empty() {
+                self.active = self.profiles.len() - 1;
+            }
+            self.save();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod imp {
+    use super::ClientStore;
+    use std::{env, fs, path::PathBuf};
+
+    fn config_path() -> PathBuf {
+        if let Ok(path) = env::var("VIBENET_CONFIG") {
+            return PathBuf::from(path);
+        }
+        let base = env::var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|_| env::var("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .or_else(|_| env::var("APPDATA").map(PathBuf::from))
+            .unwrap_or_else(|_| PathBuf::from("."));
+        base.join("vibenet").join("profiles.json")
+    }
+
+    impl ClientStore {
+        pub fn load() -> Self {
+            let path = config_path();
+            let Ok(text) = fs::read_to_string(path) else {
+                return Self::default();
+            };
+            serde_json::from_str(&text).unwrap_or_default()
+        }
+
+        pub fn save(&self) {
+            let path = config_path();
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string_pretty(self) {
+                let _ = fs::write(path, json);
+            }
+        }
+    }
+
+    pub fn initial_web_origin() -> Option<String> {
+        None
+    }
+
+    pub fn initial_web_invite() -> Option<String> {
+        None
+    }
+
+    pub fn copy_to_clipboard(text: &str) {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(text.to_owned());
+        }
+    }
+
+    pub fn read_from_clipboard() -> Option<String> {
+        arboard::Clipboard::new().ok()?.get_text().ok()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod imp {
+    use super::ClientStore;
+
+    const STORAGE_KEY: &str = "vibenet_store_v1";
+
+    impl ClientStore {
+        pub fn load() -> Self {
+            let Some(window) = web_sys::window() else {
+                return Self::default();
+            };
+            let Ok(Some(storage)) = window.local_storage() else {
+                return Self::default();
+            };
+            let Ok(Some(raw)) = storage.get_item(STORAGE_KEY) else {
+                return Self::default();
+            };
+            serde_json::from_str(&raw).unwrap_or_default()
+        }
+
+        pub fn save(&self) {
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            let Ok(Some(storage)) = window.local_storage() else {
+                return;
+            };
+            if let Ok(raw) = serde_json::to_string(self) {
+                let _ = storage.set_item(STORAGE_KEY, &raw);
+            }
+        }
+    }
+
+    pub fn initial_web_origin() -> Option<String> {
+        web_sys::window()?.location().origin().ok()
+    }
+
+    pub fn initial_web_invite() -> Option<String> {
+        let hash = web_sys::window()?.location().hash().ok()?;
+        let code = hash.trim_start_matches('#').strip_prefix("invite=")?;
+        if code.is_empty() {
+            None
+        } else {
+            Some(code.to_owned())
+        }
+    }
+
+    pub fn copy_to_clipboard(text: &str) {
+        if let Some(window) = web_sys::window() {
+            let clipboard = window.navigator().clipboard();
+            let _ = clipboard.write_text(text);
+        }
+    }
+
+    pub fn read_from_clipboard() -> Option<String> {
+        None
+    }
+}
+
+pub use imp::{copy_to_clipboard, initial_web_invite, initial_web_origin, read_from_clipboard};

@@ -1,0 +1,409 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberKind {
+    User,
+    Bot,
+}
+
+impl MemberKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Bot => "bot",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "user" => Some(Self::User),
+            "bot" => Some(Self::Bot),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    Text,
+    Forum,
+}
+
+impl ChannelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Forum => "forum",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "text" => Some(Self::Text),
+            "forum" => Some(Self::Forum),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Member {
+    pub id: String,
+    pub handle: String,
+    pub kind: MemberKind,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+    pub kind: ChannelKind,
+    pub topic: String,
+    pub position: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: String,
+    pub channel_id: String,
+    pub title: String,
+    pub author_id: String,
+    pub created_at: i64,
+    pub last_message_at: i64,
+    pub message_count: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: String,
+    pub filename: String,
+    pub mime: String,
+    pub size: u64,
+}
+
+impl Attachment {
+    pub fn is_image(&self) -> bool {
+        matches!(
+            self.mime.as_str(),
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: String,
+    pub channel_id: String,
+    pub thread_id: Option<String>,
+    pub seq: i64,
+    pub author_id: String,
+    pub body: String,
+    pub attachments: Vec<Attachment>,
+    pub created_at: i64,
+    pub edited_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RedeemInviteRequest {
+    pub code: String,
+    pub handle: Option<String>,
+    pub device_label: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RedeemInviteResponse {
+    pub member: Member,
+    pub device_id: String,
+    pub access_token: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PairDeviceRequest {
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PairDeviceResponse {
+    pub code: String,
+    pub invite_url: String,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UploadAttachmentResponse {
+    pub attachment: Attachment,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ErrorResponse {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdminStatus {
+    pub public_url: String,
+    pub online_members: usize,
+    pub total_members: usize,
+    pub total_channels: usize,
+    pub total_threads: i64,
+    pub total_messages: i64,
+    pub blob_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdminCreateInviteRequest {
+    pub kind: MemberKind,
+    pub label: String,
+    pub target_member_id: Option<String>,
+    pub ttl_hours: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdminCreateInviteResponse {
+    pub id: String,
+    pub code: String,
+    pub invite_url: String,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdminInviteSummary {
+    pub id: String,
+    pub kind: MemberKind,
+    pub label: String,
+    pub target_member_id: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub redeemed_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdminDeviceSummary {
+    pub id: String,
+    pub member_id: String,
+    pub label: String,
+    pub created_at: i64,
+    pub last_seen_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdminMemberSummary {
+    pub member: Member,
+    pub online: bool,
+    pub revoked_at: Option<i64>,
+    pub devices: Vec<AdminDeviceSummary>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdminCreateChannelRequest {
+    pub name: String,
+    pub kind: ChannelKind,
+    pub topic: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientFrame {
+    Auth {
+        token: String,
+    },
+    Subscribe {
+        channel_id: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+        #[serde(default)]
+        before_seq: Option<i64>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    ListThreads {
+        channel_id: String,
+    },
+    CreateThread {
+        channel_id: String,
+        title: String,
+        body: String,
+        #[serde(default)]
+        attachment_ids: Vec<String>,
+        #[serde(default)]
+        client_nonce: Option<String>,
+    },
+    SendMessage {
+        channel_id: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+        body: String,
+        #[serde(default)]
+        attachment_ids: Vec<String>,
+        #[serde(default)]
+        client_nonce: Option<String>,
+    },
+    EditMessage {
+        message_id: String,
+        body: String,
+    },
+    DeleteMessage {
+        message_id: String,
+    },
+    Typing {
+        channel_id: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+    },
+    Ping,
+    VoiceJoin {
+        channel_id: String,
+    },
+    VoiceLeave,
+    RtcSignal {
+        to_device_id: String,
+        payload: serde_json::Value,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerFrame {
+    Hello {
+        member: Member,
+        device_id: String,
+        channels: Vec<Channel>,
+        members: Vec<Member>,
+        online_member_ids: Vec<String>,
+    },
+    History {
+        channel_id: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+        messages: Vec<Message>,
+        has_more: bool,
+    },
+    Threads {
+        channel_id: String,
+        threads: Vec<Thread>,
+    },
+    ThreadCreated {
+        thread: Thread,
+        first_message: Message,
+        #[serde(default)]
+        client_nonce: Option<String>,
+    },
+    MessageCreated {
+        message: Message,
+        #[serde(default)]
+        client_nonce: Option<String>,
+    },
+    MessageUpdated {
+        message: Message,
+    },
+    MessageDeleted {
+        channel_id: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+        message_id: String,
+    },
+    ChannelCreated {
+        channel: Channel,
+    },
+    ChannelDeleted {
+        channel_id: String,
+    },
+    Presence {
+        member_id: String,
+        online: bool,
+    },
+    Typing {
+        channel_id: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+        member_id: String,
+    },
+    MemberJoined {
+        member: Member,
+    },
+    MemberRevoked {
+        member_id: String,
+    },
+    Pong,
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+pub fn normalize_handle(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2 || trimmed.len() > 32 {
+        return Err("handle must be 2 to 32 characters");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err("handle may use letters, digits, '_', '-', and '.'");
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn normalize_channel_name(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim().trim_start_matches('#').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err("channel name must be 1 to 32 characters");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err("channel name may use lowercase letters, digits, '-' and '_'");
+    }
+    Ok(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_frames_round_trip() {
+        let frames = [
+            ClientFrame::Auth {
+                token: "tok".into(),
+            },
+            ClientFrame::CreateThread {
+                channel_id: "ch1".into(),
+                title: "Welcome".into(),
+                body: "Hello **forum**".into(),
+                attachment_ids: vec!["att1".into()],
+                client_nonce: Some("n1".into()),
+            },
+            ClientFrame::SendMessage {
+                channel_id: "ch1".into(),
+                thread_id: Some("th1".into()),
+                body: "Reply".into(),
+                attachment_ids: vec![],
+                client_nonce: None,
+            },
+        ];
+        for frame in frames {
+            let json = serde_json::to_string(&frame).unwrap();
+            let decoded: ClientFrame = serde_json::from_str(&json).unwrap();
+            assert_eq!(frame, decoded);
+        }
+    }
+
+    #[test]
+    fn validation_rules() {
+        assert_eq!(normalize_handle("  alice_01 ").unwrap(), "alice_01");
+        assert!(normalize_handle("a").is_err());
+        assert!(normalize_handle("bad space").is_err());
+        assert_eq!(normalize_channel_name(" #Dev-Chat ").unwrap(), "dev-chat");
+        assert!(normalize_channel_name("bad name").is_err());
+    }
+}

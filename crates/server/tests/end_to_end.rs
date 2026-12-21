@@ -1,0 +1,366 @@
+use futures_util::{SinkExt, StreamExt};
+use std::net::SocketAddr;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use vibenet_proto::{
+    AdminCreateChannelRequest, AdminCreateInviteRequest, AdminCreateInviteResponse, AdminStatus,
+    Channel, ChannelKind, ClientFrame, MemberKind, PairDeviceRequest, PairDeviceResponse,
+    RedeemInviteRequest, RedeemInviteResponse, ServerFrame, UploadAttachmentResponse,
+};
+use vibenet_server::{AppState, ServerConfig, build_admin_router, build_public_router};
+
+async fn spawn_test_server() -> (String, String, TempDir) {
+    let dir = TempDir::new().unwrap();
+    let pub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let adm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pub_addr: SocketAddr = pub_listener.local_addr().unwrap();
+    let adm_addr: SocketAddr = adm_listener.local_addr().unwrap();
+    let pub_url = format!("http://{pub_addr}");
+    let adm_url = format!("http://{adm_addr}");
+
+    let cfg = ServerConfig {
+        public_listen: pub_addr,
+        admin_listen: adm_addr,
+        public_url: pub_url.clone(),
+        data_dir: dir.path().join("data"),
+        web_dir: dir.path().join("web"),
+        fonts_dir: dir.path().join("fonts"),
+    };
+    let state = AppState::open(&cfg).unwrap();
+    let pub_app = build_public_router(state.clone());
+    let adm_app = build_admin_router(state);
+
+    tokio::spawn(async move {
+        let _ = axum::serve(pub_listener, pub_app).await;
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(adm_listener, adm_app).await;
+    });
+
+    (pub_url, adm_url, dir)
+}
+
+async fn recv_frame<S>(stream: &mut S) -> ServerFrame
+where
+    S: StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("ws timeout")
+            .expect("ws ended")
+            .expect("ws err");
+        if let WsMessage::Text(txt) = msg {
+            return serde_json::from_str(&txt).expect("valid ServerFrame");
+        }
+    }
+}
+
+#[tokio::test]
+async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
+    let (pub_url, adm_url, _dir) = spawn_test_server().await;
+    let http = reqwest::Client::new();
+
+    // 1. Admin creates user invite, bot invite, and a forum channel.
+    let user_inv: AdminCreateInviteResponse = http
+        .post(format!("{adm_url}/admin/api/invites"))
+        .json(&AdminCreateInviteRequest {
+            kind: MemberKind::User,
+            label: "alice".into(),
+            target_member_id: None,
+            ttl_hours: Some(24),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(user_inv.invite_url.contains("/#invite="));
+
+    let bot_inv: AdminCreateInviteResponse = http
+        .post(format!("{adm_url}/admin/api/invites"))
+        .json(&AdminCreateInviteRequest {
+            kind: MemberKind::Bot,
+            label: "helper".into(),
+            target_member_id: None,
+            ttl_hours: Some(24),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let forum: Channel = http
+        .post(format!("{adm_url}/admin/api/channels"))
+        .json(&AdminCreateChannelRequest {
+            name: "dev-forum".into(),
+            kind: ChannelKind::Forum,
+            topic: Some("Design threads".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(forum.kind, ChannelKind::Forum);
+
+    // 2. Redeem invites once; replay must fail.
+    let alice: RedeemInviteResponse = http
+        .post(format!("{pub_url}/api/invites/redeem"))
+        .json(&RedeemInviteRequest {
+            code: user_inv.code.clone(),
+            handle: Some("alice".into()),
+            device_label: "laptop".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice.member.kind, MemberKind::User);
+
+    let replay = http
+        .post(format!("{pub_url}/api/invites/redeem"))
+        .json(&RedeemInviteRequest {
+            code: user_inv.code.clone(),
+            handle: Some("eve".into()),
+            device_label: "attacker".into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let bot: RedeemInviteResponse = http
+        .post(format!("{pub_url}/api/invites/redeem"))
+        .json(&RedeemInviteRequest {
+            code: bot_inv.code,
+            handle: Some("helper_bot".into()),
+            device_label: "bot-host".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bot.member.kind, MemberKind::Bot);
+
+    // 3. Connect Alice and Bot via WebSocket wire protocol.
+    let ws_url = pub_url.replace("http://", "ws://") + "/ws";
+    let (ws_a, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let (mut sink_a, mut stream_a) = ws_a.split();
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::Auth {
+                token: alice.access_token.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let general_id = match recv_frame(&mut stream_a).await {
+        ServerFrame::Hello { channels, .. } => channels
+            .into_iter()
+            .find(|c| c.name == "general")
+            .unwrap()
+            .id,
+        other => panic!("expected Hello, got {other:?}"),
+    };
+
+    let (ws_b, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let (mut sink_b, mut stream_b) = ws_b.split();
+    sink_b
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::Auth {
+                token: bot.access_token.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(recv_frame(&mut stream_b).await, ServerFrame::Hello { .. }));
+    // Alice receives bot presence update.
+    assert!(matches!(
+        recv_frame(&mut stream_a).await,
+        ServerFrame::Presence { online: true, .. }
+    ));
+
+    // 4. Upload attachment + send message in #general; Bot downloads attachment.
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"hello attachment".to_vec())
+            .file_name("note.txt")
+            .mime_str("text/plain")
+            .unwrap(),
+    );
+    let uploaded: UploadAttachmentResponse = http
+        .post(format!("{pub_url}/api/attachments"))
+        .bearer_auth(&alice.access_token)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::SendMessage {
+                channel_id: general_id.clone(),
+                thread_id: None,
+                body: "Check **this** out!".into(),
+                attachment_ids: vec![uploaded.attachment.id.clone()],
+                client_nonce: Some("n1".into()),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let bot_saw = recv_frame(&mut stream_b).await;
+    match bot_saw {
+        ServerFrame::MessageCreated { message, .. } => {
+            assert_eq!(message.attachments.len(), 1);
+            assert_eq!(message.attachments[0].filename, "note.txt");
+        }
+        other => panic!("expected MessageCreated, got {other:?}"),
+    }
+    let _ = recv_frame(&mut stream_a).await;
+
+    let downloaded = http
+        .get(format!("{pub_url}/api/attachments/{}", uploaded.attachment.id))
+        .bearer_auth(&bot.access_token)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(downloaded.as_ref(), b"hello attachment");
+
+    // 5. Forum thread creation by user + reply by bot.
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::CreateThread {
+                channel_id: forum.id.clone(),
+                title: "Stage 2 WebRTC".into(),
+                body: "Let us plan P2P voice.".into(),
+                attachment_ids: vec![],
+                client_nonce: None,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let thread_id = match recv_frame(&mut stream_b).await {
+        ServerFrame::ThreadCreated { thread, first_message, .. } => {
+            assert_eq!(thread.title, "Stage 2 WebRTC");
+            assert_eq!(first_message.seq, 1);
+            thread.id
+        }
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+    let _ = recv_frame(&mut stream_a).await;
+
+    sink_b
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::SendMessage {
+                channel_id: forum.id.clone(),
+                thread_id: Some(thread_id.clone()),
+                body: "Bot reply inside thread.".into(),
+                attachment_ids: vec![],
+                client_nonce: None,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_a).await {
+        ServerFrame::MessageCreated { message, .. } => {
+            assert_eq!(message.thread_id.as_deref(), Some(thread_id.as_str()));
+            assert_eq!(message.seq, 2);
+        }
+        other => panic!("expected thread reply, got {other:?}"),
+    }
+    let _ = recv_frame(&mut stream_b).await;
+
+    // 6. Device pairing transfers credentials to a second device for Alice.
+    let pair: PairDeviceResponse = http
+        .post(format!("{pub_url}/api/devices/pair"))
+        .bearer_auth(&alice.access_token)
+        .json(&PairDeviceRequest {
+            label: "phone".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let alice_phone: RedeemInviteResponse = http
+        .post(format!("{pub_url}/api/invites/redeem"))
+        .json(&RedeemInviteRequest {
+            code: pair.code,
+            handle: None,
+            device_label: "phone".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_phone.member.id, alice.member.id);
+    assert_ne!(alice_phone.device_id, alice.device_id);
+
+    // 7. Admin status & member revocation disconnects active sessions and blocks reconnect.
+    let status: AdminStatus = http
+        .get(format!("{adm_url}/admin/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status.online_members, 2);
+    assert_eq!(status.total_threads, 1);
+
+    let rev = http
+        .post(format!("{adm_url}/admin/api/members/{}/revoke", alice.member.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let (ws_a2, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let (mut sink_a2, mut stream_a2) = ws_a2.split();
+    sink_a2
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::Auth {
+                token: alice_phone.access_token,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_a2).await {
+        ServerFrame::Error { code, .. } => assert_eq!(code, "token_revoked"),
+        other => panic!("expected token_revoked error, got {other:?}"),
+    }
+}

@@ -1,0 +1,8 @@
+# Public TLS reverse proxy for Vibenet.
+# Only the public listener (127.0.0.1:8080) is proxied.
+# The admin listener (e.g. 127.0.0.1:8081 or Tailnet IP:8081) stays private.
+
+chat.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:8080
+}

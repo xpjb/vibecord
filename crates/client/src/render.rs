@@ -1,0 +1,868 @@
+use barkdown::{Document, Faces, Preview, Theme};
+use chad::{Ctx, wgpu};
+use sanscale::{
+    Align, AntialiasMode, Color, Draw, FontChainHandle, FontData, Rect, Style, TextQuality,
+    TextService, Vec2,
+};
+use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
+
+pub fn color(hex: u32) -> Color {
+    color_alpha(hex, 1.0)
+}
+
+pub fn color_alpha(hex: u32, alpha: f32) -> Color {
+    let channel = |n: u32| {
+        let x = n as f32 / 255.0;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Color([
+        channel((hex >> 16) & 255),
+        channel((hex >> 8) & 255),
+        channel(hex & 255),
+        alpha,
+    ])
+}
+
+pub fn contains(r: Rect, p: Vec2) -> bool {
+    r.width > 0.0
+        && r.height > 0.0
+        && p.x >= r.x
+        && p.y >= r.y
+        && p.x <= r.x + r.width
+        && p.y <= r.y + r.height
+}
+
+pub fn intersect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    Rect::new(
+        x,
+        y,
+        (a.x + a.width).min(b.x + b.width).max(x) - x,
+        (a.y + a.height).min(b.y + b.height).max(y) - y,
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct QuadVertex {
+    position: [f32; 2],
+    color: [f32; 4],
+    local: [f32; 2],
+    half_size: [f32; 2],
+    corners: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ImageVertex {
+    position: [f32; 2],
+    uv: [f32; 2],
+}
+
+struct Shape {
+    rect: Rect,
+    clip: Rect,
+    color: Color,
+    corners: [f32; 4],
+}
+
+#[derive(Default)]
+pub struct Layer {
+    rects: Vec<Shape>,
+    boundaries: Vec<(usize, usize, usize)>,
+    pub draws: Vec<Draw>,
+    pub images: Vec<(String, Rect, Rect)>,
+}
+
+impl Layer {
+    pub fn above(&mut self) {
+        let end = (self.rects.len(), self.draws.len(), self.images.len());
+        if end != (0, 0, 0) && self.boundaries.last() != Some(&end) {
+            self.boundaries.push(end);
+        }
+    }
+
+    pub fn rect(&mut self, rect: Rect, color: Color, clip: Rect) {
+        self.rounded(rect, [0.0; 4], color, clip);
+    }
+
+    pub fn rounded(&mut self, rect: Rect, corners: [f32; 4], color: Color, clip: Rect) {
+        if rect.width <= 0.0 || rect.height <= 0.0 || intersect(rect, clip).width <= 0.0 || intersect(rect, clip).height <= 0.0 {
+            return;
+        }
+        self.rects.push(Shape {
+            rect,
+            clip,
+            color,
+            corners,
+        });
+    }
+
+    pub fn image(&mut self, id: String, rect: Rect, clip: Rect) {
+        if intersect(rect, clip).width > 0.0 && intersect(rect, clip).height > 0.0 {
+            self.images.push((id, rect, clip));
+        }
+    }
+}
+
+pub struct FontPack {
+    pub sans: FontData,
+    pub sans_bold: FontData,
+    pub sans_italic: FontData,
+    pub mono: FontData,
+}
+
+impl FontPack {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_native() -> Result<Self, String> {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+
+        let pick = |family: fontdb::Family<'_>, weight: fontdb::Weight, style: fontdb::Style| {
+            let id = db.query(&fontdb::Query {
+                families: &[family],
+                weight,
+                style,
+                stretch: fontdb::Stretch::Normal,
+            })?;
+            let face = db.face(id)?;
+            match &face.source {
+                fontdb::Source::Binary(data) => {
+                    let bytes: Vec<u8> = data.as_ref().as_ref().to_vec();
+                    Some(Arc::new(bytes) as FontData)
+                }
+                fontdb::Source::File(path) => sanscale::read_font_file(path).ok(),
+                fontdb::Source::SharedFile(path, _) => sanscale::read_font_file(path).ok(),
+            }
+        };
+
+        let sans = pick(fontdb::Family::SansSerif, fontdb::Weight::NORMAL, fontdb::Style::Normal)
+            .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSans.ttf").ok())
+            .ok_or("no sans-serif font found on system")?;
+        let sans_bold = pick(fontdb::Family::SansSerif, fontdb::Weight::BOLD, fontdb::Style::Normal)
+            .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf").ok())
+            .unwrap_or_else(|| sans.clone());
+        let sans_italic = pick(fontdb::Family::SansSerif, fontdb::Weight::NORMAL, fontdb::Style::Italic)
+            .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf").ok())
+            .unwrap_or_else(|| sans.clone());
+        let mono = pick(fontdb::Family::Monospace, fontdb::Weight::NORMAL, fontdb::Style::Normal)
+            .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSansMono.ttf").ok())
+            .unwrap_or_else(|| sans.clone());
+
+        Ok(Self {
+            sans,
+            sans_bold,
+            sans_italic,
+            mono,
+        })
+    }
+}
+
+struct CachedImage {
+    bind_group: wgpu::BindGroup,
+    pub size: (u32, u32),
+}
+
+struct CachedMarkdown {
+    source_hash: u64,
+    doc: Document,
+    preview: Preview,
+}
+
+pub struct Renderer {
+    quad_pipeline: wgpu::RenderPipeline,
+    image_pipeline: wgpu::RenderPipeline,
+    image_layout: wgpu::BindGroupLayout,
+    image_sampler: wgpu::Sampler,
+    pub text: TextService,
+    pub faces: Faces,
+    pub ui_regular: FontChainHandle,
+    pub ui_bold: FontChainHandle,
+    pub mono: FontChainHandle,
+    images: HashMap<String, CachedImage>,
+    markdown: HashMap<String, CachedMarkdown>,
+    next_namespace: u32,
+}
+
+impl Renderer {
+    pub fn new(ctx: &Ctx, fonts: FontPack) -> Result<Self, String> {
+        let mut text = TextService::new();
+        text.set_target(&ctx.device, ctx.surface_format);
+        // Grayscale 2x2 quadrant coverage + sRGB-equivalent blending + pixel snapping (no subpixel RGB).
+        text.set_quality(TextQuality {
+            mode: AntialiasMode::Grayscale,
+            dilate_px: 1.0,
+            snap_baseline: true,
+            snap_x: true,
+            stem_darken: 0.0,
+            sharpness: 1.0,
+            gamma_mode: 3,
+            kernel: 1,
+        });
+
+        let h_sans = text
+            .map_font(fonts.sans, 0)
+            .map_err(|e| format!("map sans font: {e:?}"))?;
+        let h_bold = text
+            .map_font(fonts.sans_bold, 0)
+            .map_err(|e| format!("map bold font: {e:?}"))?;
+        let h_italic = text
+            .map_font(fonts.sans_italic, 0)
+            .map_err(|e| format!("map italic font: {e:?}"))?;
+        let h_mono = text
+            .map_font(fonts.mono, 0)
+            .map_err(|e| format!("map mono font: {e:?}"))?;
+
+        let ui_regular = text.register_chain(&[h_sans]).map_err(|e| format!("{e:?}"))?;
+        let ui_bold = text
+            .register_chain(&[h_bold, h_sans])
+            .map_err(|e| format!("{e:?}"))?;
+        let ui_italic = text
+            .register_chain(&[h_italic, h_sans])
+            .map_err(|e| format!("{e:?}"))?;
+        let mono = text
+            .register_chain(&[h_mono, h_sans])
+            .map_err(|e| format!("{e:?}"))?;
+
+        let faces = Faces {
+            prose: [ui_regular, ui_bold, ui_italic, ui_bold],
+            mono: [mono, mono, mono, mono],
+        };
+
+        let quad_shader = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("vibenet-quad-shader"),
+                source: wgpu::ShaderSource::Wgsl(QUAD_SHADER.into()),
+            });
+        let quad_attrs = [
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 8,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 24,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 40,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+        ];
+        let quad_pipeline = ctx
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("vibenet-quad-pipeline"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &quad_shader,
+                    entry_point: Some("vs"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<QuadVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &quad_attrs,
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &quad_shader,
+                    entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: ctx.surface_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        let image_layout =
+            ctx.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("vibenet-image-layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
+        let image_pipe_layout =
+            ctx.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("vibenet-image-pipe-layout"),
+                    bind_group_layouts: &[Some(&image_layout)],
+                    immediate_size: 0,
+                });
+        let image_shader = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("vibenet-image-shader"),
+                source: wgpu::ShaderSource::Wgsl(IMAGE_SHADER.into()),
+            });
+        let image_attrs = [
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 8,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+        ];
+        let image_pipeline = ctx
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("vibenet-image-pipeline"),
+                layout: Some(&image_pipe_layout),
+                vertex: wgpu::VertexState {
+                    module: &image_shader,
+                    entry_point: Some("vs"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<ImageVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &image_attrs,
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &image_shader,
+                    entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: ctx.surface_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let image_sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("vibenet-image-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        Ok(Self {
+            quad_pipeline,
+            image_pipeline,
+            image_layout,
+            image_sampler,
+            text,
+            faces,
+            ui_regular,
+            ui_bold,
+            mono,
+            images: HashMap::new(),
+            markdown: HashMap::new(),
+            next_namespace: 1,
+        })
+    }
+
+    pub fn upload_image(&mut self, ctx: &Ctx, id: String, encoded: &[u8]) {
+        if self.images.contains_key(&id) {
+            return;
+        }
+        let Ok(img) = image::load_from_memory(encoded) else {
+            return;
+        };
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 {
+            return;
+        }
+        let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vibenet-inline-img"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        ctx.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * w),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vibenet-inline-img-bg"),
+            layout: &self.image_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                },
+            ],
+        });
+        self.images.insert(id, CachedImage { bind_group, size: (w, h) });
+    }
+
+    pub fn image_size(&self, id: &str) -> Option<(u32, u32)> {
+        self.images.get(id).map(|i| i.size)
+    }
+
+    pub fn label(
+        &mut self,
+        layer: &mut Layer,
+        text: &str,
+        at: Vec2,
+        size: f32,
+        color: Color,
+        bold: bool,
+        clip: Rect,
+    ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let style = Style {
+            chain: if bold { self.ui_bold } else { self.ui_regular },
+            wrap_em: None,
+            align: Align::Left,
+            line_spacing: 1.2,
+        };
+        let Some(block) = self.text.shape_transient(text, &style) else {
+            return 0.0;
+        };
+        let w = self.text.measure(block).width_em() * size;
+        layer.draws.push(Draw {
+            block,
+            at,
+            size,
+            color,
+            clip: Some(clip),
+            paint: None,
+        });
+        w
+    }
+
+    pub fn wrapped_text(
+        &mut self,
+        layer: &mut Layer,
+        text: &str,
+        at: Vec2,
+        width: f32,
+        size: f32,
+        color: Color,
+        mono: bool,
+        clip: Rect,
+    ) -> f32 {
+        if text.is_empty() || width <= 4.0 {
+            return size * 1.25;
+        }
+        let style = Style {
+            chain: if mono { self.mono } else { self.ui_regular },
+            wrap_em: Some((width / size).max(1.0)),
+            align: Align::Left,
+            line_spacing: 1.25,
+        };
+        let Some(block) = self.text.shape_transient(text, &style) else {
+            return size * 1.25;
+        };
+        let h = self.text.measure(block).height_em() * size;
+        layer.draws.push(Draw {
+            block,
+            at,
+            size,
+            color,
+            clip: Some(clip),
+            paint: None,
+        });
+        h
+    }
+
+    pub fn measure_text(&mut self, text: &str, size: f32, bold: bool) -> Vec2 {
+        if text.is_empty() {
+            return Vec2::new(0.0, size * 1.2);
+        }
+        let style = Style {
+            chain: if bold { self.ui_bold } else { self.ui_regular },
+            wrap_em: None,
+            align: Align::Left,
+            line_spacing: 1.2,
+        };
+        let Some(block) = self.text.shape_transient(text, &style) else {
+            return Vec2::new(0.0, size * 1.2);
+        };
+        let m = self.text.measure(block).size_em();
+        Vec2::new(m.x * size, m.y * size)
+    }
+
+    pub fn markdown_height(
+        &mut self,
+        key: &str,
+        body: &str,
+        width: f32,
+        size: f32,
+        alternate_theme: bool,
+    ) -> f32 {
+        let width = width.max(32.0);
+        let hash = fnv1a(body.as_bytes());
+        let theme = Theme {
+            alternate: alternate_theme,
+            italic: true,
+        };
+        if !self.markdown.contains_key(key) {
+            let ns = self.next_namespace;
+            self.next_namespace = self.next_namespace.wrapping_add(1).max(1);
+            self.markdown.insert(
+                key.to_owned(),
+                CachedMarkdown {
+                    source_hash: hash,
+                    doc: Document::new(body),
+                    preview: Preview::new(ns),
+                },
+            );
+        }
+        let entry = self.markdown.get_mut(key).unwrap();
+        if entry.source_hash != hash {
+            entry.preview.release(&mut self.text);
+            entry.doc = Document::new(body);
+            entry.source_hash = hash;
+        }
+        entry
+            .preview
+            .sync(&entry.doc, &mut self.text, self.faces, theme, width, size);
+        entry.preview.height.max(size * 1.25)
+    }
+
+    pub fn paint_markdown(
+        &mut self,
+        layer: &mut Layer,
+        key: &str,
+        body: &str,
+        at: Vec2,
+        width: f32,
+        size: f32,
+        alternate_theme: bool,
+        clip: Rect,
+    ) -> f32 {
+        let height = self.markdown_height(key, body, width, size, alternate_theme);
+        let entry = self.markdown.get_mut(key).unwrap();
+        let viewport = Rect::new(at.x, at.y, width.max(32.0), height + 8.0);
+        let scene = entry
+            .preview
+            .scene(&mut self.text, &entry.doc, viewport, Vec2::default());
+        for d in scene.under {
+            layer.rect(d.rect, d.color, clip);
+        }
+        for mut draw in scene.draws {
+            draw.clip = Some(match draw.clip {
+                Some(c) => intersect(c, clip),
+                None => clip,
+            });
+            layer.draws.push(draw);
+        }
+        for d in scene.over {
+            layer.rect(d.rect, d.color, clip);
+        }
+        height
+    }
+
+    pub fn submit(&mut self, ctx: &Ctx, view: &wgpu::TextureView, clear: Color, layer: &Layer) {
+        let (sw, sh) = ctx.size();
+        let sw_f = sw.max(1) as f32;
+        let sh_f = sh.max(1) as f32;
+
+        self.text.set_target(&ctx.device, ctx.surface_format);
+        self.text.set_transform(TextService::pixel_ortho(sw, sh));
+        self.text.set_pixel_scale(ctx.scale_factor() as f32);
+
+        let mut boundaries = layer.boundaries.clone();
+        let end = (layer.rects.len(), layer.draws.len(), layer.images.len());
+        if boundaries.last() != Some(&end) {
+            boundaries.push(end);
+        }
+
+        let mut quad_slices = Vec::with_capacity(boundaries.len());
+        let mut text_batches = Vec::with_capacity(boundaries.len());
+        let mut image_slices = Vec::with_capacity(boundaries.len());
+
+        let mut prev = (0usize, 0usize, 0usize);
+        for next in boundaries {
+            let mut verts_by_clip: Vec<(Rect, Vec<QuadVertex>)> = Vec::new();
+            for shape in &layer.rects[prev.0..next.0] {
+                let clip = intersect(shape.clip, Rect::new(0.0, 0.0, sw_f, sh_f));
+                if clip.width <= 0.0 || clip.height <= 0.0 {
+                    continue;
+                }
+                let q = quad_vertices(shape.rect, shape.corners, shape.color, sw_f, sh_f);
+                if let Some((last_clip, buf)) = verts_by_clip.last_mut() {
+                    if *last_clip == clip {
+                        buf.extend_from_slice(&q);
+                        continue;
+                    }
+                }
+                verts_by_clip.push((clip, q.to_vec()));
+            }
+            let buffers: Vec<(Rect, wgpu::Buffer, u32)> = verts_by_clip
+                .into_iter()
+                .map(|(clip, verts)| {
+                    let count = verts.len() as u32;
+                    let buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("vibenet-quads"),
+                        contents: bytemuck::cast_slice(&verts),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                    (clip, buf, count)
+                })
+                .collect();
+            quad_slices.push(buffers);
+
+            let draws = &layer.draws[prev.1..next.1];
+            let batch = if draws.is_empty() {
+                None
+            } else {
+                Some(self.text.prepare(&ctx.device, &ctx.queue, draws))
+            };
+            text_batches.push(batch);
+
+            let mut img_draws = Vec::new();
+            for (id, rect, clip) in &layer.images[prev.2..next.2] {
+                if self.images.contains_key(id) {
+                    let clip = intersect(*clip, Rect::new(0.0, 0.0, sw_f, sh_f));
+                    if clip.width > 0.0 && clip.height > 0.0 {
+                        let iv = image_vertices(*rect, sw_f, sh_f);
+                        let buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("vibenet-img-quad"),
+                            contents: bytemuck::cast_slice(&iv),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        });
+                        img_draws.push((id.clone(), clip, buf));
+                    }
+                }
+            }
+            image_slices.push(img_draws);
+            prev = next;
+        }
+
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vibenet-frame"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vibenet-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: clear.0[0] as f64,
+                            g: clear.0[1] as f64,
+                            b: clear.0[2] as f64,
+                            a: clear.0[3] as f64,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+
+            for idx in 0..quad_slices.len() {
+                if !quad_slices[idx].is_empty() {
+                    pass.set_pipeline(&self.quad_pipeline);
+                    for (clip, buf, count) in &quad_slices[idx] {
+                        set_scissor(&mut pass, *clip, sw, sh);
+                        pass.set_vertex_buffer(0, buf.slice(..));
+                        pass.draw(0..*count, 0..1);
+                    }
+                }
+                if !image_slices[idx].is_empty() {
+                    pass.set_pipeline(&self.image_pipeline);
+                    for (id, clip, buf) in &image_slices[idx] {
+                        if let Some(img) = self.images.get(id) {
+                            set_scissor(&mut pass, *clip, sw, sh);
+                            pass.set_bind_group(0, &img.bind_group, &[]);
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            pass.draw(0..6, 0..1);
+                        }
+                    }
+                }
+                if let Some(batch) = &text_batches[idx] {
+                    pass.set_scissor_rect(0, 0, sw.max(1), sh.max(1));
+                    self.text.draw_prepared(&mut pass, batch);
+                }
+            }
+        }
+        ctx.queue.submit(Some(encoder.finish()));
+    }
+}
+
+fn set_scissor(pass: &mut wgpu::RenderPass<'_>, clip: Rect, sw: u32, sh: u32) {
+    let x0 = (clip.x.floor().max(0.0) as u32).min(sw);
+    let y0 = (clip.y.floor().max(0.0) as u32).min(sh);
+    let x1 = ((clip.x + clip.width).ceil().max(0.0) as u32).min(sw);
+    let y1 = ((clip.y + clip.height).ceil().max(0.0) as u32).min(sh);
+    if x1 > x0 && y1 > y0 {
+        pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+    } else {
+        pass.set_scissor_rect(0, 0, 0, 0);
+    }
+}
+
+fn quad_vertices(
+    r: Rect,
+    corners: [f32; 4],
+    color: Color,
+    sw: f32,
+    sh: f32,
+) -> [QuadVertex; 6] {
+    let x0 = r.x / sw * 2.0 - 1.0;
+    let x1 = (r.x + r.width) / sw * 2.0 - 1.0;
+    let y0 = 1.0 - r.y / sh * 2.0;
+    let y1 = 1.0 - (r.y + r.height) / sh * 2.0;
+    let hw = r.width * 0.5;
+    let hh = r.height * 0.5;
+    let hs = [hw, hh];
+    let v = |pos, local| QuadVertex {
+        position: pos,
+        color: color.0,
+        local,
+        half_size: hs,
+        corners,
+    };
+    let tl = v([x0, y0], [-hw, -hh]);
+    let tr = v([x1, y0], [hw, -hh]);
+    let br = v([x1, y1], [hw, hh]);
+    let bl = v([x0, y1], [-hw, hh]);
+    [tl, tr, br, tl, br, bl]
+}
+
+fn image_vertices(r: Rect, sw: f32, sh: f32) -> [ImageVertex; 6] {
+    let x0 = r.x / sw * 2.0 - 1.0;
+    let x1 = (r.x + r.width) / sw * 2.0 - 1.0;
+    let y0 = 1.0 - r.y / sh * 2.0;
+    let y1 = 1.0 - (r.y + r.height) / sh * 2.0;
+    let tl = ImageVertex { position: [x0, y0], uv: [0.0, 0.0] };
+    let tr = ImageVertex { position: [x1, y0], uv: [1.0, 0.0] };
+    let br = ImageVertex { position: [x1, y1], uv: [1.0, 1.0] };
+    let bl = ImageVertex { position: [x0, y1], uv: [0.0, 1.0] };
+    [tl, tr, br, tl, br, bl]
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+const QUAD_SHADER: &str = r#"
+struct Out {
+    @builtin(position) position: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) local: vec2<f32>,
+    @location(2) half_size: vec2<f32>,
+    @location(3) corners: vec4<f32>,
+}
+@vertex fn vs(
+    @location(0) pos: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) local: vec2<f32>,
+    @location(3) half_size: vec2<f32>,
+    @location(4) corners: vec4<f32>,
+) -> Out {
+    return Out(vec4<f32>(pos, 0.0, 1.0), color, local, half_size, corners);
+}
+@fragment fn fs(in: Out) -> @location(0) vec4<f32> {
+    let top = select(in.corners.x, in.corners.y, in.local.x > 0.0);
+    let bottom = select(in.corners.w, in.corners.z, in.local.x > 0.0);
+    let radius = select(top, bottom, in.local.y > 0.0);
+    let q = abs(in.local) - in.half_size + vec2<f32>(radius);
+    let dist = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    let cov = clamp(0.5 - dist / max(fwidth(dist), 1.0), 0.0, 1.0);
+    return vec4<f32>(in.color.rgb, in.color.a * select(1.0, cov, radius > 0.0));
+}
+"#;
+
+const IMAGE_SHADER: &str = r#"
+struct Out {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+@group(0) @binding(0) var image_tex: texture_2d<f32>;
+@group(0) @binding(1) var image_sampler: sampler;
+@vertex fn vs(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> Out {
+    return Out(vec4<f32>(pos, 0.0, 1.0), uv);
+}
+@fragment fn fs(in: Out) -> @location(0) vec4<f32> {
+    return textureSample(image_tex, image_sampler, in.uv);
+}
+"#;

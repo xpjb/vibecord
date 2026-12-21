@@ -1,0 +1,65 @@
+[package]
+name = "vibenet-client"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "vibenet"
+path = "src/main.rs"
+
+[dependencies]
+vibenet-proto.workspace = true
+chad.workspace = true
+sanscale.workspace = true
+barkdown.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+log.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+fontdb = "0.22"
+env_logger = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+arboard = "3"
+rfd = "0.15"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.128"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Location",
+    "Storage",
+    "WebSocket",
+    "MessageEvent",
+    "ErrorEvent",
+    "CloseEvent",
+    "BinaryType",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "Headers",
+    "FormData",
+    "Blob",
+    "BlobPropertyBag",
+    "HtmlInputElement",
+    "FileList",
+    "File",
+    "Document",
+    "Element",
+    "Navigator",
+    "Clipboard",
+    "Event",
+] }

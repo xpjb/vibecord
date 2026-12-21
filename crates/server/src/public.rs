@@ -1,0 +1,560 @@
+use crate::{AppState, db::StoreError, error_response};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{
+        DefaultBodyLimit, Multipart, Path, State,
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use futures_util::{SinkExt, StreamExt};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::fs;
+use vibenet_proto::{
+    ClientFrame, ErrorResponse, Member, MemberKind, PairDeviceRequest, PairDeviceResponse,
+    RedeemInviteRequest, RedeemInviteResponse, ServerFrame, UploadAttachmentResponse,
+};
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/ws", get(ws_upgrade))
+        .route("/api/invites/redeem", post(redeem_invite))
+        .route("/api/devices/pair", post(pair_device))
+        .route(
+            "/api/attachments",
+            post(upload_attachment).layer(DefaultBodyLimit::max(26 * 1024 * 1024)),
+        )
+        .route("/api/attachments/{id}", get(download_attachment))
+        .route("/", get(serve_index))
+        .route("/app.js", get(serve_app_js))
+        .route("/pkg/{*file}", get(serve_pkg_file))
+        .route("/fonts/{*file}", get(serve_font_file))
+        .with_state(state)
+}
+
+fn bearer_auth(state: &AppState, headers: &HeaderMap) -> Result<(Member, String), Response> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| {
+            error_response(StoreError::Unauthorized(
+                "missing_token",
+                "missing Authorization: Bearer token".into(),
+            ))
+        })?;
+    state.store.authenticate_token(raw).map_err(error_response)
+}
+
+async fn redeem_invite(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RedeemInviteRequest>,
+) -> Response {
+    match state
+        .store
+        .redeem_invite(&req.code, req.handle.as_deref(), &req.device_label)
+    {
+        Ok(res) => {
+            if res.created_member {
+                state.hub.broadcast(ServerFrame::MemberJoined {
+                    member: res.member.clone(),
+                });
+            }
+            (
+                StatusCode::OK,
+                Json(RedeemInviteResponse {
+                    member: res.member,
+                    device_id: res.device_id,
+                    access_token: res.access_token,
+                }),
+            )
+                .into_response()
+        }
+        Err(err) => error_response(err),
+    }
+}
+
+async fn pair_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PairDeviceRequest>,
+) -> Response {
+    let (member, _device_id) = match bearer_auth(&state, &headers) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let label = if req.label.trim().is_empty() {
+        format!("pair:{}", member.handle)
+    } else {
+        req.label
+    };
+    match state
+        .store
+        .create_invite(MemberKind::User, &label, Some(&member.id), 600)
+    {
+        Ok(inv) => {
+            let invite_url = format!("{}/#invite={}", state.public_url.trim_end_matches('/'), inv.code);
+            (
+                StatusCode::OK,
+                Json(PairDeviceResponse {
+                    code: inv.code,
+                    invite_url,
+                    expires_at: inv.expires_at,
+                }),
+            )
+                .into_response()
+        }
+        Err(err) => error_response(err),
+    }
+}
+
+async fn upload_attachment(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    let (member, _device_id) = match bearer_auth(&state, &headers) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let filename = field
+            .file_name()
+            .map(str::to_owned)
+            .unwrap_or_else(|| "upload.bin".into());
+        let mime = field
+            .content_type()
+            .map(str::to_owned)
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let bytes = match field.bytes().await {
+            Ok(b) => b,
+            Err(err) => {
+                return error_response(StoreError::BadRequest(
+                    "invalid_multipart",
+                    err.to_string(),
+                ));
+            }
+        };
+        return match state
+            .store
+            .save_attachment(&member.id, &filename, &mime, &bytes)
+        {
+            Ok(attachment) => (
+                StatusCode::OK,
+                Json(UploadAttachmentResponse { attachment }),
+            )
+                .into_response(),
+            Err(err) => error_response(err),
+        };
+    }
+
+    error_response(StoreError::BadRequest(
+        "missing_file",
+        "multipart form requires a file field".into(),
+    ))
+}
+
+async fn download_attachment(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = bearer_auth(&state, &headers) {
+        return resp;
+    }
+    let stored = match state.store.get_attachment(&id) {
+        Ok(s) => s,
+        Err(err) => return error_response(err),
+    };
+    let bytes = match fs::read(&stored.path).await {
+        Ok(b) => b,
+        Err(_) => {
+            return error_response(StoreError::NotFound(
+                "blob_missing",
+                "attachment file missing on disk".into(),
+            ));
+        }
+    };
+    let safe_name = stored.meta.filename.replace(['"', '\\', '\r', '\n'], "_");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, stored.meta.mime)
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("inline; filename=\"{safe_name}\""),
+        )
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
+async fn ws_upgrade(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {
+    ws.max_message_size(256 * 1024)
+        .on_upgrade(move |socket| handle_ws(state, socket))
+}
+
+async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let first_msg = tokio::time::timeout(Duration::from_secs(10), ws_rx.next()).await;
+    let token = match first_msg {
+        Ok(Some(Ok(WsMessage::Text(text)))) => match serde_json::from_str::<ClientFrame>(&text) {
+            Ok(ClientFrame::Auth { token }) => token,
+            _ => {
+                let _ = send_ws_frame(
+                    &mut ws_tx,
+                    &ServerFrame::Error {
+                        code: "auth_required".into(),
+                        message: "first frame must be auth".into(),
+                    },
+                )
+                .await;
+                return;
+            }
+        },
+        _ => return,
+    };
+
+    let (member, device_id) = match state.store.authenticate_token(&token) {
+        Ok(v) => v,
+        Err(err) => {
+            let (code, message) = error_code_msg(err);
+            let _ = send_ws_frame(&mut ws_tx, &ServerFrame::Error { code, message }).await;
+            return;
+        }
+    };
+
+    let (session_id, mut out_rx, became_online) =
+        state.hub.register(member.id.clone(), device_id.clone());
+
+    let channels = state.store.list_channels().unwrap_or_default();
+    let members = state.store.list_active_members().unwrap_or_default();
+    let online_member_ids = state.hub.online_member_ids();
+
+    if send_ws_frame(
+        &mut ws_tx,
+        &ServerFrame::Hello {
+            member: member.clone(),
+            device_id,
+            channels,
+            members,
+            online_member_ids,
+        },
+    )
+    .await
+    .is_err()
+    {
+        if let Some((mid, went_offline)) = state.hub.unregister(session_id) {
+            if went_offline {
+                state.hub.broadcast(ServerFrame::Presence {
+                    member_id: mid,
+                    online: false,
+                });
+            }
+        }
+        return;
+    }
+
+    if became_online {
+        state.hub.broadcast_except(
+            session_id,
+            ServerFrame::Presence {
+                member_id: member.id.clone(),
+                online: true,
+            },
+        );
+    }
+
+    let send_task = tokio::spawn(async move {
+        while let Some(frame) = out_rx.recv().await {
+            if send_ws_frame(&mut ws_tx, &frame).await.is_err() {
+                break;
+            }
+        }
+        let _ = ws_tx.close().await;
+    });
+
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            WsMessage::Text(text) => {
+                let frame = match serde_json::from_str::<ClientFrame>(&text) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        state.hub.send_to(
+                            session_id,
+                            ServerFrame::Error {
+                                code: "bad_frame".into(),
+                                message: err.to_string(),
+                            },
+                        );
+                        continue;
+                    }
+                };
+                match frame {
+                    ClientFrame::Auth { .. } => {}
+                    ClientFrame::Ping => {
+                        state.hub.send_to(session_id, ServerFrame::Pong);
+                    }
+                    ClientFrame::Subscribe {
+                        channel_id,
+                        thread_id,
+                        before_seq,
+                        limit,
+                    } => {
+                        match state.store.list_messages(
+                            &channel_id,
+                            thread_id.as_deref(),
+                            before_seq,
+                            limit.unwrap_or(50),
+                        ) {
+                            Ok((messages, has_more)) => {
+                                state.hub.send_to(
+                                    session_id,
+                                    ServerFrame::History {
+                                        channel_id,
+                                        thread_id,
+                                        messages,
+                                        has_more,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
+                    ClientFrame::ListThreads { channel_id } => {
+                        match state.store.list_threads(&channel_id) {
+                            Ok(threads) => {
+                                state.hub.send_to(
+                                    session_id,
+                                    ServerFrame::Threads {
+                                        channel_id,
+                                        threads,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
+                    ClientFrame::CreateThread {
+                        channel_id,
+                        title,
+                        body,
+                        attachment_ids,
+                        client_nonce,
+                    } => {
+                        match state.store.create_thread(
+                            &channel_id,
+                            &member.id,
+                            &title,
+                            &body,
+                            &attachment_ids,
+                        ) {
+                            Ok((thread, first_message)) => {
+                                state.hub.broadcast(ServerFrame::ThreadCreated {
+                                    thread,
+                                    first_message,
+                                    client_nonce,
+                                });
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
+                    ClientFrame::SendMessage {
+                        channel_id,
+                        thread_id,
+                        body,
+                        attachment_ids,
+                        client_nonce,
+                    } => {
+                        match state.store.create_message(
+                            &channel_id,
+                            thread_id.as_deref(),
+                            &member.id,
+                            &body,
+                            &attachment_ids,
+                        ) {
+                            Ok(message) => {
+                                state.hub.broadcast(ServerFrame::MessageCreated {
+                                    message,
+                                    client_nonce,
+                                });
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
+                    ClientFrame::EditMessage { message_id, body } => {
+                        match state.store.edit_message(&message_id, &member.id, &body) {
+                            Ok(message) => {
+                                state.hub.broadcast(ServerFrame::MessageUpdated { message });
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
+                    ClientFrame::DeleteMessage { message_id } => {
+                        match state.store.delete_message(&message_id, &member.id) {
+                            Ok((channel_id, thread_id)) => {
+                                state.hub.broadcast(ServerFrame::MessageDeleted {
+                                    channel_id,
+                                    thread_id,
+                                    message_id,
+                                });
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
+                    ClientFrame::Typing {
+                        channel_id,
+                        thread_id,
+                    } => {
+                        state.hub.broadcast_except(
+                            session_id,
+                            ServerFrame::Typing {
+                                channel_id,
+                                thread_id,
+                                member_id: member.id.clone(),
+                            },
+                        );
+                    }
+                    ClientFrame::VoiceJoin { .. }
+                    | ClientFrame::VoiceLeave
+                    | ClientFrame::RtcSignal { .. } => {
+                        state.hub.send_to(
+                            session_id,
+                            ServerFrame::Error {
+                                code: "voice_not_enabled".into(),
+                                message: "voice and livestream signaling are scheduled for stage 2".into(),
+                            },
+                        );
+                    }
+                }
+            }
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    if let Some((mid, went_offline)) = state.hub.unregister(session_id) {
+        if went_offline {
+            state.hub.broadcast(ServerFrame::Presence {
+                member_id: mid,
+                online: false,
+            });
+        }
+    }
+    send_task.abort();
+}
+
+async fn send_ws_frame(
+    tx: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>,
+    frame: &ServerFrame,
+) -> Result<(), axum::Error> {
+    let text = serde_json::to_string(frame).unwrap_or_default();
+    tx.send(WsMessage::Text(text.into())).await
+}
+
+fn error_code_msg(err: StoreError) -> (String, String) {
+    match err {
+        StoreError::BadRequest(c, m)
+        | StoreError::Unauthorized(c, m)
+        | StoreError::Forbidden(c, m)
+        | StoreError::NotFound(c, m)
+        | StoreError::Conflict(c, m) => (c.into(), m),
+        StoreError::Internal(m) => ("internal_error".into(), m),
+    }
+}
+
+async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
+    serve_static_file(state.web_dir.join("index.html"), "text/html; charset=utf-8").await
+}
+
+async fn serve_app_js(State(state): State<Arc<AppState>>) -> Response {
+    serve_static_file(
+        state.web_dir.join("app.js"),
+        "text/javascript; charset=utf-8",
+    )
+    .await
+}
+
+async fn serve_pkg_file(State(state): State<Arc<AppState>>, Path(file): Path<String>) -> Response {
+    let Some(rel) = safe_rel_path(&file) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mime = match rel.extension().and_then(|e| e.to_str()) {
+        Some("wasm") => "application/wasm",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    serve_static_file(state.web_dir.join("pkg").join(rel), mime).await
+}
+
+async fn serve_font_file(State(state): State<Arc<AppState>>, Path(file): Path<String>) -> Response {
+    let Some(rel) = safe_rel_path(&file) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    serve_static_file(state.fonts_dir.join(rel), "font/ttf").await
+}
+
+fn safe_rel_path(raw: &str) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in std::path::Path::new(raw).components() {
+        match comp {
+            std::path::Component::Normal(part) => out.push(part),
+            _ => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+async fn serve_static_file(path: PathBuf, content_type: &'static str) -> Response {
+    match fs::read(&path).await {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header("X-Content-Type-Options", "nosniff")
+            .body(Body::from(bytes))
+            .unwrap(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                code: "not_found".into(),
+                message: format!("asset not found: {}", path.display()),
+            }),
+        )
+            .into_response(),
+    }
+}
