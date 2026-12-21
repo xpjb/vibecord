@@ -1,6 +1,7 @@
 use crate::{
     net::{NetClient, NetCommand, NetEvent},
-    render::{FontPack, Layer, Renderer, color, color_alpha, contains, intersect},
+    platform::{VoiceBridge, open_url, read_clipboard_png},
+    render::{FontPack, Layer, Renderer, avatar_color, color, color_alpha, contains, intersect},
     storage::{
         ClientStore, ServerProfile, copy_to_clipboard, initial_web_invite, initial_web_origin,
         read_from_clipboard,
@@ -8,24 +9,41 @@ use crate::{
     ui::{Controls, Hit, Layout, TextInput, hit_test},
 };
 use chad::{
-    ChadApp, Ctx, wgpu,
+    ChadApp, Ctx, Waker, wgpu,
     winit::{
         event::{ButtonSource, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
         keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     },
 };
-use chrono::{Local, TimeZone};
+use chrono::{Local, TimeZone, Utc};
 use sanscale::{Rect, Vec2};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
 use vibenet_proto::{
-    Attachment, Channel, ChannelKind, ClientFrame, Member, MemberKind, Message, PairDeviceResponse,
-    ServerFrame, Thread,
+    Attachment, Channel, ChannelKind, ClientFrame, IceServer, Member, MemberKind, Message,
+    PairDeviceResponse, ServerFrame, Thread, VoiceParticipant,
 };
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct StreamKey {
     channel_id: String,
     thread_id: Option<String>,
+}
+
+enum LocalAction {
+    SendRtcSignal {
+        to_device_id: String,
+        payload: serde_json::Value,
+    },
+    StreamChanged(bool),
+    #[cfg(target_arch = "wasm32")]
+    UploadPickedFile {
+        filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
 }
 
 enum Modal {
@@ -50,20 +68,38 @@ enum Modal {
     },
 }
 
+const QUICK_REACTIONS: [&str; 3] = ["+1", "fire", "haha"];
+
 pub struct VibenetApp {
     renderer: Renderer,
     net: NetClient,
+    waker: Waker,
+    local_actions: Arc<Mutex<Vec<LocalAction>>>,
+    voice: VoiceBridge,
     store: ClientStore,
     connected: bool,
     status_line: String,
     self_member: Option<Member>,
+    self_device_id: Option<String>,
+    ice_servers: Vec<IceServer>,
     channels: Vec<Channel>,
     members: HashMap<String, Member>,
     online_members: HashSet<String>,
+    voice_participants: Vec<VoiceParticipant>,
+    active_voice_channel_id: Option<String>,
+    voice_muted: bool,
+    voice_deafened: bool,
+    voice_streaming: bool,
     active_channel_id: Option<String>,
     active_thread_id: Option<String>,
     threads: HashMap<String, Vec<Thread>>,
     messages: HashMap<StreamKey, Vec<Message>>,
+    unread_counts: HashMap<String, u32>,
+    mention_counts: HashMap<String, u32>,
+    typing_until: HashMap<(StreamKey, String), i64>,
+    last_typing_sent: i64,
+    replying_to: Option<String>,
+    editing_message_id: Option<String>,
     pending_attachments: Vec<Attachment>,
     requested_images: HashSet<String>,
     composer: TextInput,
@@ -83,7 +119,8 @@ pub struct VibenetApp {
 impl VibenetApp {
     pub fn new(ctx: &Ctx, fonts: FontPack) -> Result<Self, String> {
         let renderer = Renderer::new(ctx, fonts)?;
-        let net = NetClient::new(ctx.waker());
+        let waker = ctx.waker();
+        let net = NetClient::new(waker.clone());
         let store = ClientStore::load();
 
         let web_origin = initial_web_origin();
@@ -92,17 +129,33 @@ impl VibenetApp {
         let mut app = Self {
             renderer,
             net,
+            waker,
+            local_actions: Arc::new(Mutex::new(Vec::new())),
+            voice: VoiceBridge::default(),
             store,
             connected: false,
             status_line: "Disconnected".into(),
             self_member: None,
+            self_device_id: None,
+            ice_servers: Vec::new(),
             channels: Vec::new(),
             members: HashMap::new(),
             online_members: HashSet::new(),
+            voice_participants: Vec::new(),
+            active_voice_channel_id: None,
+            voice_muted: false,
+            voice_deafened: false,
+            voice_streaming: false,
             active_channel_id: None,
             active_thread_id: None,
             threads: HashMap::new(),
             messages: HashMap::new(),
+            unread_counts: HashMap::new(),
+            mention_counts: HashMap::new(),
+            typing_until: HashMap::new(),
+            last_typing_sent: 0,
+            replying_to: None,
+            editing_message_id: None,
             pending_attachments: Vec::new(),
             requested_images: HashSet::new(),
             composer: TextInput::multi(),
@@ -144,18 +197,37 @@ impl VibenetApp {
         Ok(app)
     }
 
-    pub fn inject_demo_state(&mut self, me: Member, peer: Member, bot: Member, channels: Vec<Channel>, messages: Vec<Message>, threads: Vec<Thread>) {
+    pub fn inject_demo_state(
+        &mut self,
+        me: Member,
+        peer: Member,
+        bot: Member,
+        channels: Vec<Channel>,
+        messages: Vec<Message>,
+        threads: Vec<Thread>,
+        voice_participants: Vec<VoiceParticipant>,
+    ) {
         self.modal = None;
         self.connected = true;
         self.status_line = "Connected".into();
         self.self_member = Some(me.clone());
+        self.self_device_id = Some("dev-self".into());
         self.online_members.insert(me.id.clone());
+        self.online_members.insert(peer.id.clone());
         self.online_members.insert(bot.id.clone());
         self.members.insert(me.id.clone(), me);
         self.members.insert(peer.id.clone(), peer);
         self.members.insert(bot.id.clone(), bot);
         self.active_channel_id = channels.first().map(|c| c.id.clone());
         self.channels = channels;
+        self.voice_participants = voice_participants;
+        if let Some(vp) = self
+            .voice_participants
+            .iter()
+            .find(|v| v.device_id == "dev-self")
+        {
+            self.active_voice_channel_id = Some(vp.channel_id.clone());
+        }
         for msg in messages {
             let key = StreamKey {
                 channel_id: msg.channel_id.clone(),
@@ -165,6 +237,17 @@ impl VibenetApp {
         }
         for th in threads {
             self.threads.entry(th.channel_id.clone()).or_default().push(th);
+        }
+        if let Some(first_ch) = self.channels.first() {
+            let key = StreamKey {
+                channel_id: first_ch.id.clone(),
+                thread_id: None,
+            };
+            self.typing_until
+                .insert((key, "m2".into()), Utc::now().timestamp() + 60);
+        }
+        if let Some(second_ch) = self.channels.get(1) {
+            self.unread_counts.insert(second_ch.id.clone(), 2);
         }
     }
 
@@ -181,13 +264,21 @@ impl VibenetApp {
         let Some(profile) = self.store.active_profile().cloned() else {
             return;
         };
+        self.voice.leave();
         self.connected = false;
         self.status_line = format!("Connecting to {}...", profile.name);
         self.channels.clear();
         self.members.clear();
         self.online_members.clear();
+        self.voice_participants.clear();
+        self.active_voice_channel_id = None;
         self.threads.clear();
         self.messages.clear();
+        self.unread_counts.clear();
+        self.mention_counts.clear();
+        self.typing_until.clear();
+        self.replying_to = None;
+        self.editing_message_id = None;
         self.active_channel_id = None;
         self.active_thread_id = None;
         self.net.send(NetCommand::Connect {
@@ -212,30 +303,89 @@ impl VibenetApp {
                 channel_id: ch.id.clone(),
                 thread_id: Some(tid.clone()),
             }),
+            ChannelKind::Voice => None,
         }
     }
 
     fn select_channel(&mut self, channel_id: String) {
-        self.active_channel_id = Some(channel_id.clone());
-        self.active_thread_id = None;
-        self.scroll_y = 0.0;
-        self.stick_to_bottom = true;
-        self.sidebar_open = false;
-        if let Some(ch) = self.channels.iter().find(|c| c.id == channel_id) {
+        if let Some(ch) = self.channels.iter().find(|c| c.id == channel_id).cloned() {
+            if ch.kind == ChannelKind::Voice {
+                self.join_voice_channel(ch.id);
+                return;
+            }
+            self.active_channel_id = Some(ch.id.clone());
+            self.active_thread_id = None;
+            self.replying_to = None;
+            self.editing_message_id = None;
+            self.unread_counts.remove(&ch.id);
+            self.mention_counts.remove(&ch.id);
+            self.scroll_y = 0.0;
+            self.stick_to_bottom = true;
+            self.sidebar_open = false;
             match ch.kind {
                 ChannelKind::Text => {
                     self.net.send(NetCommand::Send(ClientFrame::Subscribe {
-                        channel_id,
+                        channel_id: ch.id,
                         thread_id: None,
                         before_seq: None,
                         limit: Some(80),
                     }));
                 }
                 ChannelKind::Forum => {
-                    self.net
-                        .send(NetCommand::Send(ClientFrame::ListThreads { channel_id }));
+                    self.net.send(NetCommand::Send(ClientFrame::ListThreads {
+                        channel_id: ch.id,
+                    }));
                 }
+                ChannelKind::Voice => {}
             }
+        }
+    }
+
+    fn join_voice_channel(&mut self, channel_id: String) {
+        if self.active_voice_channel_id.as_deref() == Some(channel_id.as_str()) {
+            return;
+        }
+        self.voice.leave();
+        self.active_voice_channel_id = Some(channel_id.clone());
+        self.voice_muted = false;
+        self.voice_deafened = false;
+        self.voice_streaming = false;
+        self.net.send(NetCommand::Send(ClientFrame::VoiceJoin {
+            channel_id: channel_id.clone(),
+        }));
+        let peer_ids = self.voice_peers_in(&channel_id);
+        self.voice.join(&peer_ids);
+        if !self.voice.supports_media() {
+            self.toast = Some("Joined voice channel (use web client for live WebRTC audio/screen-share)".into());
+        } else {
+            self.toast = Some("Connected to voice channel".into());
+        }
+    }
+
+    fn leave_voice_channel(&mut self) {
+        if self.active_voice_channel_id.take().is_some() {
+            self.voice.leave();
+            self.voice_streaming = false;
+            self.net.send(NetCommand::Send(ClientFrame::VoiceLeave));
+        }
+    }
+
+    fn voice_peers_in(&self, channel_id: &str) -> Vec<String> {
+        let self_dev = self.self_device_id.as_deref().unwrap_or("");
+        self.voice_participants
+            .iter()
+            .filter(|p| p.channel_id == channel_id && p.device_id != self_dev)
+            .map(|p| p.device_id.clone())
+            .collect()
+    }
+
+    fn send_voice_state(&mut self) {
+        if self.active_voice_channel_id.is_some() {
+            self.net.send(NetCommand::Send(ClientFrame::VoiceState {
+                muted: self.voice_muted,
+                deafened: self.voice_deafened,
+                streaming: self.voice_streaming,
+            }));
         }
     }
 
@@ -244,6 +394,8 @@ impl VibenetApp {
             return;
         };
         self.active_thread_id = Some(thread_id.clone());
+        self.replying_to = None;
+        self.editing_message_id = None;
         self.scroll_y = 0.0;
         self.stick_to_bottom = true;
         self.net.send(NetCommand::Send(ClientFrame::Subscribe {
@@ -254,11 +406,35 @@ impl VibenetApp {
         }));
     }
 
-    fn send_composer_message(&mut self) {
+    fn maybe_send_typing(&mut self) {
         let Some(key) = self.active_stream_key() else {
             return;
         };
+        let now = Utc::now().timestamp();
+        if now - self.last_typing_sent >= 3 {
+            self.last_typing_sent = now;
+            self.net.send(NetCommand::Send(ClientFrame::Typing {
+                channel_id: key.channel_id,
+                thread_id: key.thread_id,
+            }));
+        }
+    }
+
+    fn send_composer_message(&mut self) {
         let body = self.composer.text.trim().to_owned();
+        if let Some(edit_id) = self.editing_message_id.take() {
+            if !body.is_empty() {
+                self.composer.clear();
+                self.net.send(NetCommand::Send(ClientFrame::EditMessage {
+                    message_id: edit_id,
+                    body,
+                }));
+            }
+            return;
+        }
+        let Some(key) = self.active_stream_key() else {
+            return;
+        };
         if body.is_empty() && self.pending_attachments.is_empty() {
             return;
         }
@@ -267,11 +443,13 @@ impl VibenetApp {
             .drain(..)
             .map(|a| a.id)
             .collect();
+        let reply_to = self.replying_to.take();
         self.composer.clear();
         self.stick_to_bottom = true;
         self.net.send(NetCommand::Send(ClientFrame::SendMessage {
             channel_id: key.channel_id,
             thread_id: key.thread_id,
+            reply_to,
             body,
             attachment_ids,
             client_nonce: None,
@@ -306,14 +484,60 @@ impl VibenetApp {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = profile;
-            self.toast = Some("Use desktop client or bot API for file upload".into());
+            let actions = self.local_actions.clone();
+            let waker = self.waker.clone();
+            crate::platform::pick_web_file(move |filename, mime, bytes| {
+                actions.lock().unwrap().push(LocalAction::UploadPickedFile {
+                    filename,
+                    mime,
+                    bytes,
+                });
+                waker.wake();
+            });
         }
     }
 
     fn process_net_events(&mut self, ctx: &mut Ctx) {
+        let local: Vec<LocalAction> = std::mem::take(&mut *self.local_actions.lock().unwrap());
+        let mut changed = !local.is_empty();
+        for act in local {
+            match act {
+                LocalAction::SendRtcSignal {
+                    to_device_id,
+                    payload,
+                } => {
+                    self.net.send(NetCommand::Send(ClientFrame::RtcSignal {
+                        to_device_id,
+                        payload,
+                    }));
+                }
+                LocalAction::StreamChanged(streaming) => {
+                    self.voice_streaming = streaming;
+                    self.send_voice_state();
+                }
+                #[cfg(target_arch = "wasm32")]
+                LocalAction::UploadPickedFile {
+                    filename,
+                    mime,
+                    bytes,
+                } => {
+                    if let Some(profile) = self.store.active_profile().cloned() {
+                        self.net.send(NetCommand::UploadAttachment {
+                            server_url: profile.url,
+                            token: profile.access_token,
+                            filename,
+                            mime,
+                            bytes,
+                        });
+                        self.toast = Some("Uploading attachment...".into());
+                    }
+                }
+            }
+        }
+
         let events = self.net.drain_events();
-        if events.is_empty() {
-            return;
+        if !events.is_empty() {
+            changed = true;
         }
         for ev in events {
             match ev {
@@ -343,6 +567,8 @@ impl VibenetApp {
                 NetEvent::Disconnected(reason) => {
                     self.connected = false;
                     self.status_line = reason;
+                    self.voice.leave();
+                    self.active_voice_channel_id = None;
                 }
                 NetEvent::Paired(info) => {
                     self.modal = Some(Modal::PairCode {
@@ -370,25 +596,64 @@ impl VibenetApp {
                 NetEvent::Frame(frame) => self.handle_server_frame(frame),
             }
         }
-        ctx.request_redraw();
+        if changed {
+            ctx.request_redraw();
+        }
     }
 
     fn handle_server_frame(&mut self, frame: ServerFrame) {
         match frame {
             ServerFrame::Hello {
                 member,
+                device_id,
                 channels,
                 members,
                 online_member_ids,
-                ..
+                voice_participants,
+                ice_servers,
             } => {
                 self.connected = true;
                 self.status_line = format!("Connected as {}", member.handle);
                 self.self_member = Some(member);
+                self.self_device_id = Some(device_id.clone());
+                self.ice_servers = ice_servers.clone();
+                self.voice_participants = voice_participants;
+
+                let actions_sig = self.local_actions.clone();
+                let waker_sig = self.waker.clone();
+                let actions_st = self.local_actions.clone();
+                let waker_st = self.waker.clone();
+                self.voice.configure(
+                    &device_id,
+                    &ice_servers,
+                    move |to_device_id, payload| {
+                        actions_sig
+                            .lock()
+                            .unwrap()
+                            .push(LocalAction::SendRtcSignal {
+                                to_device_id,
+                                payload,
+                            });
+                        waker_sig.wake();
+                    },
+                    move |streaming| {
+                        actions_st
+                            .lock()
+                            .unwrap()
+                            .push(LocalAction::StreamChanged(streaming));
+                        waker_st.wake();
+                    },
+                );
+
                 self.channels = channels;
                 self.members = members.into_iter().map(|m| (m.id.clone(), m)).collect();
                 self.online_members = online_member_ids.into_iter().collect();
-                if let Some(first) = self.channels.first().cloned() {
+                if let Some(first) = self
+                    .channels
+                    .iter()
+                    .find(|c| c.kind != ChannelKind::Voice)
+                    .cloned()
+                {
                     self.select_channel(first.id);
                 }
             }
@@ -436,10 +701,39 @@ impl VibenetApp {
                 {
                     self.active_thread_id = Some(thread.id);
                     self.stick_to_bottom = true;
+                } else if self.active_channel_id.as_deref() != Some(thread.channel_id.as_str()) {
+                    *self.unread_counts.entry(thread.channel_id).or_insert(0) += 1;
                 }
             }
             ServerFrame::MessageCreated { message, .. } => {
                 self.ensure_image_downloads(&message.attachments);
+                let is_self = self
+                    .self_member
+                    .as_ref()
+                    .is_some_and(|m| m.id == message.author_id);
+                let viewing_same = self.active_channel_id.as_deref()
+                    == Some(message.channel_id.as_str())
+                    && self.active_thread_id == message.thread_id;
+
+                if !is_self && !viewing_same {
+                    *self
+                        .unread_counts
+                        .entry(message.channel_id.clone())
+                        .or_insert(0) += 1;
+                    if let Some(me) = &self.self_member {
+                        let mention = format!("@{}", me.handle);
+                        if message
+                            .body
+                            .to_ascii_lowercase()
+                            .contains(&mention.to_ascii_lowercase())
+                        {
+                            *self
+                                .mention_counts
+                                .entry(message.channel_id.clone())
+                                .or_insert(0) += 1;
+                        }
+                    }
+                }
                 if let Some(tid) = &message.thread_id {
                     if let Some(list) = self.threads.get_mut(&message.channel_id) {
                         if let Some(th) = list.iter_mut().find(|t| t.id == *tid) {
@@ -452,6 +746,7 @@ impl VibenetApp {
                     channel_id: message.channel_id.clone(),
                     thread_id: message.thread_id.clone(),
                 };
+                self.typing_until.remove(&(key.clone(), message.author_id.clone()));
                 let msgs = self.messages.entry(key).or_default();
                 if !msgs.iter().any(|m| m.id == message.id) {
                     msgs.push(message);
@@ -481,6 +776,22 @@ impl VibenetApp {
                     msgs.retain(|m| m.id != message_id);
                 }
             }
+            ServerFrame::ReactionUpdated {
+                channel_id,
+                thread_id,
+                message_id,
+                reactions,
+            } => {
+                let key = StreamKey {
+                    channel_id,
+                    thread_id,
+                };
+                if let Some(msgs) = self.messages.get_mut(&key) {
+                    if let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id) {
+                        msg.reactions = reactions;
+                    }
+                }
+            }
             ServerFrame::ChannelCreated { channel } => {
                 if !self.channels.iter().any(|c| c.id == channel.id) {
                     self.channels.push(channel);
@@ -489,8 +800,15 @@ impl VibenetApp {
             ServerFrame::ChannelDeleted { channel_id } => {
                 self.channels.retain(|c| c.id != channel_id);
                 if self.active_channel_id.as_deref() == Some(channel_id.as_str()) {
-                    self.active_channel_id = self.channels.first().map(|c| c.id.clone());
+                    self.active_channel_id = self
+                        .channels
+                        .iter()
+                        .find(|c| c.kind != ChannelKind::Voice)
+                        .map(|c| c.id.clone());
                     self.active_thread_id = None;
+                }
+                if self.active_voice_channel_id.as_deref() == Some(channel_id.as_str()) {
+                    self.leave_voice_channel();
                 }
             }
             ServerFrame::Presence { member_id, online } => {
@@ -500,6 +818,18 @@ impl VibenetApp {
                     self.online_members.remove(&member_id);
                 }
             }
+            ServerFrame::Typing {
+                channel_id,
+                thread_id,
+                member_id,
+            } => {
+                let key = StreamKey {
+                    channel_id,
+                    thread_id,
+                };
+                self.typing_until
+                    .insert((key, member_id), Utc::now().timestamp() + 4);
+            }
             ServerFrame::MemberJoined { member } => {
                 self.members.insert(member.id.clone(), member);
             }
@@ -507,10 +837,24 @@ impl VibenetApp {
                 self.members.remove(&member_id);
                 self.online_members.remove(&member_id);
             }
+            ServerFrame::VoiceUpdated { participants } => {
+                self.voice_participants = participants;
+                if let Some(ch_id) = self.active_voice_channel_id.clone() {
+                    let peers = self.voice_peers_in(&ch_id);
+                    self.voice.sync_peers(&peers);
+                }
+            }
+            ServerFrame::RtcSignal {
+                from_device_id,
+                payload,
+                ..
+            } => {
+                self.voice.handle_signal(&from_device_id, &payload);
+            }
             ServerFrame::Error { message, .. } => {
                 self.toast = Some(message);
             }
-            ServerFrame::Typing { .. } | ServerFrame::Pong => {}
+            ServerFrame::Pong => {}
         }
     }
 
@@ -526,6 +870,28 @@ impl VibenetApp {
                     attachment_id: att.id.clone(),
                 });
             }
+        }
+    }
+
+    fn find_message(&self, message_id: &str) -> Option<&Message> {
+        let key = self.active_stream_key()?;
+        self.messages
+            .get(&key)?
+            .iter()
+            .find(|m| m.id == message_id)
+    }
+
+    fn hovered_message_id(&self) -> Option<&str> {
+        match self.controls.hovered.as_ref()? {
+            Hit::MessageBubble(id)
+            | Hit::ReplyMessage(id)
+            | Hit::EditMessage(id)
+            | Hit::DeleteMessage(id)
+            | Hit::CopyMessage(id)
+            | Hit::ToggleReaction {
+                message_id: id, ..
+            } => Some(id.as_str()),
+            _ => None,
         }
     }
 
@@ -622,6 +988,25 @@ impl VibenetApp {
                 self.sidebar_open = !self.sidebar_open;
             }
             Hit::Channel(id) => self.select_channel(id),
+            Hit::VoiceChannel(id) => self.join_voice_channel(id),
+            Hit::VoiceMute => {
+                self.voice_muted = !self.voice_muted;
+                self.voice.set_muted(self.voice_muted);
+                self.send_voice_state();
+            }
+            Hit::VoiceDeafen => {
+                self.voice_deafened = !self.voice_deafened;
+                self.voice.set_deafened(self.voice_deafened);
+                self.send_voice_state();
+            }
+            Hit::VoiceShare => {
+                if self.voice.supports_media() {
+                    self.voice.toggle_screen_share();
+                } else {
+                    self.toast = Some("Screen share runs in the WebGPU web client".into());
+                }
+            }
+            Hit::VoiceLeave => self.leave_voice_channel(),
             Hit::Thread(id) => self.select_thread(id),
             Hit::BackToForum => {
                 self.active_thread_id = None;
@@ -650,6 +1035,49 @@ impl VibenetApp {
                         label: format!("pair:{}", profile.handle),
                     });
                 }
+            }
+            Hit::MessageBubble(msg_id) => {
+                if let Some(url) = self.renderer.hit_markdown_link(&msg_id, self.cursor) {
+                    open_url(&url);
+                }
+            }
+            Hit::ReplyMessage(msg_id) => {
+                self.editing_message_id = None;
+                self.replying_to = Some(msg_id);
+                self.composer_focused = true;
+            }
+            Hit::EditMessage(msg_id) => {
+                if let Some(msg) = self.find_message(&msg_id).cloned() {
+                    self.replying_to = None;
+                    self.editing_message_id = Some(msg.id);
+                    self.composer.set(msg.body);
+                    self.composer_focused = true;
+                }
+            }
+            Hit::DeleteMessage(msg_id) => {
+                self.net
+                    .send(NetCommand::Send(ClientFrame::DeleteMessage {
+                        message_id: msg_id,
+                    }));
+            }
+            Hit::CopyMessage(msg_id) => {
+                if let Some(msg) = self.find_message(&msg_id) {
+                    copy_to_clipboard(&msg.body);
+                    self.toast = Some("Copied message text".into());
+                }
+            }
+            Hit::ToggleReaction { message_id, emoji } => {
+                self.net
+                    .send(NetCommand::Send(ClientFrame::ToggleReaction {
+                        message_id,
+                        emoji,
+                    }));
+            }
+            Hit::CancelReplyOrEdit => {
+                if self.editing_message_id.take().is_some() {
+                    self.composer.clear();
+                }
+                self.replying_to = None;
             }
             Hit::Composer => {
                 self.composer_focused = true;
@@ -753,8 +1181,15 @@ impl VibenetApp {
         let m = self.renderer.measure_text(label, size, primary);
         let tx = rect.x + (rect.width - m.x) * 0.5;
         let ty = rect.y + (rect.height - m.y) * 0.5;
-        self.renderer
-            .label(layer, label, Vec2::new(tx, ty), size, color(0xeaf1fa), primary, intersect(rect, clip));
+        self.renderer.label(
+            layer,
+            label,
+            Vec2::new(tx, ty),
+            size,
+            color(0xeaf1fa),
+            primary,
+            intersect(rect, clip),
+        );
         self.hit_rects.push((hit, intersect(rect, clip)));
     }
 
@@ -780,12 +1215,22 @@ impl VibenetApp {
         layer.rounded(inner, [5.0 * s; 4], color(0x0f131a), clip);
         let pad = 10.0 * s;
         let text_clip = intersect(
-            Rect::new(inner.x + pad, inner.y + 4.0, inner.width - pad * 2.0, inner.height - 8.0),
+            Rect::new(
+                inner.x + pad,
+                inner.y + 4.0,
+                inner.width - pad * 2.0,
+                inner.height - 8.0,
+            ),
             clip,
         );
         let display = if value.is_empty() { placeholder } else { value };
         let fg = if value.is_empty() { 0x627084 } else { 0xe5edf7 };
-        let text_y = inner.y + if inner.height > size * 2.6 { pad * 0.7 } else { (inner.height - size * 1.2) * 0.5 };
+        let text_y = inner.y
+            + if inner.height > size * 2.6 {
+                pad * 0.7
+            } else {
+                (inner.height - size * 1.2) * 0.5
+            };
         if inner.height > size * 2.6 {
             self.renderer.wrapped_text(
                 layer,
@@ -874,12 +1319,12 @@ impl ChadApp for VibenetApp {
                 };
                 let scale = ctx.scale_factor() as f32;
                 let show_rail = !cfg!(target_arch = "wasm32");
-                let layout = Layout::compute(ctx.size(), scale, show_rail, self.sidebar_open, 68.0 * scale);
+                let layout =
+                    Layout::compute(ctx.size(), scale, show_rail, self.sidebar_open, 68.0 * scale);
                 if contains(layout.sidebar, self.cursor) {
                     self.sidebar_scroll = (self.sidebar_scroll - dy).max(0.0);
                 } else if contains(layout.body, self.cursor) {
                     self.scroll_y = (self.scroll_y - dy).max(0.0);
-                    self.stick_to_bottom = dy < 0.0 && self.stick_to_bottom;
                     if dy > 0.0 {
                         self.stick_to_bottom = false;
                     }
@@ -893,6 +1338,12 @@ impl ChadApp for VibenetApp {
                 if event.logical_key == Key::Named(NamedKey::Escape) {
                     if self.modal.is_some() && self.store.active_profile().is_some() {
                         self.modal = None;
+                        ctx.request_redraw();
+                    } else if self.replying_to.is_some() || self.editing_message_id.is_some() {
+                        if self.editing_message_id.take().is_some() {
+                            self.composer.clear();
+                        }
+                        self.replying_to = None;
                         ctx.request_redraw();
                     }
                     return;
@@ -917,6 +1368,22 @@ impl ChadApp for VibenetApp {
                     let is_a = matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("a"))
                         || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyA));
                     if is_v {
+                        if self.modal.is_none() && self.active_stream_key().is_some() {
+                            if let Some(png_bytes) = read_clipboard_png() {
+                                if let Some(profile) = self.store.active_profile().cloned() {
+                                    self.net.send(NetCommand::UploadAttachment {
+                                        server_url: profile.url,
+                                        token: profile.access_token,
+                                        filename: "paste.png".into(),
+                                        mime: "image/png".into(),
+                                        bytes: png_bytes,
+                                    });
+                                    self.toast = Some("Uploading pasted image...".into());
+                                    ctx.request_redraw();
+                                    return;
+                                }
+                            }
+                        }
                         if let Some(clip_text) = read_from_clipboard() {
                             if let Some(inp) = self.active_input_mut() {
                                 inp.insert(&clip_text);
@@ -993,8 +1460,12 @@ impl ChadApp for VibenetApp {
                     _ => {
                         if !ctrl {
                             if let Some(txt) = &event.text {
+                                let in_composer = self.modal.is_none() && self.composer_focused;
                                 if let Some(inp) = self.active_input_mut() {
                                     inp.insert(txt);
+                                    if in_composer {
+                                        self.maybe_send_typing();
+                                    }
                                     ctx.request_redraw();
                                 }
                             }
@@ -1010,11 +1481,38 @@ impl ChadApp for VibenetApp {
         self.process_net_events(ctx);
         self.hit_rects.clear();
 
+        let now = Utc::now().timestamp();
+        self.typing_until.retain(|_, exp| *exp > now);
+
         let scale = ctx.scale_factor() as f32;
         let show_rail = !cfg!(target_arch = "wasm32");
         let lines = self.composer.text.lines().count().max(1).min(5) as f32;
-        let pending_h = if self.pending_attachments.is_empty() { 0.0 } else { 28.0 * scale };
-        let composer_h = (40.0 + lines * 18.0) * scale + pending_h;
+        let pending_h = if self.pending_attachments.is_empty() {
+            0.0
+        } else {
+            28.0 * scale
+        };
+        let banner_h = if self.replying_to.is_some() || self.editing_message_id.is_some() {
+            24.0 * scale
+        } else {
+            0.0
+        };
+        let active_typers: Vec<String> = if let Some(key) = self.active_stream_key() {
+            self.typing_until
+                .keys()
+                .filter(|(k, _)| *k == key)
+                .filter_map(|(_, mid)| self.members.get(mid).map(|m| m.handle.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let typing_h = if active_typers.is_empty() { 0.0 } else { 18.0 * scale };
+        let has_stream = self.active_stream_key().is_some();
+        let composer_h = if has_stream {
+            (42.0 + lines * 18.0) * scale + pending_h + banner_h + typing_h
+        } else {
+            0.0
+        };
         let layout = Layout::compute(ctx.size(), scale, show_rail, self.sidebar_open, composer_h);
         let s = layout.scale;
 
@@ -1022,11 +1520,19 @@ impl ChadApp for VibenetApp {
 
         // 1. Server rail (native multi-server)
         if layout.rail.width > 0.0 {
-            layer.rect(layout.rail, color(0x0c0f14), layout.screen);
+            layer.rect(layout.rail, color(0x0b0e14), layout.screen);
             let mut y = 12.0 * s;
             for (idx, prof) in self.store.profiles.iter().enumerate() {
                 let rect = Rect::new(layout.rail.x + 8.0 * s, y, 38.0 * s, 38.0 * s);
                 let active = idx == self.store.active;
+                if active {
+                    layer.rounded(
+                        Rect::new(layout.rail.x, rect.y + 7.0 * s, 3.0 * s, 24.0 * s),
+                        [2.0 * s; 4],
+                        color(0x5ec2f5),
+                        layout.rail,
+                    );
+                }
                 let bg = if active {
                     0x256b96
                 } else if self.controls.is_hovered(&Hit::ServerTab(idx)) {
@@ -1034,7 +1540,7 @@ impl ChadApp for VibenetApp {
                 } else {
                     0x171d27
                 };
-                layer.rounded(rect, [10.0 * s; 4], color(bg), layout.rail);
+                layer.rounded(rect, [11.0 * s; 4], color(bg), layout.rail);
                 let glyph: String = prof
                     .name
                     .chars()
@@ -1046,7 +1552,10 @@ impl ChadApp for VibenetApp {
                 self.renderer.label(
                     &mut layer,
                     &glyph,
-                    Vec2::new(rect.x + (rect.width - m.x) * 0.5, rect.y + (rect.height - m.y) * 0.5),
+                    Vec2::new(
+                        rect.x + (rect.width - m.x) * 0.5,
+                        rect.y + (rect.height - m.y) * 0.5,
+                    ),
                     16.0 * s,
                     color(0xf0f5fc),
                     true,
@@ -1056,9 +1565,22 @@ impl ChadApp for VibenetApp {
                 y += 46.0 * s;
             }
             let add_rect = Rect::new(layout.rail.x + 8.0 * s, y, 38.0 * s, 38.0 * s);
-            self.paint_button(&mut layer, Hit::AddServer, add_rect, "+", 18.0 * s, false, layout.rail);
+            self.paint_button(
+                &mut layer,
+                Hit::AddServer,
+                add_rect,
+                "+",
+                18.0 * s,
+                false,
+                layout.rail,
+            );
             layer.rect(
-                Rect::new(layout.rail.x + layout.rail.width - 1.0, 0.0, 1.0, layout.rail.height),
+                Rect::new(
+                    layout.rail.x + layout.rail.width - 1.0,
+                    0.0,
+                    1.0,
+                    layout.rail.height,
+                ),
                 color(0x1f2735),
                 layout.screen,
             );
@@ -1067,12 +1589,17 @@ impl ChadApp for VibenetApp {
         // 2. Main pane background + header
         layer.rect(
             Rect::new(layout.header.x, 0.0, layout.header.width, layout.screen.height),
-            color(0x171d27),
+            color(0x161c26),
             layout.screen,
         );
-        layer.rect(layout.header, color(0x131820), layout.screen);
+        layer.rect(layout.header, color(0x121720), layout.screen);
         layer.rect(
-            Rect::new(layout.header.x, layout.header.y + layout.header.height - 1.0, layout.header.width, 1.0),
+            Rect::new(
+                layout.header.x,
+                layout.header.y + layout.header.height - 1.0,
+                layout.header.width,
+                1.0,
+            ),
             color(0x232c3b),
             layout.screen,
         );
@@ -1080,19 +1607,39 @@ impl ChadApp for VibenetApp {
         let mut hx = layout.header.x + 14.0 * s;
         if layout.compact {
             let toggle = Rect::new(hx, layout.header.y + 8.0 * s, 32.0 * s, 32.0 * s);
-            self.paint_button(&mut layer, Hit::SidebarToggle, toggle, "=", 15.0 * s, false, layout.header);
+            self.paint_button(
+                &mut layer,
+                Hit::SidebarToggle,
+                toggle,
+                "=",
+                15.0 * s,
+                false,
+                layout.header,
+            );
             hx += 40.0 * s;
         }
 
         let active_ch = self.active_channel().cloned();
         let active_th = active_ch.as_ref().and_then(|ch| {
             let tid = self.active_thread_id.as_deref()?;
-            self.threads.get(&ch.id)?.iter().find(|t| t.id == tid).cloned()
+            self.threads
+                .get(&ch.id)?
+                .iter()
+                .find(|t| t.id == tid)
+                .cloned()
         });
 
         if active_th.is_some() {
             let back = Rect::new(hx, layout.header.y + 9.0 * s, 72.0 * s, 30.0 * s);
-            self.paint_button(&mut layer, Hit::BackToForum, back, "< Forum", 12.5 * s, false, layout.header);
+            self.paint_button(
+                &mut layer,
+                Hit::BackToForum,
+                back,
+                "< Forum",
+                12.5 * s,
+                false,
+                layout.header,
+            );
             hx += 82.0 * s;
         }
 
@@ -1125,7 +1672,6 @@ impl ChadApp for VibenetApp {
             }
         }
 
-        // Header right controls (New Thread in forum view + connection pill)
         let mut rx = layout.header.x + layout.header.width - 14.0 * s;
         let pill_color = if self.connected { 0x57c985 } else { 0xd9736c };
         let status_label = if self.connected {
@@ -1154,24 +1700,38 @@ impl ChadApp for VibenetApp {
             layout.header,
         );
 
-        if active_ch.as_ref().is_some_and(|c| c.kind == ChannelKind::Forum) && active_th.is_none() {
-            let btn_w = 104.0 * s;
+        if active_ch
+            .as_ref()
+            .is_some_and(|c| c.kind == ChannelKind::Forum)
+            && active_th.is_none()
+        {
+            let btn_w = 108.0 * s;
             rx -= btn_w + 12.0 * s;
             let btn = Rect::new(rx, layout.header.y + 9.0 * s, btn_w, 30.0 * s);
-            self.paint_button(&mut layer, Hit::NewThread, btn, "+ New Thread", 12.5 * s, true, layout.header);
+            self.paint_button(
+                &mut layer,
+                Hit::NewThread,
+                btn,
+                "+ New Thread",
+                12.5 * s,
+                true,
+                layout.header,
+            );
         }
 
         // 3. Body: Forum thread list OR Chat bubbles transcript
         let body = layout.body;
-        let show_forum_list =
-            active_ch.as_ref().is_some_and(|c| c.kind == ChannelKind::Forum) && active_th.is_none();
+        let show_forum_list = active_ch
+            .as_ref()
+            .is_some_and(|c| c.kind == ChannelKind::Forum)
+            && active_th.is_none();
 
         if show_forum_list {
             let ch_id = active_ch.as_ref().unwrap().id.clone();
             let threads = self.threads.get(&ch_id).cloned().unwrap_or_default();
             let pad = 16.0 * s;
             let card_w = (body.width - pad * 2.0).max(100.0);
-            let card_h = 68.0 * s;
+            let card_h = 72.0 * s;
             let gap = 10.0 * s;
             let total_h = pad * 2.0 + threads.len() as f32 * (card_h + gap);
             let max_scroll = (total_h - body.height).max(0.0);
@@ -1193,14 +1753,31 @@ impl ChadApp for VibenetApp {
                     let rect = Rect::new(body.x + pad, y, card_w, card_h);
                     if rect.y + rect.height >= body.y && rect.y <= body.y + body.height {
                         let hit = Hit::Thread(th.id.clone());
-                        let bg = if self.controls.is_hovered(&hit) { 0x222c3b } else { 0x1c2432 };
-                        layer.rounded(rect, [10.0 * s; 4], color(bg), body);
+                        let hovered = self.controls.is_hovered(&hit);
+                        layer.rounded(
+                            rect,
+                            [10.0 * s; 4],
+                            color(if hovered { 0x2c3c52 } else { 0x232d3d }),
+                            body,
+                        );
+                        let inner = Rect::new(
+                            rect.x + 1.0,
+                            rect.y + 1.0,
+                            rect.width - 2.0,
+                            rect.height - 2.0,
+                        );
+                        layer.rounded(
+                            inner,
+                            [9.0 * s; 4],
+                            color(if hovered { 0x202a39 } else { 0x1a2230 }),
+                            body,
+                        );
                         self.renderer.label(
                             &mut layer,
                             &th.title,
-                            Vec2::new(rect.x + 14.0 * s, rect.y + 12.0 * s),
+                            Vec2::new(rect.x + 16.0 * s, rect.y + 13.0 * s),
                             15.0 * s,
-                            color(0xeaf1fa),
+                            color(0xedf4fc),
                             true,
                             intersect(rect, body),
                         );
@@ -1209,16 +1786,18 @@ impl ChadApp for VibenetApp {
                             .get(&th.author_id)
                             .map(|m| m.handle.as_str())
                             .unwrap_or("unknown");
+                        let replies = th.message_count.saturating_sub(1);
                         let meta = format!(
-                            "by {}   {} replies   {}",
+                            "by @{}   {} {}   {}",
                             author,
-                            th.message_count.saturating_sub(1),
+                            replies,
+                            if replies == 1 { "reply" } else { "replies" },
                             fmt_ts(th.last_message_at)
                         );
                         self.renderer.label(
                             &mut layer,
                             &meta,
-                            Vec2::new(rect.x + 14.0 * s, rect.y + 39.0 * s),
+                            Vec2::new(rect.x + 16.0 * s, rect.y + 41.0 * s),
                             12.0 * s,
                             color(0x8899b0),
                             false,
@@ -1231,17 +1810,29 @@ impl ChadApp for VibenetApp {
             }
         } else if let Some(stream_key) = self.active_stream_key() {
             let messages = self.messages.get(&stream_key).cloned().unwrap_or_default();
-            let self_id = self.self_member.as_ref().map(|m| m.id.as_str()).unwrap_or("");
+            let self_id = self
+                .self_member
+                .as_ref()
+                .map(|m| m.id.clone())
+                .unwrap_or_default();
+            let hovered_msg = self.hovered_message_id().map(str::to_owned);
             let pad_x = 18.0 * s;
             let pad_y = 14.0 * s;
-            let max_bubble_w = ((body.width - pad_x * 2.0) * 0.78).clamp(200.0 * s, 720.0 * s);
+            let avatar_d = 30.0 * s;
+            let avatar_gap = 10.0 * s;
+            let max_bubble_w = ((body.width - pad_x * 2.0 - avatar_d - avatar_gap) * 0.78)
+                .clamp(200.0 * s, 700.0 * s);
             let font_px = 14.5 * s;
 
-            // Measure bubbles so we can compute exact scroll height & stick-to-bottom.
-            let mut layouts: Vec<(f32, bool, bool, bool)> = Vec::with_capacity(messages.len());
+            let by_id: HashMap<&str, &Message> =
+                messages.iter().map(|m| (m.id.as_str(), m)).collect();
+
+            let mut layouts: Vec<(f32, bool, bool, bool, bool)> = Vec::with_capacity(messages.len());
             let mut total_h = pad_y * 2.0;
             for (idx, msg) in messages.iter().enumerate() {
+                let has_reply = msg.reply_to.is_some();
                 let grouped = idx > 0
+                    && !has_reply
                     && messages[idx - 1].author_id == msg.author_id
                     && (msg.created_at - messages[idx - 1].created_at) < 300;
                 let is_self = msg.author_id == self_id;
@@ -1251,6 +1842,8 @@ impl ChadApp for VibenetApp {
                     .is_some_and(|m| m.kind == MemberKind::Bot);
 
                 let inner_w = max_bubble_w - 28.0 * s;
+                let reply_h = if has_reply { 22.0 * s } else { 0.0 };
+                let head_h = if grouped { 0.0 } else { 22.0 * s };
                 let md_h = if msg.body.trim().is_empty() {
                     0.0
                 } else {
@@ -1261,7 +1854,8 @@ impl ChadApp for VibenetApp {
                 for att in &msg.attachments {
                     if att.is_image() {
                         if let Some((iw, ih)) = self.renderer.image_size(&att.id) {
-                            let scale_img = (inner_w / iw as f32).min((240.0 * s) / ih as f32).min(1.0);
+                            let scale_img =
+                                (inner_w / iw as f32).min((240.0 * s) / ih as f32).min(1.0);
                             att_h += ih as f32 * scale_img + 8.0 * s;
                         } else {
                             att_h += 28.0 * s;
@@ -1270,11 +1864,15 @@ impl ChadApp for VibenetApp {
                         att_h += 28.0 * s;
                     }
                 }
-                let head_h = if grouped { 0.0 } else { 22.0 * s };
-                let bubble_h = head_h + md_h + att_h + 18.0 * s;
-                let gap = if grouped { 4.0 * s } else { 10.0 * s };
+                let react_h = if msg.reactions.is_empty() {
+                    0.0
+                } else {
+                    26.0 * s
+                };
+                let bubble_h = reply_h + head_h + md_h + att_h + react_h + 18.0 * s;
+                let gap = if grouped { 4.0 * s } else { 11.0 * s };
                 total_h += bubble_h + gap;
-                layouts.push((bubble_h, grouped, is_self, is_bot));
+                layouts.push((bubble_h, grouped, is_self, is_bot, has_reply));
             }
 
             let max_scroll = (total_h - body.height).max(0.0);
@@ -1296,50 +1894,142 @@ impl ChadApp for VibenetApp {
                 );
             } else {
                 let mut y = body.y + pad_y - self.scroll_y;
-                for (msg, (bubble_h, grouped, is_self, is_bot)) in messages.iter().zip(layouts) {
-                    let gap = if grouped { 4.0 * s } else { 10.0 * s };
+                for (msg, (bubble_h, grouped, is_self, is_bot, has_reply)) in
+                    messages.iter().zip(layouts)
+                {
+                    let gap = if grouped { 4.0 * s } else { 11.0 * s };
                     let bx = if is_self {
-                        body.x + body.width - pad_x - max_bubble_w
+                        body.x + body.width - pad_x - avatar_d - avatar_gap - max_bubble_w
                     } else {
-                        body.x + pad_x
+                        body.x + pad_x + avatar_d + avatar_gap
                     };
                     let rect = Rect::new(bx, y, max_bubble_w, bubble_h);
 
                     if rect.y + rect.height >= body.y && rect.y <= body.y + body.height {
-                        let bg = if is_self {
-                            0x173a4e
+                        let author_name = self
+                            .members
+                            .get(&msg.author_id)
+                            .map(|m| m.handle.clone())
+                            .unwrap_or_else(|| "member".into());
+
+                        // Avatar monogram circle for non-grouped messages
+                        if !grouped {
+                            let ax = if is_self {
+                                rect.x + rect.width + avatar_gap
+                            } else {
+                                body.x + pad_x
+                            };
+                            let av_rect = Rect::new(ax, rect.y + 2.0 * s, avatar_d, avatar_d);
+                            let av_bg = if is_bot {
+                                0x5c4bb0
+                            } else {
+                                avatar_color(&author_name)
+                            };
+                            layer.rounded(av_rect, [avatar_d * 0.5; 4], color(av_bg), body);
+                            let init: String = author_name
+                                .chars()
+                                .find(|c| c.is_ascii_alphanumeric())
+                                .unwrap_or('?')
+                                .to_ascii_uppercase()
+                                .to_string();
+                            let im = self.renderer.measure_text(&init, 13.5 * s, true);
+                            self.renderer.label(
+                                &mut layer,
+                                &init,
+                                Vec2::new(
+                                    av_rect.x + (av_rect.width - im.x) * 0.5,
+                                    av_rect.y + (av_rect.height - im.y) * 0.5,
+                                ),
+                                13.5 * s,
+                                color(0xf5f8fd),
+                                true,
+                                body,
+                            );
+                        }
+
+                        // Subtle border + rounded bubble fill
+                        let border_col = if is_self {
+                            0x235470
                         } else if is_bot {
-                            0x231e39
+                            0x3a3261
                         } else {
-                            0x1d2533
+                            0x283345
+                        };
+                        let bg = if is_self {
+                            0x17394d
+                        } else if is_bot {
+                            0x221d38
+                        } else {
+                            0x1c2432
                         };
                         let corners = if is_self {
                             [14.0 * s, 14.0 * s, 4.0 * s, 14.0 * s]
                         } else {
                             [14.0 * s, 14.0 * s, 14.0 * s, 4.0 * s]
                         };
-                        layer.rounded(rect, corners, color(bg), body);
+                        layer.rounded(rect, corners, color(border_col), body);
+                        let inner_rect = Rect::new(
+                            rect.x + 1.0,
+                            rect.y + 1.0,
+                            rect.width - 2.0,
+                            rect.height - 2.0,
+                        );
+                        layer.rounded(inner_rect, corners, color(bg), body);
+                        self.hit_rects
+                            .push((Hit::MessageBubble(msg.id.clone()), intersect(rect, body)));
 
                         let ix = rect.x + 14.0 * s;
                         let iw = rect.width - 28.0 * s;
                         let mut cy = rect.y + 9.0 * s;
 
+                        // Reply quote strip
+                        if has_reply {
+                            let quote_text = msg
+                                .reply_to
+                                .as_deref()
+                                .and_then(|rid| by_id.get(rid).copied())
+                                .map(|orig| {
+                                    let who = self
+                                        .members
+                                        .get(&orig.author_id)
+                                        .map(|m| m.handle.as_str())
+                                        .unwrap_or("member");
+                                    let flat = orig.body.replace('\n', " ");
+                                    let mut chars = flat.chars();
+                                    let snip: String = chars.by_ref().take(60).collect();
+                                    let dots = if chars.next().is_some() { "..." } else { "" };
+                                    format!("@{who}: {snip}{dots}")
+                                })
+                                .unwrap_or_else(|| "Replying to earlier message".into());
+                            layer.rounded(
+                                Rect::new(ix, cy, 3.0 * s, 16.0 * s),
+                                [1.5 * s; 4],
+                                color(0x5ec2f5),
+                                body,
+                            );
+                            self.renderer.label(
+                                &mut layer,
+                                &quote_text,
+                                Vec2::new(ix + 8.0 * s, cy + 1.0 * s),
+                                11.5 * s,
+                                color(0x90a8c4),
+                                false,
+                                intersect(Rect::new(ix, cy, iw, 18.0 * s), body),
+                            );
+                            cy += 22.0 * s;
+                        }
+
                         if !grouped {
-                            let author_name = self
-                                .members
-                                .get(&msg.author_id)
-                                .map(|m| m.handle.as_str())
-                                .unwrap_or("member");
                             let name_color = if is_self {
                                 0x8fd4f8
                             } else if is_bot {
                                 0xc6b3ff
                             } else {
-                                0xd8e4f2
+                                0xdfe9f5
                             };
                             let nw = self.renderer.label(
                                 &mut layer,
-                                author_name,
+                                &author_name,
                                 Vec2::new(ix, cy),
                                 12.5 * s,
                                 color(name_color),
@@ -1361,7 +2051,11 @@ impl ChadApp for VibenetApp {
                                 );
                                 mx += 38.0 * s;
                             }
-                            let ts = fmt_ts(msg.created_at);
+                            let ts = if msg.edited_at.is_some() {
+                                format!("{} (edited)", fmt_ts(msg.created_at))
+                            } else {
+                                fmt_ts(msg.created_at)
+                            };
                             self.renderer.label(
                                 &mut layer,
                                 &ts,
@@ -1391,7 +2085,9 @@ impl ChadApp for VibenetApp {
                         for att in &msg.attachments {
                             if att.is_image() {
                                 if let Some((imw, imh)) = self.renderer.image_size(&att.id) {
-                                    let sc = (iw / imw as f32).min((240.0 * s) / imh as f32).min(1.0);
+                                    let sc = (iw / imw as f32)
+                                        .min((240.0 * s) / imh as f32)
+                                        .min(1.0);
                                     let draw_w = imw as f32 * sc;
                                     let draw_h = imh as f32 * sc;
                                     layer.image(
@@ -1417,22 +2113,191 @@ impl ChadApp for VibenetApp {
                             );
                             cy += 28.0 * s;
                         }
+
+                        // Reaction pills
+                        if !msg.reactions.is_empty() {
+                            let mut rx_pos = ix;
+                            for grp in &msg.reactions {
+                                let mine = grp.member_ids.iter().any(|id| id == &self_id);
+                                let text = format!("{} {}", grp.emoji, grp.member_ids.len());
+                                let w = self.renderer.measure_text(&text, 11.0 * s, mine).x
+                                    + 14.0 * s;
+                                let pill = Rect::new(rx_pos, cy + 2.0 * s, w, 20.0 * s);
+                                let hit = Hit::ToggleReaction {
+                                    message_id: msg.id.clone(),
+                                    emoji: grp.emoji.clone(),
+                                };
+                                let pill_bg = if mine {
+                                    0x214f70
+                                } else if self.controls.is_hovered(&hit) {
+                                    0x273345
+                                } else {
+                                    0x141b25
+                                };
+                                layer.rounded(pill, [10.0 * s; 4], color(pill_bg), body);
+                                self.renderer.label(
+                                    &mut layer,
+                                    &text,
+                                    Vec2::new(pill.x + 7.0 * s, pill.y + 3.5 * s),
+                                    11.0 * s,
+                                    color(if mine { 0xc9e9ff } else { 0x9eb0c7 }),
+                                    mine,
+                                    intersect(pill, body),
+                                );
+                                self.hit_rects.push((hit, intersect(pill, body)));
+                                rx_pos += w + 6.0 * s;
+                            }
+                        }
+
+                        // Hover action toolbar (Reply / Quick React / Copy / Edit / Del)
+                        if hovered_msg.as_deref() == Some(msg.id.as_str()) {
+                            let mut actions: Vec<(Hit, &str)> = vec![
+                                (Hit::ReplyMessage(msg.id.clone()), "Reply"),
+                                (
+                                    Hit::ToggleReaction {
+                                        message_id: msg.id.clone(),
+                                        emoji: QUICK_REACTIONS[0].into(),
+                                    },
+                                    "+1",
+                                ),
+                                (
+                                    Hit::ToggleReaction {
+                                        message_id: msg.id.clone(),
+                                        emoji: QUICK_REACTIONS[1].into(),
+                                    },
+                                    "fire",
+                                ),
+                                (Hit::CopyMessage(msg.id.clone()), "Copy"),
+                            ];
+                            if is_self {
+                                actions.push((Hit::EditMessage(msg.id.clone()), "Edit"));
+                                actions.push((Hit::DeleteMessage(msg.id.clone()), "Del"));
+                            }
+                            let bar_h = 22.0 * s;
+                            let mut total_w = 6.0 * s;
+                            let widths: Vec<f32> = actions
+                                .iter()
+                                .map(|(_, lbl)| {
+                                    let w =
+                                        self.renderer.measure_text(lbl, 10.5 * s, false).x + 12.0 * s;
+                                    total_w += w + 3.0 * s;
+                                    w
+                                })
+                                .collect();
+                            let bar = Rect::new(
+                                rect.x + rect.width - total_w - 6.0 * s,
+                                (rect.y + 4.0 * s).max(body.y + 2.0),
+                                total_w,
+                                bar_h,
+                            );
+                            layer.rounded(bar, [6.0 * s; 4], color(0x10151e), body);
+                            let mut ax = bar.x + 3.0 * s;
+                            for ((hit, lbl), w) in actions.into_iter().zip(widths) {
+                                let br = Rect::new(ax, bar.y + 2.0 * s, w, bar_h - 4.0 * s);
+                                let bg = if self.controls.is_hovered(&hit) {
+                                    0x273549
+                                } else {
+                                    0x171f2b
+                                };
+                                layer.rounded(br, [4.0 * s; 4], color(bg), body);
+                                self.renderer.label(
+                                    &mut layer,
+                                    lbl,
+                                    Vec2::new(br.x + 6.0 * s, br.y + 2.5 * s),
+                                    10.5 * s,
+                                    color(0xd8e6f7),
+                                    false,
+                                    intersect(br, body),
+                                );
+                                self.hit_rects.push((hit, intersect(br, body)));
+                                ax += w + 3.0 * s;
+                            }
+                        }
                     }
 
                     y += bubble_h + gap;
                 }
+
+                // Subtle vertical scrollbar thumb
+                if max_scroll > 1.0 {
+                    let frac = (body.height / total_h).clamp(0.08, 1.0);
+                    let thumb_h = body.height * frac;
+                    let thumb_y = body.y + (self.scroll_y / max_scroll) * (body.height - thumb_h);
+                    layer.rounded(
+                        Rect::new(body.x + body.width - 7.0 * s, thumb_y + 2.0, 4.0 * s, (thumb_h - 4.0).max(16.0)),
+                        [2.0 * s; 4],
+                        color(0x2f3c4f),
+                        body,
+                    );
+                }
             }
         }
 
-        // 4. Composer bar (only when viewing a text channel or forum thread)
-        layer.rect(layout.composer, color(0x131820), layout.screen);
+        // 4. Composer bar (typing indicator + reply/edit banner + pending attachments + input)
+        layer.rect(layout.composer, color(0x121720), layout.screen);
         layer.rect(
             Rect::new(layout.composer.x, layout.composer.y, layout.composer.width, 1.0),
             color(0x232c3b),
             layout.screen,
         );
         if self.active_stream_key().is_some() {
-            let mut cy = layout.composer.y + 8.0 * s;
+            let mut cy = layout.composer.y + 6.0 * s;
+            if !active_typers.is_empty() {
+                let text = if active_typers.len() == 1 {
+                    format!("{} is typing...", active_typers[0])
+                } else {
+                    format!("{} are typing...", active_typers.join(", "))
+                };
+                self.renderer.label(
+                    &mut layer,
+                    &text,
+                    Vec2::new(layout.composer.x + 16.0 * s, cy),
+                    11.0 * s,
+                    color(0x7ca7cc),
+                    false,
+                    layout.composer,
+                );
+                cy += 18.0 * s;
+            }
+            if self.replying_to.is_some() || self.editing_message_id.is_some() {
+                let banner_text = if self.editing_message_id.is_some() {
+                    "Editing message (Esc to cancel)".to_owned()
+                } else if let Some(rid) = self.replying_to.as_deref() {
+                    let who = self
+                        .find_message(rid)
+                        .and_then(|m| self.members.get(&m.author_id))
+                        .map(|m| m.handle.as_str())
+                        .unwrap_or("message");
+                    format!("Replying to @{who}")
+                } else {
+                    String::new()
+                };
+                self.renderer.label(
+                    &mut layer,
+                    &banner_text,
+                    Vec2::new(layout.composer.x + 16.0 * s, cy + 2.0 * s),
+                    11.5 * s,
+                    color(0x88c8f5),
+                    true,
+                    layout.composer,
+                );
+                let cancel_r = Rect::new(
+                    layout.composer.x + layout.composer.width - 74.0 * s,
+                    cy,
+                    60.0 * s,
+                    19.0 * s,
+                );
+                self.paint_button(
+                    &mut layer,
+                    Hit::CancelReplyOrEdit,
+                    cancel_r,
+                    "Cancel",
+                    10.5 * s,
+                    false,
+                    layout.composer,
+                );
+                cy += 24.0 * s;
+            }
             if !self.pending_attachments.is_empty() {
                 let mut cx = layout.composer.x + 14.0 * s;
                 for (i, att) in self.pending_attachments.clone().iter().enumerate() {
@@ -1454,9 +2319,18 @@ impl ChadApp for VibenetApp {
                 }
                 cy += 26.0 * s;
             }
-            let row_h = (layout.composer.y + layout.composer.height - cy - 10.0 * s).max(34.0 * s);
-            let attach_rect = Rect::new(layout.composer.x + 12.0 * s, cy, 34.0 * s, row_h.min(36.0 * s));
-            self.paint_button(&mut layer, Hit::AttachFile, attach_rect, "+", 17.0 * s, false, layout.composer);
+            let row_h = (layout.composer.y + layout.composer.height - cy - 8.0 * s).max(34.0 * s);
+            let attach_rect =
+                Rect::new(layout.composer.x + 12.0 * s, cy, 34.0 * s, row_h.min(36.0 * s));
+            self.paint_button(
+                &mut layer,
+                Hit::AttachFile,
+                attach_rect,
+                "+",
+                17.0 * s,
+                false,
+                layout.composer,
+            );
 
             let send_w = 68.0 * s;
             let send_rect = Rect::new(
@@ -1469,17 +2343,30 @@ impl ChadApp for VibenetApp {
             let field_w = (send_rect.x - field_x - 8.0 * s).max(60.0);
             let field_rect = Rect::new(field_x, cy, field_w, row_h);
             let text_snapshot = self.composer.text.clone();
+            let send_label = if self.editing_message_id.is_some() {
+                "Save"
+            } else {
+                "Send"
+            };
             self.paint_field(
                 &mut layer,
                 Hit::Composer,
                 field_rect,
                 &text_snapshot,
-                "Message (Markdown supported, Shift+Enter for newline)...",
+                "Message (Markdown, Shift+Enter newline, Ctrl+V image)...",
                 self.composer_focused && self.modal.is_none(),
                 13.5 * s,
                 layout.composer,
             );
-            self.paint_button(&mut layer, Hit::SendMessage, send_rect, "Send", 13.0 * s, true, layout.composer);
+            self.paint_button(
+                &mut layer,
+                Hit::SendMessage,
+                send_rect,
+                send_label,
+                13.0 * s,
+                true,
+                layout.composer,
+            );
         } else if let Some(toast) = &self.toast {
             self.renderer.label(
                 &mut layer,
@@ -1492,20 +2379,19 @@ impl ChadApp for VibenetApp {
             );
         }
 
-        // 5. Sidebar (painted above main pane when compact drawer is open)
+        // 5. Sidebar (Channels + Forums + Voice + Members + Voice Bar + Pair footer)
         if layout.sidebar.width > 0.0 {
             if layout.compact {
                 layer.above();
             }
             let sb = layout.sidebar;
-            layer.rect(sb, color(0x141922), layout.screen);
+            layer.rect(sb, color(0x131821), layout.screen);
             layer.rect(
                 Rect::new(sb.x + sb.width - 1.0, sb.y, 1.0, sb.height),
                 color(0x232c3b),
                 layout.screen,
             );
 
-            // Server title header
             let srv_title = self
                 .store
                 .active_profile()
@@ -1526,8 +2412,18 @@ impl ChadApp for VibenetApp {
                 sb,
             );
 
-            let footer_h = 46.0 * s;
-            let list_clip = Rect::new(sb.x, sb.y + 48.0 * s, sb.width, (sb.height - 48.0 * s - footer_h).max(1.0));
+            let voice_bar_h = if self.active_voice_channel_id.is_some() {
+                72.0 * s
+            } else {
+                0.0
+            };
+            let footer_h = 46.0 * s + voice_bar_h;
+            let list_clip = Rect::new(
+                sb.x,
+                sb.y + 48.0 * s,
+                sb.width,
+                (sb.height - 48.0 * s - footer_h).max(1.0),
+            );
             let mut y = list_clip.y + 10.0 * s - self.sidebar_scroll;
 
             // Text channels
@@ -1546,6 +2442,8 @@ impl ChadApp for VibenetApp {
             for ch in channels_clone.iter().filter(|c| c.kind == ChannelKind::Text) {
                 let r = Rect::new(sb.x + 8.0 * s, y, sb.width - 16.0 * s, 30.0 * s);
                 let active = self.active_channel_id.as_deref() == Some(ch.id.as_str());
+                let unread = self.unread_counts.get(&ch.id).copied().unwrap_or(0);
+                let mentions = self.mention_counts.get(&ch.id).copied().unwrap_or(0);
                 let hit = Hit::Channel(ch.id.clone());
                 if active || self.controls.is_hovered(&hit) {
                     layer.rounded(
@@ -1560,10 +2458,34 @@ impl ChadApp for VibenetApp {
                     &format!("# {}", ch.name),
                     Vec2::new(r.x + 10.0 * s, r.y + 7.0 * s),
                     13.5 * s,
-                    color(if active { 0xf0f6ff } else { 0x9aa9be }),
-                    active,
+                    color(if active || unread > 0 { 0xf0f6ff } else { 0x9aa9be }),
+                    active || unread > 0,
                     intersect(r, list_clip),
                 );
+                if mentions > 0 || unread > 0 {
+                    let badge = if mentions > 0 {
+                        format!("@{mentions}")
+                    } else {
+                        unread.to_string()
+                    };
+                    let bw = self.renderer.measure_text(&badge, 10.5 * s, true).x + 10.0 * s;
+                    let br = Rect::new(r.x + r.width - bw - 6.0 * s, r.y + 6.0 * s, bw, 18.0 * s);
+                    layer.rounded(
+                        br,
+                        [9.0 * s; 4],
+                        color(if mentions > 0 { 0xc94f5d } else { 0x2a6994 }),
+                        list_clip,
+                    );
+                    self.renderer.label(
+                        &mut layer,
+                        &badge,
+                        Vec2::new(br.x + 5.0 * s, br.y + 2.5 * s),
+                        10.5 * s,
+                        color(0xffffff),
+                        true,
+                        list_clip,
+                    );
+                }
                 self.hit_rects.push((hit, intersect(r, list_clip)));
                 y += 33.0 * s;
             }
@@ -1584,6 +2506,7 @@ impl ChadApp for VibenetApp {
             for ch in channels_clone.iter().filter(|c| c.kind == ChannelKind::Forum) {
                 let r = Rect::new(sb.x + 8.0 * s, y, sb.width - 16.0 * s, 30.0 * s);
                 let active = self.active_channel_id.as_deref() == Some(ch.id.as_str());
+                let unread = self.unread_counts.get(&ch.id).copied().unwrap_or(0);
                 let hit = Hit::Channel(ch.id.clone());
                 if active || self.controls.is_hovered(&hit) {
                     layer.rounded(
@@ -1598,16 +2521,101 @@ impl ChadApp for VibenetApp {
                     &format!("F  {}", ch.name),
                     Vec2::new(r.x + 10.0 * s, r.y + 7.0 * s),
                     13.5 * s,
-                    color(if active { 0xf0f6ff } else { 0x9aa9be }),
-                    active,
+                    color(if active || unread > 0 { 0xf0f6ff } else { 0x9aa9be }),
+                    active || unread > 0,
                     intersect(r, list_clip),
                 );
+                if unread > 0 {
+                    let badge = unread.to_string();
+                    let bw = self.renderer.measure_text(&badge, 10.5 * s, true).x + 10.0 * s;
+                    let br = Rect::new(r.x + r.width - bw - 6.0 * s, r.y + 6.0 * s, bw, 18.0 * s);
+                    layer.rounded(br, [9.0 * s; 4], color(0x2a6994), list_clip);
+                    self.renderer.label(
+                        &mut layer,
+                        &badge,
+                        Vec2::new(br.x + 5.0 * s, br.y + 2.5 * s),
+                        10.5 * s,
+                        color(0xffffff),
+                        true,
+                        list_clip,
+                    );
+                }
                 self.hit_rects.push((hit, intersect(r, list_clip)));
                 y += 33.0 * s;
             }
 
+            // Voice channels + live connected participants
+            y += 10.0 * s;
+            self.renderer.label(
+                &mut layer,
+                "VOICE CHANNELS",
+                Vec2::new(sb.x + 14.0 * s, y),
+                10.5 * s,
+                color(0x6d7d94),
+                true,
+                list_clip,
+            );
+            y += 20.0 * s;
+
+            let voice_parts = self.voice_participants.clone();
+            for ch in channels_clone.iter().filter(|c| c.kind == ChannelKind::Voice) {
+                let r = Rect::new(sb.x + 8.0 * s, y, sb.width - 16.0 * s, 30.0 * s);
+                let in_voice = self.active_voice_channel_id.as_deref() == Some(ch.id.as_str());
+                let hit = Hit::VoiceChannel(ch.id.clone());
+                if in_voice || self.controls.is_hovered(&hit) {
+                    layer.rounded(
+                        r,
+                        [6.0 * s; 4],
+                        color(if in_voice { 0x19382b } else { 0x1b2330 }),
+                        list_clip,
+                    );
+                }
+                self.renderer.label(
+                    &mut layer,
+                    &format!("V  {}", ch.name),
+                    Vec2::new(r.x + 10.0 * s, r.y + 7.0 * s),
+                    13.5 * s,
+                    color(if in_voice { 0x8ef0b5 } else { 0x9aa9be }),
+                    in_voice,
+                    intersect(r, list_clip),
+                );
+                self.hit_rects.push((hit, intersect(r, list_clip)));
+                y += 32.0 * s;
+
+                for vp in voice_parts.iter().filter(|p| p.channel_id == ch.id) {
+                    let name = self
+                        .members
+                        .get(&vp.member_id)
+                        .map(|m| m.handle.as_str())
+                        .unwrap_or("member");
+                    layer.rounded(
+                        Rect::new(sb.x + 24.0 * s, y + 6.0 * s, 7.0 * s, 7.0 * s),
+                        [3.5 * s; 4],
+                        color(if vp.muted { 0xc97070 } else { 0x57c985 }),
+                        list_clip,
+                    );
+                    let mut tags = String::new();
+                    if vp.streaming {
+                        tags.push_str(" [LIVE]");
+                    }
+                    if vp.muted {
+                        tags.push_str(" [MUTE]");
+                    }
+                    self.renderer.label(
+                        &mut layer,
+                        &format!("{name}{tags}"),
+                        Vec2::new(sb.x + 36.0 * s, y + 2.0 * s),
+                        12.0 * s,
+                        color(if vp.streaming { 0xf5b378 } else { 0xb5c6db }),
+                        vp.streaming,
+                        list_clip,
+                    );
+                    y += 22.0 * s;
+                }
+            }
+
             // Members
-            y += 14.0 * s;
+            y += 12.0 * s;
             self.renderer.label(
                 &mut layer,
                 &format!("MEMBERS ({})", self.members.len()),
@@ -1650,11 +2658,89 @@ impl ChadApp for VibenetApp {
                 y += 24.0 * s;
             }
 
-            // Sidebar footer: Pair Device button
-            let footer = Rect::new(sb.x, sb.y + sb.height - footer_h, sb.width, footer_h);
+            // Voice Connected Dock + Pair Device footer
+            let footer_top = sb.y + sb.height - footer_h;
+            if let Some(vch_id) = self.active_voice_channel_id.clone() {
+                let vbar = Rect::new(sb.x, footer_top, sb.width, voice_bar_h);
+                layer.rect(vbar, color(0x111c19), sb);
+                layer.rect(Rect::new(vbar.x, vbar.y, vbar.width, 1.0), color(0x244236), sb);
+                let vname = self
+                    .channels
+                    .iter()
+                    .find(|c| c.id == vch_id)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("voice");
+                self.renderer.label(
+                    &mut layer,
+                    &format!("Voice Connected · {vname}"),
+                    Vec2::new(vbar.x + 12.0 * s, vbar.y + 8.0 * s),
+                    11.5 * s,
+                    color(0x7be8a8),
+                    true,
+                    vbar,
+                );
+                let bw = ((vbar.width - 28.0 * s) / 4.0).max(36.0 * s);
+                let by = vbar.y + 32.0 * s;
+                let bh = 28.0 * s;
+                let mut bx = vbar.x + 8.0 * s;
+                self.paint_button(
+                    &mut layer,
+                    Hit::VoiceMute,
+                    Rect::new(bx, by, bw, bh),
+                    if self.voice_muted { "Unmute" } else { "Mute" },
+                    10.5 * s,
+                    self.voice_muted,
+                    vbar,
+                );
+                bx += bw + 4.0 * s;
+                self.paint_button(
+                    &mut layer,
+                    Hit::VoiceDeafen,
+                    Rect::new(bx, by, bw, bh),
+                    if self.voice_deafened { "Undeaf" } else { "Deaf" },
+                    10.5 * s,
+                    self.voice_deafened,
+                    vbar,
+                );
+                bx += bw + 4.0 * s;
+                self.paint_button(
+                    &mut layer,
+                    Hit::VoiceShare,
+                    Rect::new(bx, by, bw, bh),
+                    if self.voice_streaming { "Stop" } else { "Share" },
+                    10.5 * s,
+                    self.voice_streaming,
+                    vbar,
+                );
+                bx += bw + 4.0 * s;
+                self.paint_button(
+                    &mut layer,
+                    Hit::VoiceLeave,
+                    Rect::new(bx, by, bw, bh),
+                    "Leave",
+                    10.5 * s,
+                    false,
+                    vbar,
+                );
+            }
+
+            let footer = Rect::new(sb.x, sb.y + sb.height - 46.0 * s, sb.width, 46.0 * s);
             layer.rect(footer, color(0x10141c), sb);
-            let pair_rect = Rect::new(footer.x + 10.0 * s, footer.y + 8.0 * s, footer.width - 20.0 * s, 30.0 * s);
-            self.paint_button(&mut layer, Hit::PairDevice, pair_rect, "Pair Another Device", 12.0 * s, false, footer);
+            let pair_rect = Rect::new(
+                footer.x + 10.0 * s,
+                footer.y + 8.0 * s,
+                footer.width - 20.0 * s,
+                30.0 * s,
+            );
+            self.paint_button(
+                &mut layer,
+                Hit::PairDevice,
+                pair_rect,
+                "Pair Another Device",
+                12.0 * s,
+                false,
+                footer,
+            );
         }
 
         // 6. Active modal overlay
@@ -1807,11 +2893,20 @@ impl ChadApp for VibenetApp {
                                 card,
                             );
                         }
-                        let submit_label = if busy { "Redeeming..." } else { "Redeem & Join" };
+                        let submit_label = if busy {
+                            "Redeeming..."
+                        } else {
+                            "Redeem & Join"
+                        };
                         self.paint_button(
                             &mut layer,
                             Hit::ModalSubmit,
-                            Rect::new(card.x + card.width - pad - 130.0 * s, card.y + card.height - pad - 34.0 * s, 130.0 * s, 34.0 * s),
+                            Rect::new(
+                                card.x + card.width - pad - 130.0 * s,
+                                card.y + card.height - pad - 34.0 * s,
+                                130.0 * s,
+                                34.0 * s,
+                            ),
                             submit_label,
                             13.5 * s,
                             true,
@@ -1821,7 +2916,12 @@ impl ChadApp for VibenetApp {
                             self.paint_button(
                                 &mut layer,
                                 Hit::ModalCancel,
-                                Rect::new(card.x + pad, card.y + card.height - pad - 34.0 * s, 88.0 * s, 34.0 * s),
+                                Rect::new(
+                                    card.x + pad,
+                                    card.y + card.height - pad - 34.0 * s,
+                                    88.0 * s,
+                                    34.0 * s,
+                                ),
                                 "Cancel",
                                 13.0 * s,
                                 false,
@@ -1891,7 +2991,12 @@ impl ChadApp for VibenetApp {
                         self.paint_button(
                             &mut layer,
                             Hit::ModalCancel,
-                            Rect::new(card.x + pad, card.y + card.height - pad - 34.0 * s, 88.0 * s, 34.0 * s),
+                            Rect::new(
+                                card.x + pad,
+                                card.y + card.height - pad - 34.0 * s,
+                                88.0 * s,
+                                34.0 * s,
+                            ),
                             "Cancel",
                             13.0 * s,
                             false,
@@ -1900,7 +3005,12 @@ impl ChadApp for VibenetApp {
                         self.paint_button(
                             &mut layer,
                             Hit::ModalSubmit,
-                            Rect::new(card.x + card.width - pad - 130.0 * s, card.y + card.height - pad - 34.0 * s, 130.0 * s, 34.0 * s),
+                            Rect::new(
+                                card.x + card.width - pad - 130.0 * s,
+                                card.y + card.height - pad - 34.0 * s,
+                                130.0 * s,
+                                34.0 * s,
+                            ),
                             "Create Thread",
                             13.5 * s,
                             true,
@@ -1949,7 +3059,12 @@ impl ChadApp for VibenetApp {
                             self.paint_button(
                                 &mut layer,
                                 Hit::ModalCopyCode,
-                                Rect::new(card.x + pad + 120.0 * s, card.y + 132.0 * s, 110.0 * s, 32.0 * s),
+                                Rect::new(
+                                    card.x + pad + 120.0 * s,
+                                    card.y + 132.0 * s,
+                                    110.0 * s,
+                                    32.0 * s,
+                                ),
                                 "Copy Code",
                                 12.5 * s,
                                 false,
@@ -1959,7 +3074,12 @@ impl ChadApp for VibenetApp {
                         self.paint_button(
                             &mut layer,
                             Hit::ModalCancel,
-                            Rect::new(card.x + card.width - pad - 88.0 * s, card.y + card.height - pad - 34.0 * s, 88.0 * s, 34.0 * s),
+                            Rect::new(
+                                card.x + card.width - pad - 88.0 * s,
+                                card.y + card.height - pad - 34.0 * s,
+                                88.0 * s,
+                                34.0 * s,
+                            ),
                             "Close",
                             13.0 * s,
                             false,

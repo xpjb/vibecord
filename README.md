@@ -25,11 +25,18 @@ Open `http://127.0.0.1:8081` (or your Tailnet admin address) to create channels 
 cargo run -p vibenet-client --bin vibenet
 ```
 
-## Bot Example
+## Bot Examples (Including Qwenbot)
 
 ```sh
+# Echo bot
 cargo run -p vibenet-server --example bot -- \
   --server http://127.0.0.1:8080 \
   --invite <BOT_INVITE_CODE> \
   --handle echo_bot
+
+# Qwenbot (OpenRouter Qwen with web search + multimodal images)
+OPENROUTER_KEY=sk-or-... cargo run -p vibenet-qwenbot -- \
+  --server http://127.0.0.1:8080 \
+  --invite <BOT_INVITE_CODE> \
+  --handle qwenbot
 ```

@@ -1,12 +1,14 @@
 use chad::{Config, Headless};
 use vibenet_client::{FontPack, VibenetApp};
-use vibenet_proto::{Channel, ChannelKind, Member, MemberKind, Message, Thread};
+use vibenet_proto::{
+    Channel, ChannelKind, Member, MemberKind, Message, ReactionGroup, Thread, VoiceParticipant,
+};
 
 #[test]
 fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
     let mut app = Headless::new(
         Config {
-            size: (1024, 680),
+            size: (1180, 740),
             ..Default::default()
         },
         |ctx| {
@@ -19,10 +21,10 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
     // 1. Invite modal renders non-uniform pixels.
     app.step(1.0 / 60.0);
     let modal_rgba = app.read_rgba8().expect("read modal frame");
-    assert_eq!(modal_rgba.len(), 1024 * 680 * 4);
+    assert_eq!(modal_rgba.len(), 1180 * 740 * 4);
     assert!(modal_rgba.chunks_exact(4).any(|px| px != &modal_rgba[..4]));
 
-    // 2. Chat bubbles + Barkdown Markdown render cleanly.
+    // 2. Chat bubbles + avatars + reply quote + reactions + voice participants + Barkdown Markdown.
     let me = Member {
         id: "m1".into(),
         handle: "patrick".into(),
@@ -37,7 +39,7 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
     };
     let bot = Member {
         id: "m3".into(),
-        handle: "vibe_bot".into(),
+        handle: "qwenbot".into(),
         kind: MemberKind::Bot,
         created_at: 1_700_000_000,
     };
@@ -58,16 +60,35 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
             position: 1,
             created_at: 1_700_000_000,
         },
+        Channel {
+            id: "c3".into(),
+            name: "lounge".into(),
+            kind: ChannelKind::Voice,
+            topic: "Voice & screen share".into(),
+            position: 2,
+            created_at: 1_700_000_000,
+        },
     ];
     let messages = vec![
         Message {
             id: "msg1".into(),
             channel_id: "c1".into(),
             thread_id: None,
+            reply_to: None,
             seq: 1,
             author_id: "m2".into(),
-            body: "Welcome to **Vibenet**! Here is `inline_code` and a list:\n\n- Single node\n- Tailnet admin\n- First-class bots".into(),
+            body: "Welcome to **Vibenet**! Here is `inline_code` and a list:\n\n- Single node behind Caddy TLS\n- Tailnet admin + one-time invites\n- First-class bots & forums".into(),
             attachments: vec![],
+            reactions: vec![
+                ReactionGroup {
+                    emoji: "+1".into(),
+                    member_ids: vec!["m1".into(), "m3".into()],
+                },
+                ReactionGroup {
+                    emoji: "fire".into(),
+                    member_ids: vec!["m2".into()],
+                },
+            ],
             created_at: 1_700_000_010,
             edited_at: None,
         },
@@ -75,37 +96,80 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
             id: "msg2".into(),
             channel_id: "c1".into(),
             thread_id: None,
+            reply_to: Some("msg1".into()),
             seq: 2,
             author_id: "m1".into(),
-            body: "Looks crisp with Sanscale grayscale text quality!".into(),
+            body: "Hey @qwenbot — looks super crisp with Sanscale grayscale text quality!".into(),
             attachments: vec![],
+            reactions: vec![],
             created_at: 1_700_000_020,
-            edited_at: None,
+            edited_at: Some(1_700_000_025),
         },
         Message {
             id: "msg3".into(),
             channel_id: "c1".into(),
             thread_id: None,
+            reply_to: Some("msg2".into()),
             seq: 3,
             author_id: "m3".into(),
-            body: "pong! (`vibenet` bot wire protocol active)".into(),
+            body: "Online and speaking `vibenet-proto` natively! Ask me anything or drop an image.\n\nSources:\n[1] [Vibenet Repo](https://example.com)".into(),
             attachments: vec![],
+            reactions: vec![ReactionGroup {
+                emoji: "+1".into(),
+                member_ids: vec!["m1".into()],
+            }],
             created_at: 1_700_000_030,
             edited_at: None,
         },
     ];
-    let threads = vec![Thread {
-        id: "t1".into(),
-        channel_id: "c2".into(),
-        title: "P2P WebRTC voice architecture".into(),
-        author_id: "m1".into(),
-        created_at: 1_700_000_050,
-        last_message_at: 1_700_000_060,
-        message_count: 3,
-    }];
+    let threads = vec![
+        Thread {
+            id: "t1".into(),
+            channel_id: "c2".into(),
+            title: "P2P WebRTC voice & 60fps screen share".into(),
+            author_id: "m1".into(),
+            created_at: 1_700_000_050,
+            last_message_at: 1_700_000_060,
+            message_count: 4,
+        },
+        Thread {
+            id: "t2".into(),
+            channel_id: "c2".into(),
+            title: "Porting qwenbot to Vibenet wire protocol".into(),
+            author_id: "m2".into(),
+            created_at: 1_700_000_040,
+            last_message_at: 1_700_000_055,
+            message_count: 2,
+        },
+    ];
+    let voice_participants = vec![
+        VoiceParticipant {
+            channel_id: "c3".into(),
+            member_id: "m1".into(),
+            device_id: "dev-self".into(),
+            muted: false,
+            deafened: false,
+            streaming: false,
+        },
+        VoiceParticipant {
+            channel_id: "c3".into(),
+            member_id: "m2".into(),
+            device_id: "dev-alex".into(),
+            muted: false,
+            deafened: false,
+            streaming: true,
+        },
+    ];
 
-    app.app
-        .inject_demo_state(me, peer, bot, channels, messages, threads);
+    app.app.inject_demo_state(
+        me,
+        peer,
+        bot,
+        channels,
+        messages,
+        threads,
+        voice_participants,
+    );
     app.step(1.0 / 60.0);
     let chat_rgba = app.read_rgba8().expect("read chat frame");
     assert_ne!(chat_rgba, modal_rgba);
@@ -115,4 +179,25 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
     app.step(1.0 / 60.0);
     let forum_rgba = app.read_rgba8().expect("read forum frame");
     assert_ne!(forum_rgba, chat_rgba);
+
+    if let Ok(dir) = std::env::var("VIBENET_DUMP_SCREENSHOTS") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        image::save_buffer(
+            dir.join("chat.png"),
+            &chat_rgba,
+            1180,
+            740,
+            image::ColorType::Rgba8,
+        )
+        .expect("save chat.png");
+        image::save_buffer(
+            dir.join("forum.png"),
+            &forum_rgba,
+            1180,
+            740,
+            image::ColorType::Rgba8,
+        )
+        .expect("save forum.png");
+    }
 }

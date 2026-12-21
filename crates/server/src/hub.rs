@@ -6,12 +6,13 @@ use std::{
     },
 };
 use tokio::sync::mpsc;
-use vibenet_proto::ServerFrame;
+use vibenet_proto::{ServerFrame, VoiceParticipant};
 
 struct Session {
     member_id: String,
     device_id: String,
     tx: mpsc::UnboundedSender<ServerFrame>,
+    voice: Option<VoiceParticipant>,
 }
 
 pub struct Hub {
@@ -42,16 +43,17 @@ impl Hub {
                 member_id,
                 device_id,
                 tx,
+                voice: None,
             },
         );
         (id, rx, !was_online)
     }
 
-    pub fn unregister(&self, session_id: u64) -> Option<(String, bool)> {
+    pub fn unregister(&self, session_id: u64) -> Option<(String, bool, bool)> {
         let mut sessions = self.sessions.lock().unwrap();
         let removed = sessions.remove(&session_id)?;
         let still_online = sessions.values().any(|s| s.member_id == removed.member_id);
-        Some((removed.member_id, !still_online))
+        Some((removed.member_id, !still_online, removed.voice.is_some()))
     }
 
     pub fn broadcast(&self, frame: ServerFrame) {
@@ -68,6 +70,18 @@ impl Hub {
         }
     }
 
+    pub fn send_to_device(&self, device_id: &str, frame: ServerFrame) -> bool {
+        let sessions = self.sessions.lock().unwrap();
+        let mut sent = false;
+        for session in sessions.values() {
+            if session.device_id == device_id {
+                let _ = session.tx.send(frame.clone());
+                sent = true;
+            }
+        }
+        sent
+    }
+
     pub fn broadcast_except(&self, skip_session_id: u64, frame: ServerFrame) {
         let sessions = self.sessions.lock().unwrap();
         for (id, session) in sessions.iter() {
@@ -75,6 +89,66 @@ impl Hub {
                 let _ = session.tx.send(frame.clone());
             }
         }
+    }
+
+    pub fn voice_join(&self, session_id: u64, channel_id: String) -> Vec<VoiceParticipant> {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.get_mut(&session_id) {
+            session.voice = Some(VoiceParticipant {
+                channel_id,
+                member_id: session.member_id.clone(),
+                device_id: session.device_id.clone(),
+                muted: false,
+                deafened: false,
+                streaming: false,
+            });
+        }
+        collect_voice(&sessions)
+    }
+
+    pub fn voice_leave(&self, session_id: u64) -> Vec<VoiceParticipant> {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.get_mut(&session_id) {
+            session.voice = None;
+        }
+        collect_voice(&sessions)
+    }
+
+    pub fn voice_state(
+        &self,
+        session_id: u64,
+        muted: bool,
+        deafened: bool,
+        streaming: bool,
+    ) -> Vec<VoiceParticipant> {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.get_mut(&session_id) {
+            if let Some(v) = &mut session.voice {
+                v.muted = muted;
+                v.deafened = deafened;
+                v.streaming = streaming;
+            }
+        }
+        collect_voice(&sessions)
+    }
+
+    pub fn voice_participants(&self) -> Vec<VoiceParticipant> {
+        let sessions = self.sessions.lock().unwrap();
+        collect_voice(&sessions)
+    }
+
+    pub fn clear_voice_channel(&self, channel_id: &str) -> Vec<VoiceParticipant> {
+        let mut sessions = self.sessions.lock().unwrap();
+        for session in sessions.values_mut() {
+            if session
+                .voice
+                .as_ref()
+                .is_some_and(|v| v.channel_id == channel_id)
+            {
+                session.voice = None;
+            }
+        }
+        collect_voice(&sessions)
     }
 
     pub fn online_member_ids(&self) -> Vec<String> {
@@ -89,13 +163,34 @@ impl Hub {
         ids
     }
 
-    pub fn disconnect_member(&self, member_id: &str) {
+    pub fn disconnect_member(&self, member_id: &str) -> bool {
         let mut sessions = self.sessions.lock().unwrap();
+        let had_voice = sessions
+            .values()
+            .any(|s| s.member_id == member_id && s.voice.is_some());
         sessions.retain(|_, s| s.member_id != member_id);
+        had_voice
     }
 
-    pub fn disconnect_device(&self, device_id: &str) {
+    pub fn disconnect_device(&self, device_id: &str) -> bool {
         let mut sessions = self.sessions.lock().unwrap();
+        let had_voice = sessions
+            .values()
+            .any(|s| s.device_id == device_id && s.voice.is_some());
         sessions.retain(|_, s| s.device_id != device_id);
+        had_voice
     }
+}
+
+fn collect_voice(sessions: &HashMap<u64, Session>) -> Vec<VoiceParticipant> {
+    let mut list: Vec<VoiceParticipant> = sessions
+        .values()
+        .filter_map(|s| s.voice.clone())
+        .collect();
+    list.sort_by(|a, b| {
+        a.channel_id
+            .cmp(&b.channel_id)
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    list
 }

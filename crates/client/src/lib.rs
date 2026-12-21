@@ -1,5 +1,6 @@
 pub mod app;
 pub mod net;
+pub mod platform;
 pub mod render;
 pub mod storage;
 pub mod ui;

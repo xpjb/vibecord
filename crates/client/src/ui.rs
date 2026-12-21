@@ -6,10 +6,22 @@ pub enum Hit {
     AddServer,
     SidebarToggle,
     Channel(String),
+    VoiceChannel(String),
+    VoiceMute,
+    VoiceDeafen,
+    VoiceShare,
+    VoiceLeave,
     Thread(String),
     NewThread,
     BackToForum,
     PairDevice,
+    MessageBubble(String),
+    ReplyMessage(String),
+    EditMessage(String),
+    DeleteMessage(String),
+    CopyMessage(String),
+    ToggleReaction { message_id: String, emoji: String },
+    CancelReplyOrEdit,
     Composer,
     AttachFile,
     SendMessage,
@@ -185,7 +197,11 @@ impl Layout {
         };
 
         let header_h = 48.0 * s;
-        let comp_h = composer_height.clamp(56.0 * s, 160.0 * s);
+        let comp_h = if composer_height <= 0.0 {
+            0.0
+        } else {
+            composer_height.clamp(56.0 * s, 180.0 * s)
+        };
 
         let rail = Rect::new(0.0, 0.0, rail_w, h);
         let sidebar = Rect::new(rail_w, 0.0, side_w, h);

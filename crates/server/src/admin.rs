@@ -115,7 +115,11 @@ async fn revoke_member(
 ) -> Response {
     match state.store.revoke_member(&id) {
         Ok(()) => {
-            state.hub.disconnect_member(&id);
+            if state.hub.disconnect_member(&id) {
+                state.hub.broadcast(ServerFrame::VoiceUpdated {
+                    participants: state.hub.voice_participants(),
+                });
+            }
             state
                 .hub
                 .broadcast(ServerFrame::MemberRevoked { member_id: id });
@@ -131,7 +135,11 @@ async fn revoke_device(
 ) -> Response {
     match state.store.revoke_device(&id) {
         Ok(()) => {
-            state.hub.disconnect_device(&id);
+            if state.hub.disconnect_device(&id) {
+                state.hub.broadcast(ServerFrame::VoiceUpdated {
+                    participants: state.hub.voice_participants(),
+                });
+            }
             StatusCode::NO_CONTENT.into_response()
         }
         Err(err) => error_response(err),
@@ -169,6 +177,10 @@ async fn delete_channel(
 ) -> Response {
     match state.store.delete_channel(&id) {
         Ok(()) => {
+            let participants = state.hub.clear_voice_channel(&id);
+            state
+                .hub
+                .broadcast(ServerFrame::VoiceUpdated { participants });
             state
                 .hub
                 .broadcast(ServerFrame::ChannelDeleted { channel_id: id });
@@ -242,6 +254,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <select id="ch-kind">
         <option value="text">Text (#)</option>
         <option value="forum">Forum (threads)</option>
+        <option value="voice">Voice / Livestream</option>
       </select>
       <input id="ch-name" placeholder="channel-name">
       <input id="ch-topic" placeholder="Topic (optional)">
@@ -374,7 +387,7 @@ async function refreshAll() {
 
   document.getElementById('channels-body').innerHTML = channels.map(ch => `
     <tr>
-      <td><strong>${ch.kind === 'forum' ? 'forum/' : '#'}${esc(ch.name)}</strong></td>
+      <td><strong>${ch.kind === 'forum' ? 'forum/' : ch.kind === 'voice' ? 'voice/' : '#'}${esc(ch.name)}</strong></td>
       <td><span class="badge">${esc(ch.kind)}</span></td>
       <td class="muted">${esc(ch.topic)}</td>
       <td><button class="danger" onclick="deleteChannel('${ch.id}')">Delete</button></td>

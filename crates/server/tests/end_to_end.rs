@@ -8,7 +8,9 @@ use vibenet_proto::{
     Channel, ChannelKind, ClientFrame, MemberKind, PairDeviceRequest, PairDeviceResponse,
     RedeemInviteRequest, RedeemInviteResponse, ServerFrame, UploadAttachmentResponse,
 };
-use vibenet_server::{AppState, ServerConfig, build_admin_router, build_public_router};
+use vibenet_server::{
+    AppState, ServerConfig, build_admin_router, build_public_router, default_ice_servers,
+};
 
 async fn spawn_test_server() -> (String, String, TempDir) {
     let dir = TempDir::new().unwrap();
@@ -26,6 +28,7 @@ async fn spawn_test_server() -> (String, String, TempDir) {
         data_dir: dir.path().join("data"),
         web_dir: dir.path().join("web"),
         fonts_dir: dir.path().join("fonts"),
+        ice_servers: default_ice_servers(),
     };
     let state = AppState::open(&cfg).unwrap();
     let pub_app = build_public_router(state.clone());
@@ -58,7 +61,7 @@ where
 }
 
 #[tokio::test]
-async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
+async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     let (pub_url, adm_url, _dir) = spawn_test_server().await;
     let http = reqwest::Client::new();
 
@@ -83,7 +86,7 @@ async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
         .post(format!("{adm_url}/admin/api/invites"))
         .json(&AdminCreateInviteRequest {
             kind: MemberKind::Bot,
-            label: "helper".into(),
+            label: "qwenbot".into(),
             target_member_id: None,
             ttl_hours: Some(24),
         })
@@ -141,7 +144,7 @@ async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
         .post(format!("{pub_url}/api/invites/redeem"))
         .json(&RedeemInviteRequest {
             code: bot_inv.code,
-            handle: Some("helper_bot".into()),
+            handle: Some("qwenbot".into()),
             device_label: "bot-host".into(),
         })
         .send()
@@ -166,12 +169,22 @@ async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
         ))
         .await
         .unwrap();
-    let general_id = match recv_frame(&mut stream_a).await {
-        ServerFrame::Hello { channels, .. } => channels
-            .into_iter()
-            .find(|c| c.name == "general")
-            .unwrap()
-            .id,
+    let (general_id, voice_id) = match recv_frame(&mut stream_a).await {
+        ServerFrame::Hello {
+            channels,
+            ice_servers,
+            ..
+        } => {
+            assert!(!ice_servers.is_empty());
+            let g = channels.iter().find(|c| c.name == "general").unwrap().id.clone();
+            let v = channels
+                .iter()
+                .find(|c| c.kind == ChannelKind::Voice)
+                .unwrap()
+                .id
+                .clone();
+            (g, v)
+        }
         other => panic!("expected Hello, got {other:?}"),
     };
 
@@ -188,13 +201,12 @@ async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
         .await
         .unwrap();
     assert!(matches!(recv_frame(&mut stream_b).await, ServerFrame::Hello { .. }));
-    // Alice receives bot presence update.
     assert!(matches!(
         recv_frame(&mut stream_a).await,
         ServerFrame::Presence { online: true, .. }
     ));
 
-    // 4. Upload attachment + send message in #general; Bot downloads attachment.
+    // 4. Upload attachment + send message; Bot downloads attachment, replies with reply_to, and reacts.
     let form = reqwest::multipart::Form::new().part(
         "file",
         reqwest::multipart::Part::bytes(b"hello attachment".to_vec())
@@ -218,6 +230,7 @@ async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
             serde_json::to_string(&ClientFrame::SendMessage {
                 channel_id: general_id.clone(),
                 thread_id: None,
+                reply_to: None,
                 body: "Check **this** out!".into(),
                 attachment_ids: vec![uploaded.attachment.id.clone()],
                 client_nonce: Some("n1".into()),
@@ -228,14 +241,14 @@ async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
         .await
         .unwrap();
 
-    let bot_saw = recv_frame(&mut stream_b).await;
-    match bot_saw {
+    let first_msg_id = match recv_frame(&mut stream_b).await {
         ServerFrame::MessageCreated { message, .. } => {
             assert_eq!(message.attachments.len(), 1);
             assert_eq!(message.attachments[0].filename, "note.txt");
+            message.id
         }
         other => panic!("expected MessageCreated, got {other:?}"),
-    }
+    };
     let _ = recv_frame(&mut stream_a).await;
 
     let downloaded = http
@@ -249,7 +262,119 @@ async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
         .unwrap();
     assert_eq!(downloaded.as_ref(), b"hello attachment");
 
-    // 5. Forum thread creation by user + reply by bot.
+    // Bot replies to Alice's message and toggles a reaction.
+    sink_b
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::SendMessage {
+                channel_id: general_id.clone(),
+                thread_id: None,
+                reply_to: Some(first_msg_id.clone()),
+                body: "Nice attachment!".into(),
+                attachment_ids: vec![],
+                client_nonce: None,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_a).await {
+        ServerFrame::MessageCreated { message, .. } => {
+            assert_eq!(message.reply_to.as_deref(), Some(first_msg_id.as_str()));
+        }
+        other => panic!("expected reply MessageCreated, got {other:?}"),
+    }
+    let _ = recv_frame(&mut stream_b).await;
+
+    sink_b
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::ToggleReaction {
+                message_id: first_msg_id.clone(),
+                emoji: "+1".into(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_a).await {
+        ServerFrame::ReactionUpdated {
+            message_id,
+            reactions,
+            ..
+        } => {
+            assert_eq!(message_id, first_msg_id);
+            assert_eq!(reactions.len(), 1);
+            assert_eq!(reactions[0].emoji, "+1");
+        }
+        other => panic!("expected ReactionUpdated, got {other:?}"),
+    }
+    let _ = recv_frame(&mut stream_b).await;
+
+    // 5. Voice channel join, screen-share state, and unicast RtcSignal routing.
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::VoiceJoin {
+                channel_id: voice_id.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_b).await {
+        ServerFrame::VoiceUpdated { participants } => {
+            assert_eq!(participants.len(), 1);
+            assert_eq!(participants[0].channel_id, voice_id);
+        }
+        other => panic!("expected VoiceUpdated, got {other:?}"),
+    }
+    let _ = recv_frame(&mut stream_a).await;
+
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::VoiceState {
+                muted: false,
+                deafened: false,
+                streaming: true,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_b).await {
+        ServerFrame::VoiceUpdated { participants } => {
+            assert!(participants[0].streaming);
+        }
+        other => panic!("expected VoiceUpdated with streaming=true, got {other:?}"),
+    }
+    let _ = recv_frame(&mut stream_a).await;
+
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::RtcSignal {
+                to_device_id: bot.device_id.clone(),
+                payload: serde_json::json!({"sdp": {"type": "offer", "sdp": "v=0"}}),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_b).await {
+        ServerFrame::RtcSignal {
+            from_device_id,
+            payload,
+            ..
+        } => {
+            assert_eq!(from_device_id, alice.device_id);
+            assert_eq!(payload["sdp"]["type"], "offer");
+        }
+        other => panic!("expected RtcSignal, got {other:?}"),
+    }
+
+    // 6. Forum thread creation by user + reply by bot.
     sink_a
         .send(WsMessage::Text(
             serde_json::to_string(&ClientFrame::CreateThread {
@@ -266,7 +391,11 @@ async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
         .unwrap();
 
     let thread_id = match recv_frame(&mut stream_b).await {
-        ServerFrame::ThreadCreated { thread, first_message, .. } => {
+        ServerFrame::ThreadCreated {
+            thread,
+            first_message,
+            ..
+        } => {
             assert_eq!(thread.title, "Stage 2 WebRTC");
             assert_eq!(first_message.seq, 1);
             thread.id
@@ -280,6 +409,7 @@ async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
             serde_json::to_string(&ClientFrame::SendMessage {
                 channel_id: forum.id.clone(),
                 thread_id: Some(thread_id.clone()),
+                reply_to: None,
                 body: "Bot reply inside thread.".into(),
                 attachment_ids: vec![],
                 client_nonce: None,
@@ -298,7 +428,7 @@ async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
     }
     let _ = recv_frame(&mut stream_b).await;
 
-    // 6. Device pairing transfers credentials to a second device for Alice.
+    // 7. Device pairing transfers credentials to a second device for Alice.
     let pair: PairDeviceResponse = http
         .post(format!("{pub_url}/api/devices/pair"))
         .bearer_auth(&alice.access_token)
@@ -328,7 +458,7 @@ async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
     assert_eq!(alice_phone.member.id, alice.member.id);
     assert_ne!(alice_phone.device_id, alice.device_id);
 
-    // 7. Admin status & member revocation disconnects active sessions and blocks reconnect.
+    // 8. Admin status & member revocation disconnects active sessions and blocks reconnect.
     let status: AdminStatus = http
         .get(format!("{adm_url}/admin/api/status"))
         .send()
@@ -341,7 +471,10 @@ async fn full_invite_chat_forum_attachment_pair_and_revoke_flow() {
     assert_eq!(status.total_threads, 1);
 
     let rev = http
-        .post(format!("{adm_url}/admin/api/members/{}/revoke", alice.member.id))
+        .post(format!(
+            "{adm_url}/admin/api/members/{}/revoke",
+            alice.member.id
+        ))
         .send()
         .await
         .unwrap();

@@ -30,6 +30,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/attachments/{id}", get(download_attachment))
         .route("/", get(serve_index))
         .route("/app.js", get(serve_app_js))
+        .route("/webrtc.js", get(serve_webrtc_js))
         .route("/pkg/{*file}", get(serve_pkg_file))
         .route("/fonts/{*file}", get(serve_font_file))
         .with_state(state)
@@ -234,25 +235,33 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
     let channels = state.store.list_channels().unwrap_or_default();
     let members = state.store.list_active_members().unwrap_or_default();
     let online_member_ids = state.hub.online_member_ids();
+    let voice_participants = state.hub.voice_participants();
 
     if send_ws_frame(
         &mut ws_tx,
         &ServerFrame::Hello {
             member: member.clone(),
-            device_id,
+            device_id: device_id.clone(),
             channels,
             members,
             online_member_ids,
+            voice_participants,
+            ice_servers: state.ice_servers.clone(),
         },
     )
     .await
     .is_err()
     {
-        if let Some((mid, went_offline)) = state.hub.unregister(session_id) {
+        if let Some((mid, went_offline, left_voice)) = state.hub.unregister(session_id) {
             if went_offline {
                 state.hub.broadcast(ServerFrame::Presence {
                     member_id: mid,
                     online: false,
+                });
+            }
+            if left_voice {
+                state.hub.broadcast(ServerFrame::VoiceUpdated {
+                    participants: state.hub.voice_participants(),
                 });
             }
         }
@@ -381,6 +390,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                     ClientFrame::SendMessage {
                         channel_id,
                         thread_id,
+                        reply_to,
                         body,
                         attachment_ids,
                         client_nonce,
@@ -388,6 +398,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                         match state.store.create_message(
                             &channel_id,
                             thread_id.as_deref(),
+                            reply_to.as_deref(),
                             &member.id,
                             &body,
                             &attachment_ids,
@@ -436,6 +447,24 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                             }
                         }
                     }
+                    ClientFrame::ToggleReaction { message_id, emoji } => {
+                        match state.store.toggle_reaction(&message_id, &member.id, &emoji) {
+                            Ok((channel_id, thread_id, reactions)) => {
+                                state.hub.broadcast(ServerFrame::ReactionUpdated {
+                                    channel_id,
+                                    thread_id,
+                                    message_id,
+                                    reactions,
+                                });
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
                     ClientFrame::Typing {
                         channel_id,
                         thread_id,
@@ -449,14 +478,58 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                             },
                         );
                     }
-                    ClientFrame::VoiceJoin { .. }
-                    | ClientFrame::VoiceLeave
-                    | ClientFrame::RtcSignal { .. } => {
-                        state.hub.send_to(
-                            session_id,
-                            ServerFrame::Error {
-                                code: "voice_not_enabled".into(),
-                                message: "voice and livestream signaling are scheduled for stage 2".into(),
+                    ClientFrame::VoiceJoin { channel_id } => {
+                        match state.store.is_voice_channel(&channel_id) {
+                            Ok(true) => {
+                                let participants = state.hub.voice_join(session_id, channel_id);
+                                state
+                                    .hub
+                                    .broadcast(ServerFrame::VoiceUpdated { participants });
+                            }
+                            Ok(false) => {
+                                state.hub.send_to(
+                                    session_id,
+                                    ServerFrame::Error {
+                                        code: "not_a_voice_channel".into(),
+                                        message: "channel is not a voice channel".into(),
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
+                    ClientFrame::VoiceLeave => {
+                        let participants = state.hub.voice_leave(session_id);
+                        state
+                            .hub
+                            .broadcast(ServerFrame::VoiceUpdated { participants });
+                    }
+                    ClientFrame::VoiceState {
+                        muted,
+                        deafened,
+                        streaming,
+                    } => {
+                        let participants =
+                            state.hub.voice_state(session_id, muted, deafened, streaming);
+                        state
+                            .hub
+                            .broadcast(ServerFrame::VoiceUpdated { participants });
+                    }
+                    ClientFrame::RtcSignal {
+                        to_device_id,
+                        payload,
+                    } => {
+                        state.hub.send_to_device(
+                            &to_device_id,
+                            ServerFrame::RtcSignal {
+                                from_device_id: device_id.clone(),
+                                from_member_id: member.id.clone(),
+                                payload,
                             },
                         );
                     }
@@ -467,11 +540,16 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
         }
     }
 
-    if let Some((mid, went_offline)) = state.hub.unregister(session_id) {
+    if let Some((mid, went_offline, left_voice)) = state.hub.unregister(session_id) {
         if went_offline {
             state.hub.broadcast(ServerFrame::Presence {
                 member_id: mid,
                 online: false,
+            });
+        }
+        if left_voice {
+            state.hub.broadcast(ServerFrame::VoiceUpdated {
+                participants: state.hub.voice_participants(),
             });
         }
     }
@@ -504,6 +582,14 @@ async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
 async fn serve_app_js(State(state): State<Arc<AppState>>) -> Response {
     serve_static_file(
         state.web_dir.join("app.js"),
+        "text/javascript; charset=utf-8",
+    )
+    .await
+}
+
+async fn serve_webrtc_js(State(state): State<Arc<AppState>>) -> Response {
+    serve_static_file(
+        state.web_dir.join("webrtc.js"),
         "text/javascript; charset=utf-8",
     )
     .await

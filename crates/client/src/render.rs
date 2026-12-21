@@ -1,4 +1,4 @@
-use barkdown::{Document, Faces, Preview, Theme};
+use barkdown::{Document, Faces, Preview, Scene, Theme};
 use chad::{Ctx, wgpu};
 use sanscale::{
     Align, AntialiasMode, Color, Draw, FontChainHandle, FontData, Rect, Style, TextQuality,
@@ -175,6 +175,7 @@ struct CachedMarkdown {
     source_hash: u64,
     doc: Document,
     preview: Preview,
+    last_scene: Option<Scene>,
 }
 
 pub struct Renderer {
@@ -580,6 +581,7 @@ impl Renderer {
                     source_hash: hash,
                     doc: Document::new(body),
                     preview: Preview::new(ns),
+                    last_scene: None,
                 },
             );
         }
@@ -588,6 +590,7 @@ impl Renderer {
             entry.preview.release(&mut self.text);
             entry.doc = Document::new(body);
             entry.source_hash = hash;
+            entry.last_scene = None;
         }
         entry
             .preview
@@ -612,20 +615,28 @@ impl Renderer {
         let scene = entry
             .preview
             .scene(&mut self.text, &entry.doc, viewport, Vec2::default());
-        for d in scene.under {
+        for d in &scene.under {
             layer.rect(d.rect, d.color, clip);
         }
-        for mut draw in scene.draws {
-            draw.clip = Some(match draw.clip {
+        for draw in &scene.draws {
+            let mut d = *draw;
+            d.clip = Some(match d.clip {
                 Some(c) => intersect(c, clip),
                 None => clip,
             });
-            layer.draws.push(draw);
+            layer.draws.push(d);
         }
-        for d in scene.over {
+        for d in &scene.over {
             layer.rect(d.rect, d.color, clip);
         }
+        entry.last_scene = Some(scene);
         height
+    }
+
+    pub fn hit_markdown_link(&self, key: &str, point: Vec2) -> Option<String> {
+        let entry = self.markdown.get(key)?;
+        let scene = entry.last_scene.as_ref()?;
+        entry.preview.hit_link(scene, point, &self.text)
     }
 
     pub fn submit(&mut self, ctx: &Ctx, view: &wgpu::TextureView, clear: Color, layer: &Layer) {
@@ -813,6 +824,13 @@ fn image_vertices(r: Rect, sw: f32, sh: f32) -> [ImageVertex; 6] {
     let br = ImageVertex { position: [x1, y1], uv: [1.0, 1.0] };
     let bl = ImageVertex { position: [x0, y1], uv: [0.0, 1.0] };
     [tl, tr, br, tl, br, bl]
+}
+
+pub fn avatar_color(seed: &str) -> u32 {
+    const PALETTE: [u32; 8] = [
+        0x2e7db5, 0x6b5ce7, 0x2e9a74, 0xc26e35, 0xb54b72, 0x3f8f9e, 0x7b64b8, 0x4c8a47,
+    ];
+    PALETTE[(fnv1a(seed.as_bytes()) as usize) % PALETTE.len()]
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {

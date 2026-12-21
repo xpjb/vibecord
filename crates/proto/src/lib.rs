@@ -29,6 +29,7 @@ impl MemberKind {
 pub enum ChannelKind {
     Text,
     Forum,
+    Voice,
 }
 
 impl ChannelKind {
@@ -36,6 +37,7 @@ impl ChannelKind {
         match self {
             Self::Text => "text",
             Self::Forum => "forum",
+            Self::Voice => "voice",
         }
     }
 
@@ -43,6 +45,7 @@ impl ChannelKind {
         match s {
             "text" => Some(Self::Text),
             "forum" => Some(Self::Forum),
+            "voice" => Some(Self::Voice),
             _ => None,
         }
     }
@@ -95,16 +98,45 @@ impl Attachment {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReactionGroup {
+    pub emoji: String,
+    pub member_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
     pub channel_id: String,
     pub thread_id: Option<String>,
+    #[serde(default)]
+    pub reply_to: Option<String>,
     pub seq: i64,
     pub author_id: String,
     pub body: String,
     pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub reactions: Vec<ReactionGroup>,
     pub created_at: i64,
     pub edited_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IceServer {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VoiceParticipant {
+    pub channel_id: String,
+    pub member_id: String,
+    pub device_id: String,
+    pub muted: bool,
+    pub deafened: bool,
+    pub streaming: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -239,6 +271,8 @@ pub enum ClientFrame {
         channel_id: String,
         #[serde(default)]
         thread_id: Option<String>,
+        #[serde(default)]
+        reply_to: Option<String>,
         body: String,
         #[serde(default)]
         attachment_ids: Vec<String>,
@@ -252,6 +286,10 @@ pub enum ClientFrame {
     DeleteMessage {
         message_id: String,
     },
+    ToggleReaction {
+        message_id: String,
+        emoji: String,
+    },
     Typing {
         channel_id: String,
         #[serde(default)]
@@ -262,6 +300,11 @@ pub enum ClientFrame {
         channel_id: String,
     },
     VoiceLeave,
+    VoiceState {
+        muted: bool,
+        deafened: bool,
+        streaming: bool,
+    },
     RtcSignal {
         to_device_id: String,
         payload: serde_json::Value,
@@ -277,6 +320,10 @@ pub enum ServerFrame {
         channels: Vec<Channel>,
         members: Vec<Member>,
         online_member_ids: Vec<String>,
+        #[serde(default)]
+        voice_participants: Vec<VoiceParticipant>,
+        #[serde(default)]
+        ice_servers: Vec<IceServer>,
     },
     History {
         channel_id: String,
@@ -309,6 +356,13 @@ pub enum ServerFrame {
         thread_id: Option<String>,
         message_id: String,
     },
+    ReactionUpdated {
+        channel_id: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+        message_id: String,
+        reactions: Vec<ReactionGroup>,
+    },
     ChannelCreated {
         channel: Channel,
     },
@@ -330,6 +384,14 @@ pub enum ServerFrame {
     },
     MemberRevoked {
         member_id: String,
+    },
+    VoiceUpdated {
+        participants: Vec<VoiceParticipant>,
+    },
+    RtcSignal {
+        from_device_id: String,
+        from_member_id: String,
+        payload: serde_json::Value,
     },
     Pong,
     Error {
@@ -386,9 +448,19 @@ mod tests {
             ClientFrame::SendMessage {
                 channel_id: "ch1".into(),
                 thread_id: Some("th1".into()),
+                reply_to: Some("m0".into()),
                 body: "Reply".into(),
                 attachment_ids: vec![],
                 client_nonce: None,
+            },
+            ClientFrame::ToggleReaction {
+                message_id: "m1".into(),
+                emoji: "+1".into(),
+            },
+            ClientFrame::VoiceState {
+                muted: false,
+                deafened: false,
+                streaming: true,
             },
         ];
         for frame in frames {

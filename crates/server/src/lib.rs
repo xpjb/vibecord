@@ -12,7 +12,7 @@ use db::{Store, StoreError};
 use hub::Hub;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::net::TcpListener;
-use vibenet_proto::ErrorResponse;
+use vibenet_proto::{ErrorResponse, IceServer};
 
 pub struct ServerConfig {
     pub public_listen: SocketAddr,
@@ -21,6 +21,18 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     pub web_dir: PathBuf,
     pub fonts_dir: PathBuf,
+    pub ice_servers: Vec<IceServer>,
+}
+
+pub fn default_ice_servers() -> Vec<IceServer> {
+    vec![IceServer {
+        urls: vec![
+            "stun:stun.l.google.com:19302".into(),
+            "stun:stun1.l.google.com:19302".into(),
+        ],
+        username: None,
+        credential: None,
+    }]
 }
 
 pub struct AppState {
@@ -29,6 +41,7 @@ pub struct AppState {
     pub public_url: String,
     pub web_dir: PathBuf,
     pub fonts_dir: PathBuf,
+    pub ice_servers: Vec<IceServer>,
 }
 
 impl AppState {
@@ -40,6 +53,7 @@ impl AppState {
             public_url: config.public_url.clone(),
             web_dir: config.web_dir.clone(),
             fonts_dir: config.fonts_dir.clone(),
+            ice_servers: config.ice_servers.clone(),
         }))
     }
 }

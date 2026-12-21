@@ -3,6 +3,7 @@ members = [
     "crates/proto",
     "crates/server",
     "crates/client",
+    "crates/qwenbot",
 ]
 resolver = "2"
 

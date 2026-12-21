@@ -88,6 +88,7 @@ async fn main() {
                     let reply = ClientFrame::SendMessage {
                         channel_id: message.channel_id,
                         thread_id: message.thread_id,
+                        reply_to: Some(message.id),
                         body: "pong! (`vibenet` bot wire protocol active)".into(),
                         attachment_ids: Vec::new(),
                         client_nonce: None,
@@ -106,6 +107,7 @@ async fn main() {
                     let reply = ClientFrame::SendMessage {
                         channel_id: thread.channel_id,
                         thread_id: Some(thread.id),
+                        reply_to: Some(first_message.id),
                         body: format!("Tracking thread **{}**.", thread.title),
                         attachment_ids: Vec::new(),
                         client_nonce: None,

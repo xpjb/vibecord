@@ -17,6 +17,6 @@ cargo build --release --target wasm32-unknown-unknown -p vibenet-client --lib
 
 WASM="target/wasm32-unknown-unknown/release/vibenet_client.wasm"
 wasm-bindgen --target web --out-name app --out-dir web-dist/pkg "$WASM"
-cp web/index.html web/app.js web-dist/
+cp web/index.html web/app.js web/webrtc.js web-dist/
 
 ls -lh web-dist/pkg/app_bg.wasm
