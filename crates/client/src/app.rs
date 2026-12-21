@@ -139,7 +139,7 @@ impl VibenetApp {
             local_actions: Arc::new(Mutex::new(Vec::new())),
             voice: VoiceBridge::default(),
             store,
-            server_name: "Vibenet".into(),
+            server_name: "Ripcord".into(),
             connected: false,
             status_line: "Disconnected".into(),
             self_member: None,
@@ -2821,7 +2821,7 @@ impl ChadApp for VibenetApp {
                 self.store
                     .active_profile()
                     .map(|p| p.name.clone())
-                    .unwrap_or_else(|| "Vibenet".into())
+                    .unwrap_or_else(|| "Ripcord".into())
             };
             self.renderer.centered_label(
                 &mut layer,
@@ -3413,7 +3413,7 @@ impl ChadApp for VibenetApp {
                     0 => {
                         self.renderer.label(
                             &mut layer,
-                            "Join Vibenet Server",
+                            "Join Ripcord Server",
                             Vec2::new(card.x + pad, card.y + pad),
                             17.0 * s,
                             color(0xeff5fc),

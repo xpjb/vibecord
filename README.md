@@ -1,6 +1,6 @@
-# Vibenet
+# Ripcord
 
-Single-node Discord replacement built in Rust.
+Single-node Discord replacement built in Rust (originally prototyped as `vibenet`).
 
 - **Public surface**: single binary (`vibenetd`) behind Caddy for public TLS, serving the WebSocket wire protocol, attachment API, and the compiled WASM WebGPU client.
 - **Admin surface**: separate local / Tailnet-only port (`--admin-listen`) with a built-in dashboard for one-time invite links (`/#invite=...`), device pairing, instant revocation, and `text` / `forum` channel management.

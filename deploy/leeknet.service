@@ -1,5 +1,5 @@
 [Unit]
-Description=Leeknet (Vibenet single-node chat server)
+Description=Leeknet (Ripcord single-node chat server)
 After=network-online.target tailscaled.service
 Wants=network-online.target
 
@@ -10,7 +10,7 @@ ExecStart=/opt/leeknet/vibenetd \
   --server-name Leeknet \
   --public-listen 127.0.0.1:3075 \
   --admin-listen 100.81.137.14:3076 \
-  --public-url https://pburke.dev/leeknet \
+  --public-url https://pburke.dev/ripcord \
   --data-dir /opt/leeknet/data \
   --web-dir /opt/leeknet/web-dist \
   --fonts-dir /opt/leeknet/fonts \
