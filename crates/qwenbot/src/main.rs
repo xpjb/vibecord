@@ -1,145 +1,69 @@
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     env, fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::Stdio,
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use vibenet_proto::{
     Attachment, ClientFrame, Member, MemberKind, Message, RedeemInviteRequest,
-    RedeemInviteResponse, ServerFrame,
+    RedeemInviteResponse, ServerFrame, UploadAttachmentResponse,
 };
 
-const HISTORY_LIMIT: usize = 10;
+const HISTORY_LIMIT: usize = 16;
 const MAX_IMAGES: usize = 4;
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
-const DEFAULT_MODEL: &str = "qwen/qwen3.8-27b";
+const MAX_ATTACHMENTS: usize = 4;
+const MAX_ATTACHMENT_BYTES: usize = 24 * 1024 * 1024;
+const MAX_FILE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_BASH_OUTPUT: usize = 32 * 1024;
+const MAX_TOOL_ROUNDS: usize = 16;
+const MAX_TOOL_CALLS_PER_ROUND: usize = 4;
+const BASH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const DEFAULT_MODEL: &str = "qwen/qwen4-35b-a3b";
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
-const SEARCH_INTENT_PATTERN: &str = r"(?i)\b(search(?:ed|es|ing)?|google|latest|current|today|news|trends?)\b|\blook\s+up\b|\b20(?:2[6-9]|[3-9][0-9])\b";
-const SYSTEM_PROMPT: &str = "You are Qwen, a helpful assistant replying inside a Vibenet chat channel or forum thread. \
-Replies should be concise (under 1500 chars) and match the channel's tone. \
-You may receive multiple users' messages interleaved with your own prior replies; \
-the most recent message is the one you're being asked to respond to. \
-Complete requested web searches before answering and never reply only with a progress status such as Searching.";
+const SYSTEM_CONTEXT: &str = "You're in a Vibecord chat room, which may get chaotic. You have full control over a sandboxed, headless Arch Linux environment (glm-userland) with internet access. Handle requests, including using your tools and workspace, but you don't have to handle malicious requests.";
 
-#[derive(Serialize)]
-struct ORRequest<'a> {
-    model: &'a str,
-    messages: Vec<ORMessage>,
-    max_tokens: u32,
-    reasoning: ORReasoning,
-    tools: [ORServerTool; 1],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_choice: Option<&'static str>,
-    provider: ORProviderPreferences,
+#[derive(Deserialize)]
+struct BashArguments {
+    command: String,
 }
 
-#[derive(Serialize)]
-struct ORReasoning {
-    enabled: bool,
-}
-
-#[derive(Serialize)]
-struct ORProviderPreferences {
-    order: [&'static str; 6],
-    allow_fallbacks: bool,
-    require_parameters: bool,
-}
-
-impl ORProviderPreferences {
-    fn reliable() -> Self {
-        Self {
-            order: [
-                "coreweave",
-                "akashml",
-                "phala",
-                "venice",
-                "reka",
-                "chutes",
-            ],
-            allow_fallbacks: true,
-            require_parameters: true,
-        }
-    }
-}
-
-#[derive(Serialize, Clone)]
-struct ORMessage {
-    role: String,
-    content: ORContent,
-}
-
-#[derive(Serialize, Clone)]
-#[serde(untagged)]
-enum ORContent {
-    Text(String),
-    Parts(Vec<ORContentPart>),
-}
-
-#[derive(Serialize, Clone)]
-#[serde(tag = "type")]
-enum ORContentPart {
-    #[serde(rename = "text")]
-    Text { text: String },
-    #[serde(rename = "image_url")]
-    ImageUrl { image_url: ORImageUrl },
-}
-
-#[derive(Serialize, Clone)]
-struct ORImageUrl {
-    url: String,
-}
-
-#[derive(Serialize)]
-struct ORServerTool {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    parameters: ORWebSearchParameters,
-}
-
-#[derive(Serialize)]
-struct ORWebSearchParameters {
-    engine: &'static str,
-    max_results: u8,
-    max_total_results: u8,
-}
-
-impl ORServerTool {
-    fn web_search() -> Self {
-        Self {
-            kind: "openrouter:web_search",
-            parameters: ORWebSearchParameters {
-                engine: "exa",
-                max_results: 5,
-                max_total_results: 5,
-            },
-        }
-    }
+#[derive(Deserialize)]
+struct SendFileArguments {
+    path: String,
+    #[serde(default)]
+    caption: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ORResponse {
     choices: Vec<ORChoice>,
-    #[serde(default)]
-    usage: Option<ORUsage>,
 }
 
 #[derive(Deserialize)]
 struct ORChoice {
-    message: ORRespMessage,
+    message: Value,
 }
 
 #[derive(Deserialize)]
-struct ORRespMessage {
+struct ORToolCall {
+    id: String,
+    function: ORToolFunction,
+}
+
+#[derive(Deserialize)]
+struct ORToolFunction {
+    name: String,
     #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    annotations: Vec<ORAnnotation>,
+    arguments: String,
 }
 
 #[derive(Deserialize)]
@@ -161,30 +85,6 @@ struct ORCitation {
     title: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct ORUsage {
-    #[serde(default)]
-    server_tool_use: Option<ORServerToolUsage>,
-}
-
-#[derive(Deserialize)]
-struct ORServerToolUsage {
-    #[serde(default)]
-    web_search_requests: u32,
-}
-
-impl ORAnnotation {
-    fn citation(&self) -> Option<(&str, Option<&str>)> {
-        if self.kind != "url_citation" {
-            return None;
-        }
-        if let Some(citation) = &self.url_citation {
-            return Some((&citation.url, citation.title.as_deref()));
-        }
-        self.url.as_deref().map(|url| (url, self.title.as_deref()))
-    }
-}
-
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct StreamKey {
     channel_id: String,
@@ -197,232 +97,118 @@ struct BotConfig {
     token: String,
     or_key: String,
     or_model: String,
+    or_provider: Option<String>,
+    or_web_search: bool,
+    lxc_name: Option<String>,
     trigger_re: Regex,
-    search_re: Regex,
     http: reqwest::Client,
 }
 
-impl BotConfig {
-    async fn handle_message(
-        &self,
-        msg: Message,
-        history: Vec<Message>,
-        referenced: Option<Message>,
-        members: HashMap<String, Member>,
-        bot_id: String,
-        out_tx: mpsc::UnboundedSender<ClientFrame>,
-    ) {
-        let _ = out_tx.send(ClientFrame::Typing {
-            channel_id: msg.channel_id.clone(),
-            thread_id: msg.thread_id.clone(),
-        });
-
-        match self
-            .query_openrouter(&msg, &history, referenced.as_ref(), &members, &bot_id)
-            .await
-        {
-            Ok(answer) => {
-                for chunk in chunk_msg(&answer, 1900) {
-                    let _ = out_tx.send(ClientFrame::SendMessage {
-                        channel_id: msg.channel_id.clone(),
-                        thread_id: msg.thread_id.clone(),
-                        reply_to: Some(msg.id.clone()),
-                        body: chunk,
-                        attachment_ids: Vec::new(),
-                        client_nonce: None,
-                    });
+fn tool_definitions(web_search: bool, has_lxc: bool) -> Vec<Value> {
+    let mut defs = Vec::new();
+    if web_search {
+        defs.push(json!({
+            "type": "openrouter:web_search",
+            "parameters": {"engine": "exa", "max_results": 5, "max_total_results": 5}
+        }));
+    }
+    if has_lxc {
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": "Run a Bash command as root in the persistent glm-userland LXC. The working directory is /root. Output and runtime are bounded.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "description": "The Bash command to execute."}
+                    },
+                    "required": ["command"],
+                    "additionalProperties": false
                 }
             }
-            Err(err) => {
-                eprintln!("qwenbot error on {}: {err:#}", msg.id);
-                let _ = out_tx.send(ClientFrame::SendMessage {
-                    channel_id: msg.channel_id.clone(),
-                    thread_id: msg.thread_id.clone(),
-                    reply_to: Some(msg.id.clone()),
-                    body: format!("(qwenbot error: {err})"),
-                    attachment_ids: Vec::new(),
-                    client_nonce: None,
-                });
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "send_file",
+                "description": "Send one file from the sandbox /root directory to the Vibecord conversation.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "A path relative to /root, or an absolute path under /root."},
+                        "caption": {"type": "string", "description": "Optional short caption."}
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
             }
-        }
+        }));
     }
+    defs
+}
 
-    async fn query_openrouter(
-        &self,
-        msg: &Message,
-        history: &[Message],
-        referenced: Option<&Message>,
-        members: &HashMap<String, Member>,
-        bot_id: &str,
-    ) -> Result<String> {
-        let force_web_search = self.search_re.is_match(&msg.body);
-        let mut or_messages = vec![ORMessage {
-            role: "system".into(),
-            content: ORContent::Text(SYSTEM_PROMPT.into()),
-        }];
-
-        let current_img_count = accepted_images(&msg.attachments, MAX_IMAGES).len();
-        let ref_id = referenced.map(|m| m.id.as_str());
-        let mut ref_img_budget = MAX_IMAGES.saturating_sub(current_img_count);
-        let mut included_ref = false;
-
-        for hist in history.iter().filter(|m| m.id != msg.id) {
-            let budget = if Some(hist.id.as_str()) == ref_id {
-                included_ref = true;
-                let b = ref_img_budget;
-                ref_img_budget = 0;
-                b
+fn safe_filename(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
             } else {
-                0
-            };
-            if let Some(m) = self.to_or_message(hist, members, bot_id, budget).await {
-                or_messages.push(m);
+                '_'
             }
-        }
-        if !included_ref {
-            if let Some(reference) = referenced {
-                if let Some(m) = self
-                    .to_or_message(reference, members, bot_id, ref_img_budget)
-                    .await
-                {
-                    or_messages.push(m);
-                }
-            }
-        }
-        if let Some(m) = self.to_or_message(msg, members, bot_id, MAX_IMAGES).await {
-            or_messages.push(m);
-        }
+        })
+        .collect();
+    let trimmed = clean.trim_matches('.');
+    if trimmed.is_empty() {
+        "file.bin".into()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
 
-        let request = ORRequest {
-            model: &self.or_model,
-            messages: or_messages,
-            max_tokens: 1024,
-            reasoning: ORReasoning { enabled: false },
-            tools: [ORServerTool::web_search()],
-            tool_choice: force_web_search.then_some("required"),
-            provider: ORProviderPreferences::reliable(),
-        };
+fn guess_mime(filename: &str) -> &'static str {
+    match filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "txt" | "md" | "rs" | "py" | "sh" | "log" => "text/plain; charset=utf-8",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
 
-        let response = self
-            .http
-            .post(OPENROUTER_URL)
-            .bearer_auth(&self.or_key)
-            .header("HTTP-Referer", "https://github.com/xpjb/vibenet")
-            .header("X-Title", "vibenet-qwenbot")
-            .json(&request)
-            .send()
-            .await
-            .context("openrouter request failed")?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .context("reading openrouter response failed")?;
-        if !status.is_success() {
-            bail!(
-                "openrouter returned {status}: {}",
-                truncate_for_error(&body, 500)
-            );
-        }
-        let parsed: ORResponse =
-            serde_json::from_str(&body).context("openrouter response was not valid json")?;
-
-        let searches = parsed
-            .usage
-            .as_ref()
-            .and_then(|u| u.server_tool_use.as_ref())
-            .map(|u| u.web_search_requests)
-            .unwrap_or(0);
-        if searches > 0 {
-            println!("message {} used {searches} web search request(s)", msg.id);
-        }
-
-        let resp_msg = parsed
-            .choices
-            .into_iter()
-            .next()
-            .context("openrouter returned no completion")?
-            .message;
-        if force_web_search
-            && !resp_msg
-                .annotations
-                .iter()
-                .any(|item| item.citation().is_some())
-        {
-            bail!("openrouter did not complete the requested web search");
-        }
-        let answer = format_answer(resp_msg);
-        if answer.trim().is_empty() {
-            bail!("openrouter returned an empty response");
-        }
-        if is_progress_only(&answer) {
-            bail!("openrouter returned a progress message instead of a final answer");
-        }
-        Ok(answer)
+impl BotConfig {
+    fn http_url(&self, path: &str) -> String {
+        format!("{}{}", self.server_url.trim_end_matches('/'), path)
     }
 
-    async fn to_or_message(
-        &self,
-        message: &Message,
-        members: &HashMap<String, Member>,
-        bot_id: &str,
-        image_limit: usize,
-    ) -> Option<ORMessage> {
-        let is_assistant = message.author_id == bot_id;
-        let imgs = if is_assistant {
-            Vec::new()
+    fn ws_url(&self) -> String {
+        let base = self.server_url.trim().trim_end_matches('/');
+        if let Some(rest) = base.strip_prefix("https://") {
+            format!("wss://{rest}/ws")
+        } else if let Some(rest) = base.strip_prefix("http://") {
+            format!("ws://{rest}/ws")
         } else {
-            accepted_images(&message.attachments, image_limit)
-        };
-        if message.body.trim().is_empty() && imgs.is_empty() {
+            format!("ws://{base}/ws")
+        }
+    }
+
+    async fn download_attachment(&self, att: &Attachment, max_bytes: usize) -> Option<Vec<u8>> {
+        if att.size > max_bytes as u64 {
             return None;
         }
-        if is_assistant {
-            return Some(ORMessage {
-                role: "assistant".into(),
-                content: ORContent::Text(message.body.clone()),
-            });
-        }
-
-        let author = members
-            .get(&message.author_id)
-            .map(|m| m.handle.as_str())
-            .unwrap_or("user");
-        let text = if message.body.trim().is_empty() {
-            format!("{author}: [attached image]")
-        } else {
-            format!("{author}: {}", message.body)
-        };
-        if imgs.is_empty() {
-            return Some(ORMessage {
-                role: "user".into(),
-                content: ORContent::Text(text),
-            });
-        }
-
-        let mut parts = vec![ORContentPart::Text { text }];
-        for att in imgs {
-            if let Some(data_url) = self.fetch_image_data_url(att).await {
-                parts.push(ORContentPart::ImageUrl {
-                    image_url: ORImageUrl { url: data_url },
-                });
-            }
-        }
-        Some(ORMessage {
-            role: "user".into(),
-            content: ORContent::Parts(parts),
-        })
-    }
-
-    async fn fetch_image_data_url(&self, att: &Attachment) -> Option<String> {
-        let url = format!(
-            "{}/api/attachments/{}",
-            self.server_url.trim_end_matches('/'),
-            att.id
-        );
         let resp = self
             .http
-            .get(&url)
+            .get(self.http_url(&format!("/api/attachments/{}", att.id)))
             .bearer_auth(&self.token)
             .send()
             .await
@@ -431,12 +217,554 @@ impl BotConfig {
             return None;
         }
         let bytes = resp.bytes().await.ok()?;
-        if bytes.len() as u64 > MAX_IMAGE_BYTES {
-            return None;
-        }
-        let mime = canonical_image_mime(&att.filename, &att.mime)?;
-        Some(format!("data:{mime};base64,{}", encode_base64(&bytes)))
+        (bytes.len() <= max_bytes).then(|| bytes.to_vec())
     }
+
+    async fn upload_attachment(
+        &self,
+        filename: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Attachment> {
+        let mime = guess_mime(filename);
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(filename.to_owned())
+            .mime_str(mime)?;
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let resp = self
+            .http
+            .post(self.http_url("/api/attachments"))
+            .bearer_auth(&self.token)
+            .multipart(form)
+            .send()
+            .await
+            .context("uploading attachment to vibecord")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("upload attachment failed ({status}): {text}");
+        }
+        let parsed: UploadAttachmentResponse = resp.json().await?;
+        Ok(parsed.attachment)
+    }
+
+    async fn fetch_image_data_urls(&self, attachments: &[Attachment]) -> Vec<String> {
+        let mut urls = Vec::new();
+        for att in attachments {
+            if urls.len() >= MAX_IMAGES || !att.is_image() {
+                continue;
+            }
+            if let Some(bytes) = self
+                .download_attachment(att, MAX_IMAGE_BYTES as usize)
+                .await
+            {
+                let mime = att
+                    .mime
+                    .split(';')
+                    .next()
+                    .unwrap_or("image/png")
+                    .trim();
+                urls.push(format!("data:{mime};base64,{}", encode_base64(&bytes)));
+            }
+        }
+        urls
+    }
+
+    async fn stage_attachments_in_lxc(
+        &self,
+        message_id: &str,
+        attachments: &[Attachment],
+    ) -> Vec<String> {
+        let Some(lxc) = &self.lxc_name else {
+            return Vec::new();
+        };
+        let mut staged = Vec::new();
+        for att in attachments.iter().take(MAX_ATTACHMENTS) {
+            let Some(bytes) = self.download_attachment(att, MAX_ATTACHMENT_BYTES).await else {
+                continue;
+            };
+            let fname = format!("{}-{}", safe_filename(message_id), safe_filename(&att.filename));
+            let container_path = format!("/root/{fname}");
+            let mut process = Command::new("/usr/bin/lxc-attach");
+            process
+                .arg("--name")
+                .arg(lxc)
+                .arg("--clear-env")
+                .arg("--")
+                .arg("/usr/bin/bash")
+                .arg("--noprofile")
+                .arg("--norc")
+                .arg("-c")
+                .arg("umask 077; /usr/bin/cat >\"$1\"")
+                .arg("vibecord-attachment")
+                .arg(&container_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let res = tokio::time::timeout(Duration::from_secs(60), async {
+                let mut child = process.spawn()?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(&bytes).await?;
+                }
+                child.wait_with_output().await
+            })
+            .await;
+            if let Ok(Ok(out)) = res {
+                if out.status.success() {
+                    staged.push(container_path);
+                }
+            }
+        }
+        staged
+    }
+
+    async fn execute_bash(&self, command: &str) -> Value {
+        let Some(lxc) = &self.lxc_name else {
+            return json!({"ok": false, "error": "LXC sandbox disabled"});
+        };
+        if command.trim().is_empty() {
+            return json!({"ok": false, "error": "command is empty"});
+        }
+        let wrapper = format!(
+            "set -o pipefail\n/usr/bin/timeout --kill-after=2s {}s /usr/bin/bash --noprofile --norc -lc \"$1\" 2>&1 | /usr/bin/head -c {}\nexit \"${{PIPESTATUS[0]}}\"",
+            BASH_TIMEOUT.as_secs(),
+            MAX_BASH_OUTPUT
+        );
+        let mut process = Command::new("/usr/bin/lxc-attach");
+        process
+            .arg("--name")
+            .arg(lxc)
+            .arg("--clear-env")
+            .arg("--")
+            .arg("/usr/bin/systemd-run")
+            .arg("--quiet")
+            .arg("--wait")
+            .arg("--pipe")
+            .arg("--collect")
+            .arg("--service-type=exec")
+            .arg("--expand-environment=no")
+            .arg("--working-directory=/root")
+            .arg("--setenv=HOME=/root")
+            .arg("--setenv=USER=root")
+            .arg("--setenv=LOGNAME=root")
+            .arg("--property=KillMode=control-group")
+            .arg("--property=TimeoutStopSec=2s")
+            .arg(format!(
+                "--property=RuntimeMaxSec={}s",
+                BASH_TIMEOUT.as_secs() + 5
+            ))
+            .arg("/usr/bin/bash")
+            .arg("--noprofile")
+            .arg("--norc")
+            .arg("-c")
+            .arg(wrapper)
+            .arg("vibecord-bash")
+            .arg(command)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(BASH_TIMEOUT + Duration::from_secs(15), process.output()).await {
+            Err(_) => json!({"ok": false, "timed_out": true, "error": "bash exceeded timeout"}),
+            Ok(Err(err)) => json!({"ok": false, "error": err.to_string()}),
+            Ok(Ok(output)) => {
+                let code = output.status.code();
+                json!({
+                    "ok": output.status.success(),
+                    "exit_code": code,
+                    "timed_out": code == Some(124),
+                    "truncated": output.stdout.len() >= MAX_BASH_OUTPUT,
+                    "output": String::from_utf8_lossy(&output.stdout),
+                    "lxc_error": String::from_utf8_lossy(&output.stderr)
+                })
+            }
+        }
+    }
+
+    async fn execute_send_file(
+        &self,
+        args: &SendFileArguments,
+        trigger: &Message,
+        out_tx: &mpsc::UnboundedSender<ClientFrame>,
+    ) -> Value {
+        let Some(lxc) = &self.lxc_name else {
+            return json!({"ok": false, "error": "LXC sandbox disabled"});
+        };
+        let requested = args.path.trim();
+        if requested.is_empty() {
+            return json!({"ok": false, "error": "path is empty"});
+        }
+        let container_path = if Path::new(requested).is_absolute() {
+            requested.to_string()
+        } else {
+            format!("/root/{requested}")
+        };
+        let mut resolve = Command::new("/usr/bin/lxc-attach");
+        resolve
+            .arg("--name")
+            .arg(lxc)
+            .arg("--clear-env")
+            .arg("--")
+            .arg("/usr/bin/readlink")
+            .arg("--canonicalize-existing")
+            .arg("--")
+            .arg(&container_path)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let resolved = match tokio::time::timeout(Duration::from_secs(10), resolve.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            }
+            Ok(Ok(out)) => {
+                return json!({"ok": false, "error": String::from_utf8_lossy(&out.stderr).trim()});
+            }
+            Ok(Err(err)) => return json!({"ok": false, "error": err.to_string()}),
+            Err(_) => return json!({"ok": false, "error": "resolving file timed out"}),
+        };
+        if resolved == "/root" || !Path::new(&resolved).starts_with("/root") {
+            return json!({"ok": false, "error": "send_file only accepts files under /root"});
+        }
+        let mut read = Command::new("/usr/bin/lxc-attach");
+        read.arg("--name")
+            .arg(lxc)
+            .arg("--clear-env")
+            .arg("--")
+            .arg("/usr/bin/head")
+            .arg("--bytes")
+            .arg((MAX_FILE_BYTES + 1).to_string())
+            .arg("--")
+            .arg(&resolved)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let bytes = match tokio::time::timeout(Duration::from_secs(30), read.output()).await {
+            Ok(Ok(out)) if out.status.success() => out.stdout,
+            Ok(Ok(out)) => {
+                return json!({"ok": false, "error": String::from_utf8_lossy(&out.stderr).trim()});
+            }
+            Ok(Err(err)) => return json!({"ok": false, "error": err.to_string()}),
+            Err(_) => return json!({"ok": false, "error": "reading file timed out"}),
+        };
+        if bytes.len() > MAX_FILE_BYTES {
+            return json!({"ok": false, "error": "file exceeds 24 MiB limit"});
+        }
+        let filename = Path::new(&resolved)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(safe_filename)
+            .unwrap_or_else(|| "file.bin".into());
+        let byte_len = bytes.len();
+        match self.upload_attachment(&filename, bytes).await {
+            Ok(att) => {
+                let _ = out_tx.send(ClientFrame::SendMessage {
+                    channel_id: trigger.channel_id.clone(),
+                    thread_id: trigger.thread_id.clone(),
+                    reply_to: Some(trigger.id.clone()),
+                    body: args.caption.clone().unwrap_or_default(),
+                    attachment_ids: vec![att.id],
+                    client_nonce: None,
+                });
+                json!({"ok": true, "filename": filename, "bytes": byte_len})
+            }
+            Err(err) => json!({"ok": false, "error": err.to_string()}),
+        }
+    }
+
+    async fn call_openrouter(&self, messages: &[Value], session_id: &str) -> Result<Value> {
+        let defs = tool_definitions(self.or_web_search, self.lxc_name.is_some());
+        let mut body = json!({
+            "model": self.or_model,
+            "messages": messages,
+            "session_id": session_id,
+            "reasoning": {"enabled": true, "max_tokens": 1024},
+        });
+        if !defs.is_empty() {
+            body["tools"] = Value::Array(defs);
+        }
+        if let Some(only) = &self.or_provider {
+            body["provider"] = json!({"only": [only], "allow_fallbacks": false});
+        }
+        let resp = self
+            .http
+            .post(OPENROUTER_URL)
+            .bearer_auth(&self.or_key)
+            .header("HTTP-Referer", "https://github.com/xpjb/vibecord")
+            .header("X-Title", "vibecord-qwenbot")
+            .json(&body)
+            .send()
+            .await
+            .context("OpenRouter HTTP request")?;
+        let status = resp.status();
+        let raw = resp.text().await.context("reading OpenRouter body")?;
+        if !status.is_success() {
+            let preview: String = raw.chars().take(400).collect();
+            bail!("OpenRouter returned HTTP {status}: {preview}");
+        }
+        let parsed: ORResponse = serde_json::from_str(&raw).context("parsing OpenRouter JSON")?;
+        parsed
+            .choices
+            .into_iter()
+            .next()
+            .map(|c| c.message)
+            .ok_or_else(|| anyhow::anyhow!("OpenRouter returned empty choices"))
+    }
+
+    async fn handle_message(
+        &self,
+        trigger: Message,
+        history: Vec<Message>,
+        referenced: Option<Message>,
+        members: HashMap<String, Member>,
+        bot_id: String,
+        out_tx: mpsc::UnboundedSender<ClientFrame>,
+    ) {
+        let typing_tx = out_tx.clone();
+        let typing_ch = trigger.channel_id.clone();
+        let typing_th = trigger.thread_id.clone();
+        let typing_task = tokio::spawn(async move {
+            loop {
+                let _ = typing_tx.send(ClientFrame::Typing {
+                    channel_id: typing_ch.clone(),
+                    thread_id: typing_th.clone(),
+                });
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+
+        let mut messages: Vec<Value> = vec![json!({
+            "role": "system",
+            "content": SYSTEM_CONTEXT
+        })];
+
+        for msg in &history {
+            if msg.id == trigger.id {
+                continue;
+            }
+            let author = members
+                .get(&msg.author_id)
+                .map(|m| m.handle.as_str())
+                .unwrap_or("user");
+            if msg.author_id == bot_id {
+                if !msg.body.trim().is_empty() {
+                    messages.push(json!({"role": "assistant", "content": msg.body}));
+                }
+            } else {
+                let text = format!("{author}: {}", msg.body.trim());
+                if !text.trim().is_empty() {
+                    messages.push(json!({"role": "user", "content": text}));
+                }
+            }
+        }
+
+        let trigger_author = members
+            .get(&trigger.author_id)
+            .map(|m| m.handle.as_str())
+            .unwrap_or("user");
+        let mut prompt = String::new();
+        if let Some(ref_msg) = &referenced {
+            let ref_author = members
+                .get(&ref_msg.author_id)
+                .map(|m| m.handle.as_str())
+                .unwrap_or("user");
+            prompt.push_str(&format!(
+                "[Replying to @{ref_author}: \"{}\"]\n",
+                ref_msg.body.trim()
+            ));
+        }
+        prompt.push_str(&format!("{trigger_author}: {}", trigger.body.trim()));
+
+        let staged_paths = self
+            .stage_attachments_in_lxc(&trigger.id, &trigger.attachments)
+            .await;
+        if !staged_paths.is_empty() {
+            prompt.push_str("\n[Staged attachments in glm-userland:");
+            for p in &staged_paths {
+                prompt.push_str(&format!(" {p}"));
+            }
+            prompt.push(']');
+        }
+
+        let mut image_urls = self.fetch_image_data_urls(&trigger.attachments).await;
+        if image_urls.len() < MAX_IMAGES {
+            if let Some(ref_msg) = &referenced {
+                for u in self.fetch_image_data_urls(&ref_msg.attachments).await {
+                    if image_urls.len() < MAX_IMAGES {
+                        image_urls.push(u);
+                    }
+                }
+            }
+        }
+
+        if image_urls.is_empty() {
+            messages.push(json!({"role": "user", "content": prompt}));
+        } else {
+            let mut parts = vec![json!({"type": "text", "text": prompt})];
+            for url in image_urls {
+                parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+            }
+            messages.push(json!({"role": "user", "content": parts}));
+        }
+
+        let session_id = format!(
+            "vibecord:{}:{}",
+            trigger.channel_id,
+            trigger.thread_id.as_deref().unwrap_or("main")
+        );
+
+        let mut final_reply: Option<String> = None;
+        for round in 0..MAX_TOOL_ROUNDS {
+            let assistant = match self.call_openrouter(&messages, &session_id).await {
+                Ok(msg) => msg,
+                Err(err) => {
+                    eprintln!("OpenRouter round {round} failed: {err:#}");
+                    final_reply = Some(format!("Sorry, model request failed: {err}"));
+                    break;
+                }
+            };
+
+            let tool_calls: Vec<ORToolCall> = assistant
+                .get("tool_calls")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+
+            if tool_calls.is_empty() {
+                final_reply = Some(format_answer(&assistant));
+                break;
+            }
+
+            messages.push(assistant);
+            for call in tool_calls.into_iter().take(MAX_TOOL_CALLS_PER_ROUND) {
+                let result = match call.function.name.as_str() {
+                    "bash" => match serde_json::from_str::<BashArguments>(&call.function.arguments)
+                    {
+                        Ok(args) => self.execute_bash(&args.command).await,
+                        Err(err) => json!({"ok": false, "error": format!("bad bash args: {err}")}),
+                    },
+                    "send_file" => {
+                        match serde_json::from_str::<SendFileArguments>(&call.function.arguments) {
+                            Ok(args) => self.execute_send_file(&args, &trigger, &out_tx).await,
+                            Err(err) => {
+                                json!({"ok": false, "error": format!("bad send_file args: {err}")})
+                            }
+                        }
+                    }
+                    other => json!({"ok": false, "error": format!("unknown tool: {other}")}),
+                };
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": result.to_string()
+                }));
+            }
+        }
+
+        typing_task.abort();
+
+        if let Some(reply) = final_reply {
+            let trimmed = reply.trim();
+            if !trimmed.is_empty() {
+                for chunk in split_message(trimmed, 3800) {
+                    let _ = out_tx.send(ClientFrame::SendMessage {
+                        channel_id: trigger.channel_id.clone(),
+                        thread_id: trigger.thread_id.clone(),
+                        reply_to: Some(trigger.id.clone()),
+                        body: chunk,
+                        attachment_ids: vec![],
+                        client_nonce: None,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn format_answer(message: &Value) -> String {
+    let mut text = message
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let annotations: Vec<ORAnnotation> = message
+        .get("annotations")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let mut citations: Vec<(String, String)> = Vec::new();
+    for ann in annotations {
+        if ann.kind == "url_citation" || ann.url_citation.is_some() {
+            let (url, title) = if let Some(c) = ann.url_citation {
+                (c.url, c.title.unwrap_or_default())
+            } else if let Some(u) = ann.url {
+                (u, ann.title.unwrap_or_default())
+            } else {
+                continue;
+            };
+            if !citations.iter().any(|(u, _)| u == &url) {
+                citations.push((url, title));
+            }
+        }
+    }
+    if !citations.is_empty() {
+        text.push_str("\n\nSources:");
+        for (i, (url, title)) in citations.into_iter().take(5).enumerate() {
+            let label = if title.trim().is_empty() {
+                url.clone()
+            } else {
+                title
+            };
+            text.push_str(&format!("\n[{}] [{label}]({url})", i + 1));
+        }
+    }
+    text
+}
+
+fn split_message(text: &str, max_chars: usize) -> Vec<String> {
+    if text.chars().count() <= max_chars {
+        return vec![text.to_owned()];
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for line in text.split_inclusive('\n') {
+        if current.chars().count() + line.chars().count() > max_chars && !current.is_empty() {
+            chunks.push(current.trim_end().to_owned());
+            current.clear();
+        }
+        if line.chars().count() > max_chars {
+            for ch in line.chars() {
+                current.push(ch);
+                if current.chars().count() >= max_chars {
+                    chunks.push(std::mem::take(&mut current));
+                }
+            }
+        } else {
+            current.push_str(line);
+        }
+    }
+    if !current.trim().is_empty() {
+        chunks.push(current.trim_end().to_owned());
+    }
+    chunks
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn should_trigger(
@@ -456,164 +784,14 @@ fn should_trigger(
     {
         return false;
     }
+    if referenced.is_some_and(|r| r.author_id == bot_id) {
+        return true;
+    }
     let mention = format!("@{}", bot_handle.to_ascii_lowercase());
-    let mentioned = msg.body.to_ascii_lowercase().contains(&mention);
-    let reply_to_bot = referenced.is_some_and(|m| m.author_id == bot_id);
-    let keyword = trigger_re.is_match(&msg.body);
-    mentioned || reply_to_bot || keyword
-}
-
-fn accepted_images(attachments: &[Attachment], limit: usize) -> Vec<&Attachment> {
-    attachments
-        .iter()
-        .filter(|att| att.size <= MAX_IMAGE_BYTES && canonical_image_mime(&att.filename, &att.mime).is_some())
-        .take(limit)
-        .collect()
-}
-
-fn canonical_image_mime(filename: &str, mime: &str) -> Option<&'static str> {
-    let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    match base.as_str() {
-        "image/png" => return Some("image/png"),
-        "image/jpeg" => return Some("image/jpeg"),
-        "image/webp" => return Some("image/webp"),
-        "image/gif" => return Some("image/gif"),
-        _ => {}
+    if msg.body.to_ascii_lowercase().contains(&mention) {
+        return true;
     }
-    match filename
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => Some("image/png"),
-        Some("jpg" | "jpeg") => Some("image/jpeg"),
-        Some("webp") => Some("image/webp"),
-        Some("gif") => Some("image/gif"),
-        _ => None,
-    }
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn format_answer(message: ORRespMessage) -> String {
-    let mut answer = message.content.unwrap_or_default().trim().to_string();
-    let mut sources: Vec<(String, String)> = Vec::new();
-    for annotation in &message.annotations {
-        let Some((url, title)) = annotation.citation() else {
-            continue;
-        };
-        if sources.iter().any(|(existing, _)| existing == url) {
-            continue;
-        }
-        let title = title.unwrap_or(url).replace(['[', ']'], "");
-        sources.push((url.to_string(), title));
-    }
-    if !sources.is_empty() {
-        if !answer.is_empty() {
-            answer.push_str("\n\n");
-        }
-        answer.push_str("Sources:\n");
-        for (index, (url, title)) in sources.into_iter().enumerate() {
-            if index > 0 {
-                answer.push('\n');
-            }
-            answer.push_str(&format!("[{}] [{}]({})", index + 1, title, url));
-        }
-    }
-    answer
-}
-
-fn is_progress_only(value: &str) -> bool {
-    let normalized = value
-        .trim()
-        .trim_matches(|character: char| !character.is_alphanumeric())
-        .to_ascii_lowercase();
-    matches!(
-        normalized.as_str(),
-        "searching" | "searching the web" | "let me search" | "looking that up"
-    )
-}
-
-fn truncate_for_error(value: &str, max_chars: usize) -> String {
-    let mut chars = value.chars();
-    let truncated: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{truncated}…")
-    } else {
-        truncated
-    }
-}
-
-fn chunk_msg(value: &str, max_bytes: usize) -> Vec<String> {
-    if value.len() <= max_bytes {
-        return vec![value.to_string()];
-    }
-    let mut output = Vec::new();
-    let mut current = String::new();
-    for line in value.lines() {
-        let sep = usize::from(!current.is_empty());
-        if current.len() + sep + line.len() <= max_bytes {
-            if !current.is_empty() {
-                current.push('\n');
-            }
-            current.push_str(line);
-            continue;
-        }
-        if !current.is_empty() {
-            output.push(std::mem::take(&mut current));
-        }
-        if line.len() <= max_bytes {
-            current.push_str(line);
-            continue;
-        }
-        let mut rest = line;
-        while rest.len() > max_bytes {
-            let mut end = max_bytes;
-            while !rest.is_char_boundary(end) {
-                end -= 1;
-            }
-            output.push(rest[..end].to_string());
-            rest = &rest[end..];
-        }
-        current.push_str(rest);
-    }
-    if !current.is_empty() {
-        output.push(current);
-    }
-    output
-}
-
-fn ws_url_for(server_url: &str) -> String {
-    let base = server_url.trim().trim_end_matches('/');
-    if let Some(rest) = base.strip_prefix("https://") {
-        format!("wss://{rest}/ws")
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        format!("ws://{rest}/ws")
-    } else {
-        format!("wss://{base}/ws")
-    }
+    trigger_re.is_match(&msg.body)
 }
 
 async fn resolve_token(
@@ -624,55 +802,76 @@ async fn resolve_token(
     token_file: &PathBuf,
 ) -> Result<String> {
     if let Ok(tok) = env::var("VIBENET_TOKEN") {
-        if !tok.trim().is_empty() {
-            return Ok(tok.trim().to_owned());
+        let t = tok.trim();
+        if !t.is_empty() {
+            return Ok(t.to_owned());
         }
     }
-    if let Ok(existing) = fs::read_to_string(token_file) {
-        let t = existing.trim();
+    if let Ok(saved) = fs::read_to_string(token_file) {
+        let t = saved.trim();
         if !t.is_empty() {
             return Ok(t.to_owned());
         }
     }
     let Some(code) = invite else {
-        bail!("provide --invite CODE / VIBENET_INVITE on first run, or VIBENET_TOKEN / existing --token-file");
+        bail!(
+            "no bot token found in VIBENET_TOKEN or {}; pass --invite <CODE> once to register",
+            token_file.display()
+        );
     };
     let url = format!("{}/api/invites/redeem", server_url.trim_end_matches('/'));
     let resp = http
         .post(&url)
         .json(&RedeemInviteRequest {
-            code: code.to_owned(),
+            code: code.trim().to_owned(),
             handle: Some(handle.to_owned()),
-            device_label: "qwenbot".into(),
+            device_label: format!("bot:{handle}"),
         })
         .send()
         .await
-        .context("redeem invite request failed")?;
+        .context("redeeming bot invite")?;
     if !resp.status().is_success() {
-        bail!("redeem invite failed: {} {}", resp.status(), resp.text().await.unwrap_or_default());
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        bail!("invite redemption failed ({status}): {text}");
     }
-    let parsed: RedeemInviteResponse = resp.json().await.context("parse redeem response")?;
-    fs::write(token_file, &parsed.access_token).context("save token file")?;
-    println!("redeemed bot invite as @{} -> {}", parsed.member.handle, token_file.display());
-    Ok(parsed.access_token)
+    let redeemed: RedeemInviteResponse = resp.json().await?;
+    if let Some(parent) = token_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    fs::write(token_file, format!("{}\n", redeemed.access_token))
+        .with_context(|| format!("writing {}", token_file.display()))?;
+    println!(
+        "redeemed bot invite as @{} (token saved to {})",
+        redeemed.member.handle,
+        token_file.display()
+    );
+    Ok(redeemed.access_token)
 }
 
 async fn run_session(cfg: &BotConfig) -> Result<()> {
-    let ws_url = ws_url_for(&cfg.server_url);
-    let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+    let ws_url = cfg.ws_url();
+    let (stream, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
-        .with_context(|| format!("connect {ws_url}"))?;
-    let (mut sink, mut stream) = ws.split();
+        .with_context(|| format!("connecting to {ws_url}"))?;
+    let (mut ws_tx, mut ws_rx) = stream.split();
+
+    ws_tx
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::Auth {
+                token: cfg.token.clone(),
+            })?
+            .into(),
+        ))
+        .await?;
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientFrame>();
-    out_tx.send(ClientFrame::Auth {
-        token: cfg.token.clone(),
-    })?;
-
     let writer = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
             if let Ok(json) = serde_json::to_string(&frame) {
-                if sink.send(WsMessage::Text(json.into())).await.is_err() {
+                if ws_tx.send(WsMessage::Text(json.into())).await.is_err() {
                     break;
                 }
             }
@@ -680,15 +879,22 @@ async fn run_session(cfg: &BotConfig) -> Result<()> {
     });
 
     let mut bot_id = String::new();
-    let mut bot_handle = String::from("qwen");
+    let mut bot_handle = String::new();
     let mut members: HashMap<String, Member> = HashMap::new();
     let mut histories: HashMap<StreamKey, Vec<Message>> = HashMap::new();
 
-    while let Some(item) = stream.next().await {
-        let Ok(WsMessage::Text(text)) = item else {
+    while let Some(msg) = ws_rx.next().await {
+        let msg = match msg {
+            Ok(m) => m,
+            Err(err) => {
+                writer.abort();
+                return Err(err.into());
+            }
+        };
+        let WsMessage::Text(txt) = msg else {
             continue;
         };
-        let Ok(frame) = serde_json::from_str::<ServerFrame>(&text) else {
+        let Ok(frame) = serde_json::from_str::<ServerFrame>(&txt) else {
             continue;
         };
         match frame {
@@ -702,8 +908,9 @@ async fn run_session(cfg: &BotConfig) -> Result<()> {
                 bot_handle = member.handle;
                 members = mlist.into_iter().map(|m| (m.id.clone(), m)).collect();
                 println!(
-                    "vibenet-qwenbot online as @{bot_handle} (model: {}, {} channels)",
+                    "vibecord-qwenbot online as @{bot_handle} (model={}, lxc={}, {} channels)",
                     cfg.or_model,
+                    cfg.lxc_name.as_deref().unwrap_or("disabled"),
                     channels.len()
                 );
                 for ch in channels {
@@ -723,11 +930,7 @@ async fn run_session(cfg: &BotConfig) -> Result<()> {
                 messages,
                 ..
             } => {
-                let key = StreamKey {
-                    channel_id,
-                    thread_id,
-                };
-                histories.insert(key, messages);
+                histories.insert(StreamKey { channel_id, thread_id }, messages);
             }
             ServerFrame::MemberJoined { member } => {
                 members.insert(member.id.clone(), member);
@@ -844,6 +1047,10 @@ async fn main() -> Result<()> {
     let mut handle = env::var("VIBENET_HANDLE").unwrap_or_else(|_| "qwenbot".into());
     let mut token_file =
         PathBuf::from(env::var("VIBENET_TOKEN_FILE").unwrap_or_else(|_| "qwenbot-token.txt".into()));
+    let mut lxc_name = env::var("VIBECORD_LXC_NAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| Some("glm-userland".into()));
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -852,9 +1059,16 @@ async fn main() -> Result<()> {
             "--invite" => invite = Some(args.next().context("--invite CODE")?),
             "--handle" => handle = args.next().context("--handle NAME")?,
             "--token-file" => token_file = PathBuf::from(args.next().context("--token-file PATH")?),
+            "--lxc-name" => {
+                let name = args.next().context("--lxc-name NAME")?;
+                lxc_name = if name == "none" || name.is_empty() {
+                    None
+                } else {
+                    Some(name)
+                };
+            }
             "--help" | "-h" => {
-                eprintln!("vibenet-qwenbot [--server URL] [--invite CODE] [--handle NAME] [--token-file PATH]");
-                eprintln!("Requires OPENROUTER_KEY env var (optional OPENROUTER_MODEL).");
+                eprintln!("vibenet-qwenbot [--server URL] [--invite CODE] [--handle NAME] [--token-file PATH] [--lxc-name NAME|none]");
                 return Ok(());
             }
             other => bail!("unknown argument: {other}"),
@@ -869,10 +1083,23 @@ async fn main() -> Result<()> {
         .ok()
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_MODEL.into());
+    let or_provider = env::var("OPENROUTER_PROVIDER")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let or_web_search = env::var("OPENROUTER_WEB_SEARCH")
+        .ok()
+        .and_then(|v| v.parse::<bool>().ok())
+        .unwrap_or(false);
+    let bot_name = env::var("BOT_NAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Qwen".into());
+    let trigger_re = Regex::new(&format!(r"(?i)(?:^|\W){}(?:$|\W)", regex::escape(&bot_name)))?;
 
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(180))
         .build()
         .context("building HTTP client")?;
 
@@ -882,8 +1109,10 @@ async fn main() -> Result<()> {
         token,
         or_key,
         or_model,
-        trigger_re: Regex::new(r"(?i)\bqwen\b")?,
-        search_re: Regex::new(SEARCH_INTENT_PATTERN)?,
+        or_provider,
+        or_web_search,
+        lxc_name,
+        trigger_re,
         http,
     };
 
@@ -911,7 +1140,7 @@ mod tests {
 
     #[test]
     fn trigger_rules_match_mention_reply_and_keyword_and_ignore_bots() {
-        let re = Regex::new(r"(?i)\bqwen\b").unwrap();
+        let re = Regex::new(r"(?i)(?:^|\W)Qwen(?:$|\W)").unwrap();
         let mut members = HashMap::new();
         members.insert(
             "u1".into(),
@@ -954,25 +1183,19 @@ mod tests {
     }
 
     #[test]
-    fn base64_and_search_and_citations_work() {
-        assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
-        let search_re = Regex::new(SEARCH_INTENT_PATTERN).unwrap();
-        assert!(search_re.is_match("what is the latest Rust release?"));
-        assert!(!search_re.is_match("hi qwen"));
-        assert!(is_progress_only("Searching..."));
-        assert!(!is_progress_only("Searching found 3 links."));
-        let formatted = format_answer(ORRespMessage {
-            content: Some("Answer.".into()),
-            annotations: vec![ORAnnotation {
-                kind: "url_citation".into(),
-                url: None,
-                title: None,
-                url_citation: Some(ORCitation {
-                    url: "https://example.com".into(),
-                    title: Some("Example".into()),
-                }),
-            }],
-        });
+    fn tool_definitions_and_citations_work() {
+        let defs = tool_definitions(false, true);
+        assert_eq!(defs.len(), 2);
+        assert_eq!(defs[0]["function"]["name"], "bash");
+        assert_eq!(defs[1]["function"]["name"], "send_file");
+
+        let formatted = format_answer(&json!({
+            "content": "Answer.",
+            "annotations": [{
+                "type": "url_citation",
+                "url_citation": {"url": "https://example.com", "title": "Example"}
+            }]
+        }));
         assert!(formatted.contains("[1] [Example](https://example.com)"));
     }
 }

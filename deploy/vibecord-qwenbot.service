@@ -1,0 +1,21 @@
+[Unit]
+Description=Vibecord Qwenbot (shared glm-userland LXC container on Vibe)
+Wants=network-online.target
+Requires=lxc@glm-userland.service
+After=network-online.target lxc@glm-userland.service
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/glmbot/qwen.env
+ExecStart=/usr/local/bin/vibecord-qwenbot \
+  --server https://pburke.dev/vibecord \
+  --token-file /etc/vibecord/qwenbot-token.txt \
+  --handle qwenbot \
+  --lxc-name glm-userland
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
