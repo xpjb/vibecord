@@ -489,7 +489,7 @@ impl Renderer {
             chain: if bold { self.ui_bold } else { self.ui_regular },
             wrap_em: None,
             align: Align::Left,
-            line_spacing: 1.2,
+            line_spacing: 1.0,
         };
         let Some(block) = self.text.shape_transient(text, &style) else {
             return 0.0;
@@ -498,6 +498,51 @@ impl Renderer {
         layer.draws.push(Draw {
             block,
             at,
+            size,
+            color,
+            clip: Some(clip),
+            paint: None,
+        });
+        w
+    }
+
+    /// Optically centers single-line text vertically inside `rect` using its cap-height baseline
+    /// (matching Tau's `rect.y + rect.height / 2 - (baseline - 0.36) * size`).
+    pub fn centered_label(
+        &mut self,
+        layer: &mut Layer,
+        text: &str,
+        rect: Rect,
+        size: f32,
+        color: Color,
+        bold: bool,
+        center_x: bool,
+        clip: Rect,
+    ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let style = Style {
+            chain: if bold { self.ui_bold } else { self.ui_regular },
+            wrap_em: None,
+            align: Align::Left,
+            line_spacing: 1.0,
+        };
+        let Some(block) = self.text.shape_transient(text, &style) else {
+            return 0.0;
+        };
+        let m = self.text.measure(block);
+        let w = m.width_em() * size;
+        let baseline = m.line(0).map_or(m.height_em() * 0.78, |l| l.baseline_em);
+        let x = if center_x {
+            rect.x + (rect.width - w) * 0.5
+        } else {
+            rect.x
+        };
+        let y = rect.y + rect.height * 0.5 - (baseline - 0.36) * size;
+        layer.draws.push(Draw {
+            block,
+            at: Vec2::new(x, y),
             size,
             color,
             clip: Some(clip),
@@ -543,19 +588,37 @@ impl Renderer {
 
     pub fn measure_text(&mut self, text: &str, size: f32, bold: bool) -> Vec2 {
         if text.is_empty() {
-            return Vec2::new(0.0, size * 1.2);
+            return Vec2::new(0.0, size * 1.15);
         }
         let style = Style {
             chain: if bold { self.ui_bold } else { self.ui_regular },
             wrap_em: None,
             align: Align::Left,
-            line_spacing: 1.2,
+            line_spacing: 1.0,
         };
         let Some(block) = self.text.shape_transient(text, &style) else {
-            return Vec2::new(0.0, size * 1.2);
+            return Vec2::new(0.0, size * 1.15);
         };
         let m = self.text.measure(block).size_em();
         Vec2::new(m.x * size, m.y * size)
+    }
+
+    pub fn baseline_y(&mut self, text: &str, rect: Rect, size: f32, bold: bool) -> f32 {
+        let style = Style {
+            chain: if bold { self.ui_bold } else { self.ui_regular },
+            wrap_em: None,
+            align: Align::Left,
+            line_spacing: 1.0,
+        };
+        let baseline = self
+            .text
+            .shape_transient(if text.is_empty() { "Ag" } else { text }, &style)
+            .map(|b| {
+                let m = self.text.measure(b);
+                m.line(0).map_or(m.height_em() * 0.78, |l| l.baseline_em)
+            })
+            .unwrap_or(0.8);
+        rect.y + rect.height * 0.5 - (baseline - 0.36) * size
     }
 
     pub fn markdown_height(

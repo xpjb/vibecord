@@ -177,7 +177,15 @@ pub struct ErrorResponse {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub server_name: String,
+    pub public_url: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AdminStatus {
+    #[serde(default)]
+    pub server_name: String,
     pub public_url: String,
     pub online_members: usize,
     pub total_members: usize,
@@ -315,6 +323,8 @@ pub enum ClientFrame {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
     Hello {
+        #[serde(default)]
+        server_name: String,
         member: Member,
         device_id: String,
         channels: Vec<Channel>,

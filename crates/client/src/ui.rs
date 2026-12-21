@@ -15,6 +15,7 @@ pub enum Hit {
     NewThread,
     BackToForum,
     PairDevice,
+    OpenReleases,
     MessageBubble(String),
     ReplyMessage(String),
     EditMessage(String),

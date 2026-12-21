@@ -6,6 +6,8 @@ use vibenet_server::{ServerConfig, default_ice_servers};
 async fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+    let mut server_name =
+        env::var("VIBENET_SERVER_NAME").unwrap_or_else(|_| "Vibenet".into());
     let mut public_listen: SocketAddr = env::var("VIBENET_PUBLIC_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()
@@ -21,6 +23,8 @@ async fn main() {
         PathBuf::from(env::var("VIBENET_WEB_DIR").unwrap_or_else(|_| "web-dist".into()));
     let mut fonts_dir =
         PathBuf::from(env::var("VIBENET_FONTS_DIR").unwrap_or_else(|_| "assets/fonts".into()));
+    let mut releases_dir =
+        PathBuf::from(env::var("VIBENET_RELEASES_DIR").unwrap_or_else(|_| "releases".into()));
     let mut turn_url = env::var("VIBENET_TURN_URL").ok();
     let mut turn_user = env::var("VIBENET_TURN_USER").ok();
     let mut turn_pass = env::var("VIBENET_TURN_PASS").ok();
@@ -28,6 +32,7 @@ async fn main() {
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--server-name" => server_name = args.next().expect("value for --server-name"),
             "--public-listen" => {
                 public_listen = args
                     .next()
@@ -48,12 +53,15 @@ async fn main() {
             "--fonts-dir" => {
                 fonts_dir = PathBuf::from(args.next().expect("value for --fonts-dir"));
             }
+            "--releases-dir" => {
+                releases_dir = PathBuf::from(args.next().expect("value for --releases-dir"));
+            }
             "--turn-url" => turn_url = Some(args.next().expect("value for --turn-url")),
             "--turn-user" => turn_user = Some(args.next().expect("value for --turn-user")),
             "--turn-pass" => turn_pass = Some(args.next().expect("value for --turn-pass")),
             "--help" | "-h" => {
                 eprintln!(
-                    "vibenetd [--public-listen ADDR] [--admin-listen ADDR] [--public-url URL] [--data-dir DIR] [--web-dir DIR] [--fonts-dir DIR] [--turn-url URL --turn-user USER --turn-pass PASS]"
+                    "vibenetd [--server-name NAME] [--public-listen ADDR] [--admin-listen ADDR] [--public-url URL] [--data-dir DIR] [--web-dir DIR] [--fonts-dir DIR] [--releases-dir DIR] [--turn-url URL --turn-user USER --turn-pass PASS]"
                 );
                 return;
             }
@@ -74,12 +82,14 @@ async fn main() {
     }
 
     let config = ServerConfig {
+        server_name,
         public_listen,
         admin_listen,
         public_url,
         data_dir,
         web_dir,
         fonts_dir,
+        releases_dir,
         ice_servers,
     };
 

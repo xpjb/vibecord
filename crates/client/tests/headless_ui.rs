@@ -162,6 +162,7 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
     ];
 
     app.app.inject_demo_state(
+        "Leeknet",
         me,
         peer,
         bot,

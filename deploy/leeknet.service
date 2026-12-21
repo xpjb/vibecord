@@ -1,0 +1,23 @@
+[Unit]
+Description=Leeknet (Vibenet single-node chat server)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/leeknet
+ExecStart=/opt/leeknet/vibenetd \
+  --server-name Leeknet \
+  --public-listen 127.0.0.1:3075 \
+  --admin-listen 100.81.137.14:3076 \
+  --public-url https://pburke.dev/leeknet \
+  --data-dir /opt/leeknet/data \
+  --web-dir /opt/leeknet/web-dist \
+  --fonts-dir /opt/leeknet/fonts \
+  --releases-dir /opt/leeknet/releases
+Restart=always
+RestartSec=2
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

@@ -77,6 +77,7 @@ pub struct VibenetApp {
     local_actions: Arc<Mutex<Vec<LocalAction>>>,
     voice: VoiceBridge,
     store: ClientStore,
+    server_name: String,
     connected: bool,
     status_line: String,
     self_member: Option<Member>,
@@ -133,6 +134,7 @@ impl VibenetApp {
             local_actions: Arc::new(Mutex::new(Vec::new())),
             voice: VoiceBridge::default(),
             store,
+            server_name: "Vibenet".into(),
             connected: false,
             status_line: "Disconnected".into(),
             self_member: None,
@@ -199,6 +201,7 @@ impl VibenetApp {
 
     pub fn inject_demo_state(
         &mut self,
+        server_name: &str,
         me: Member,
         peer: Member,
         bot: Member,
@@ -208,6 +211,7 @@ impl VibenetApp {
         voice_participants: Vec<VoiceParticipant>,
     ) {
         self.modal = None;
+        self.server_name = server_name.into();
         self.connected = true;
         self.status_line = "Connected".into();
         self.self_member = Some(me.clone());
@@ -604,6 +608,7 @@ impl VibenetApp {
     fn handle_server_frame(&mut self, frame: ServerFrame) {
         match frame {
             ServerFrame::Hello {
+                server_name,
                 member,
                 device_id,
                 channels,
@@ -613,6 +618,15 @@ impl VibenetApp {
                 ice_servers,
             } => {
                 self.connected = true;
+                if !server_name.trim().is_empty() {
+                    self.server_name = server_name.clone();
+                    if let Some(prof) = self.store.profiles.get_mut(self.store.active) {
+                        if prof.name != server_name {
+                            prof.name = server_name;
+                            self.store.save();
+                        }
+                    }
+                }
                 self.status_line = format!("Connected as {}", member.handle);
                 self.self_member = Some(member);
                 self.self_device_id = Some(device_id.clone());
@@ -1036,6 +1050,15 @@ impl VibenetApp {
                     });
                 }
             }
+            Hit::OpenReleases => {
+                if let Some(profile) = self.store.active_profile() {
+                    let url = format!("{}/releases", profile.url.trim_end_matches('/'));
+                    open_url(&url);
+                } else if let Some(origin) = initial_web_origin() {
+                    let url = format!("{}/releases", origin.trim_end_matches('/'));
+                    open_url(&url);
+                }
+            }
             Hit::MessageBubble(msg_id) => {
                 if let Some(url) = self.renderer.hit_markdown_link(&msg_id, self.cursor) {
                     open_url(&url);
@@ -1167,30 +1190,56 @@ impl VibenetApp {
         primary: bool,
         clip: Rect,
     ) {
+        self.paint_button_styled(layer, hit, rect, label, size, true, primary, clip);
+    }
+
+    fn paint_button_styled(
+        &mut self,
+        layer: &mut Layer,
+        hit: Hit,
+        rect: Rect,
+        label: &str,
+        size: f32,
+        enabled: bool,
+        primary: bool,
+        clip: Rect,
+    ) {
         let s = (size / 13.0).max(0.8);
-        let bg = if self.controls.is_pressed(&hit) {
-            if primary { 0x1a4d6e } else { 0x222c3c }
-        } else if self.controls.is_hovered(&hit) {
-            if primary { 0x2c7cab } else { 0x283447 }
+        let (bg, ink) = if !enabled {
+            (0x1b2330, 0x5c6b80)
         } else if primary {
-            0x22638a
+            let b = if self.controls.is_pressed(&hit) {
+                0x4bbce8
+            } else if self.controls.is_hovered(&hit) {
+                0x80ddff
+            } else {
+                0x67d4ff
+            };
+            (b, 0x042636)
         } else {
-            0x1d2533
+            let b = if self.controls.is_pressed(&hit) {
+                0x171f2b
+            } else if self.controls.is_hovered(&hit) {
+                0x263347
+            } else {
+                0x1d2635
+            };
+            (b, 0xe5effa)
         };
-        layer.rounded(rect, [6.0 * s; 4], color(bg), clip);
-        let m = self.renderer.measure_text(label, size, primary);
-        let tx = rect.x + (rect.width - m.x) * 0.5;
-        let ty = rect.y + (rect.height - m.y) * 0.5;
-        self.renderer.label(
+        layer.rounded(rect, [7.0 * s; 4], color(bg), clip);
+        self.renderer.centered_label(
             layer,
             label,
-            Vec2::new(tx, ty),
+            rect,
             size,
-            color(0xeaf1fa),
+            color(ink),
             primary,
+            true,
             intersect(rect, clip),
         );
-        self.hit_rects.push((hit, intersect(rect, clip)));
+        if enabled {
+            self.hit_rects.push((hit, intersect(rect, clip)));
+        }
     }
 
     fn paint_field(
@@ -1207,56 +1256,54 @@ impl VibenetApp {
         let s = (size / 13.5).max(0.8);
         layer.rounded(
             rect,
-            [6.0 * s; 4],
-            color(if focused { 0x2c78a8 } else { 0x293345 }),
+            [8.0 * s; 4],
+            color(if focused { 0x4ca6d6 } else { 0x293446 }),
             clip,
         );
-        let inner = Rect::new(rect.x + 1.5, rect.y + 1.5, rect.width - 3.0, rect.height - 3.0);
-        layer.rounded(inner, [5.0 * s; 4], color(0x0f131a), clip);
-        let pad = 10.0 * s;
-        let text_clip = intersect(
-            Rect::new(
-                inner.x + pad,
-                inner.y + 4.0,
-                inner.width - pad * 2.0,
-                inner.height - 8.0,
-            ),
-            clip,
+        let inner = Rect::new(rect.x + 1.0, rect.y + 1.0, rect.width - 2.0, rect.height - 2.0);
+        layer.rounded(inner, [7.0 * s; 4], color(0x0e131b), clip);
+        let pad = 12.0 * s;
+        let text_rect = Rect::new(
+            inner.x + pad,
+            inner.y,
+            (inner.width - pad * 2.0).max(16.0),
+            inner.height,
         );
+        let text_clip = intersect(text_rect, clip);
         let display = if value.is_empty() { placeholder } else { value };
-        let fg = if value.is_empty() { 0x627084 } else { 0xe5edf7 };
-        let text_y = inner.y
-            + if inner.height > size * 2.6 {
-                pad * 0.7
-            } else {
-                (inner.height - size * 1.2) * 0.5
-            };
-        if inner.height > size * 2.6 {
+        let fg = if value.is_empty() { 0x627288 } else { 0xe6eef8 };
+        let multiline = value.contains('\n') || inner.height > size * 3.1;
+        if multiline {
             self.renderer.wrapped_text(
                 layer,
                 display,
-                Vec2::new(inner.x + pad, text_y),
-                (inner.width - pad * 2.0).max(20.0),
+                Vec2::new(text_rect.x, inner.y + 9.0 * s),
+                text_rect.width,
                 size,
                 color(fg),
                 false,
-                text_clip,
+                intersect(
+                    Rect::new(text_rect.x, inner.y + 4.0, text_rect.width, inner.height - 8.0),
+                    clip,
+                ),
             );
         } else {
-            let w = self.renderer.label(
+            let w = self.renderer.centered_label(
                 layer,
                 display,
-                Vec2::new(inner.x + pad, text_y),
+                text_rect,
                 size,
                 color(fg),
+                false,
                 false,
                 text_clip,
             );
             if focused {
-                let cx = inner.x + pad + if value.is_empty() { 0.0 } else { w } + 1.0;
+                let cx = text_rect.x + if value.is_empty() { 0.0 } else { w } + 1.5;
+                let caret_h = size * 1.15;
                 layer.rect(
-                    Rect::new(cx, text_y, 1.5 * s, size * 1.15),
-                    color(0x5ec2f5),
+                    Rect::new(cx, inner.y + (inner.height - caret_h) * 0.5, 1.5 * s, caret_h),
+                    color(0x67d4ff),
                     text_clip,
                 );
             }
@@ -1509,7 +1556,12 @@ impl ChadApp for VibenetApp {
         let typing_h = if active_typers.is_empty() { 0.0 } else { 18.0 * scale };
         let has_stream = self.active_stream_key().is_some();
         let composer_h = if has_stream {
-            (42.0 + lines * 18.0) * scale + pending_h + banner_h + typing_h
+            let field_h = if lines <= 1.0 {
+                38.0 * scale
+            } else {
+                (20.0 + lines * 18.0) * scale
+            };
+            field_h + 22.0 * scale + pending_h + banner_h + typing_h
         } else {
             0.0
         };
@@ -1548,16 +1600,13 @@ impl ChadApp for VibenetApp {
                     .unwrap_or('V')
                     .to_ascii_uppercase()
                     .to_string();
-                let m = self.renderer.measure_text(&glyph, 16.0 * s, true);
-                self.renderer.label(
+                self.renderer.centered_label(
                     &mut layer,
                     &glyph,
-                    Vec2::new(
-                        rect.x + (rect.width - m.x) * 0.5,
-                        rect.y + (rect.height - m.y) * 0.5,
-                    ),
+                    rect,
                     16.0 * s,
                     color(0xf0f5fc),
+                    true,
                     true,
                     layout.rail,
                 );
@@ -1647,25 +1696,29 @@ impl ChadApp for VibenetApp {
             (Some(ch), Some(th)) => format!("forum/{}  /  {}", ch.name, th.title),
             (Some(ch), None) if ch.kind == ChannelKind::Forum => format!("forum/{}", ch.name),
             (Some(ch), None) => format!("#{}", ch.name),
-            _ => "Vibenet".into(),
+            _ => self.server_name.clone(),
         };
-        let title_w = self.renderer.label(
+        let title_rect = Rect::new(hx, layout.header.y, (layout.header.width - 240.0 * s).max(80.0), layout.header.height);
+        let title_w = self.renderer.centered_label(
             &mut layer,
             &header_title,
-            Vec2::new(hx, layout.header.y + 14.0 * s),
+            title_rect,
             15.5 * s,
-            color(0xeaf1fa),
+            color(0xeef4fc),
             true,
+            false,
             layout.header,
         );
         if let Some(ch) = &active_ch {
             if active_th.is_none() && !ch.topic.is_empty() {
-                self.renderer.label(
+                let topic_rect = Rect::new(hx + title_w + 14.0 * s, layout.header.y, (layout.header.width - title_w - 260.0 * s).max(40.0), layout.header.height);
+                self.renderer.centered_label(
                     &mut layer,
                     &ch.topic,
-                    Vec2::new(hx + title_w + 14.0 * s, layout.header.y + 16.0 * s),
+                    topic_rect,
                     12.5 * s,
                     color(0x7c8aa0),
+                    false,
                     false,
                     layout.header,
                 );
@@ -1682,20 +1735,22 @@ impl ChadApp for VibenetApp {
         } else {
             "offline"
         };
-        let sm = self.renderer.measure_text(status_label, 12.0 * s, false);
-        rx -= sm.x + 22.0 * s;
+        let sm = self.renderer.measure_text(status_label, 12.5 * s, false);
+        rx -= sm.x + 20.0 * s;
+        let dot_sz = 8.0 * s;
         layer.rounded(
-            Rect::new(rx, layout.header.y + 18.0 * s, 9.0 * s, 9.0 * s),
-            [4.5 * s; 4],
+            Rect::new(rx, layout.header.y + (layout.header.height - dot_sz) * 0.5, dot_sz, dot_sz),
+            [dot_sz * 0.5; 4],
             color(pill_color),
             layout.header,
         );
-        self.renderer.label(
+        self.renderer.centered_label(
             &mut layer,
             status_label,
-            Vec2::new(rx + 14.0 * s, layout.header.y + 15.5 * s),
-            12.0 * s,
-            color(0x9fb0c7),
+            Rect::new(rx + 13.0 * s, layout.header.y, sm.x + 6.0 * s, layout.header.height),
+            12.5 * s,
+            color(0xa5b6cc),
+            false,
             false,
             layout.header,
         );
@@ -1705,9 +1760,10 @@ impl ChadApp for VibenetApp {
             .is_some_and(|c| c.kind == ChannelKind::Forum)
             && active_th.is_none()
         {
-            let btn_w = 108.0 * s;
-            rx -= btn_w + 12.0 * s;
-            let btn = Rect::new(rx, layout.header.y + 9.0 * s, btn_w, 30.0 * s);
+            let btn_w = 112.0 * s;
+            let btn_h = 30.0 * s;
+            rx -= btn_w + 14.0 * s;
+            let btn = Rect::new(rx, layout.header.y + (layout.header.height - btn_h) * 0.5, btn_w, btn_h);
             self.paint_button(
                 &mut layer,
                 Hit::NewThread,
@@ -1827,7 +1883,7 @@ impl ChadApp for VibenetApp {
             let by_id: HashMap<&str, &Message> =
                 messages.iter().map(|m| (m.id.as_str(), m)).collect();
 
-            let mut layouts: Vec<(f32, bool, bool, bool, bool)> = Vec::with_capacity(messages.len());
+            let mut layouts: Vec<(f32, f32, bool, bool, bool, bool)> = Vec::with_capacity(messages.len());
             let mut total_h = pad_y * 2.0;
             for (idx, msg) in messages.iter().enumerate() {
                 let has_reply = msg.reply_to.is_some();
@@ -1841,7 +1897,29 @@ impl ChadApp for VibenetApp {
                     .get(&msg.author_id)
                     .is_some_and(|m| m.kind == MemberKind::Bot);
 
-                let inner_w = max_bubble_w - 28.0 * s;
+                // Shrink-wrap short single-paragraph bubbles while expanding structured Markdown cleanly.
+                let structured = msg.body.contains('\n')
+                    || msg.body.contains("```")
+                    || msg.body.contains("| ")
+                    || !msg.attachments.is_empty();
+                let bubble_w = if structured {
+                    max_bubble_w
+                } else {
+                    let author_w = self
+                        .members
+                        .get(&msg.author_id)
+                        .map(|m| self.renderer.measure_text(&m.handle, 12.5 * s, true).x)
+                        .unwrap_or(60.0 * s)
+                        + if is_bot { 46.0 * s } else { 0.0 }
+                        + 96.0 * s;
+                    let body_w = self.renderer.measure_text(&msg.body, font_px, false).x + 8.0 * s;
+                    let reply_w = if has_reply { 300.0 * s } else { 0.0 };
+                    let react_w = msg.reactions.len() as f32 * 56.0 * s;
+                    (author_w.max(body_w).max(reply_w).max(react_w) + 28.0 * s)
+                        .clamp(190.0 * s, max_bubble_w)
+                };
+
+                let inner_w = bubble_w - 28.0 * s;
                 let reply_h = if has_reply { 22.0 * s } else { 0.0 };
                 let head_h = if grouped { 0.0 } else { 22.0 * s };
                 let md_h = if msg.body.trim().is_empty() {
@@ -1867,12 +1945,12 @@ impl ChadApp for VibenetApp {
                 let react_h = if msg.reactions.is_empty() {
                     0.0
                 } else {
-                    26.0 * s
+                    28.0 * s
                 };
-                let bubble_h = reply_h + head_h + md_h + att_h + react_h + 18.0 * s;
-                let gap = if grouped { 4.0 * s } else { 11.0 * s };
+                let bubble_h = reply_h + head_h + md_h + att_h + react_h + 20.0 * s;
+                let gap = if grouped { 4.0 * s } else { 12.0 * s };
                 total_h += bubble_h + gap;
-                layouts.push((bubble_h, grouped, is_self, is_bot, has_reply));
+                layouts.push((bubble_w, bubble_h, grouped, is_self, is_bot, has_reply));
             }
 
             let max_scroll = (total_h - body.height).max(0.0);
@@ -1881,29 +1959,31 @@ impl ChadApp for VibenetApp {
             } else {
                 self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
             }
+            let bottom_anchor = (body.height - total_h).max(0.0);
 
             if messages.is_empty() {
-                self.renderer.label(
+                self.renderer.centered_label(
                     &mut layer,
                     "No messages yet. Say hello below.",
-                    Vec2::new(body.x + pad_x, body.y + pad_y),
+                    body,
                     14.0 * s,
                     color(0x7c8aa0),
                     false,
+                    true,
                     body,
                 );
             } else {
-                let mut y = body.y + pad_y - self.scroll_y;
-                for (msg, (bubble_h, grouped, is_self, is_bot, has_reply)) in
+                let mut y = body.y + bottom_anchor + pad_y - self.scroll_y;
+                for (msg, (bubble_w, bubble_h, grouped, is_self, is_bot, has_reply)) in
                     messages.iter().zip(layouts)
                 {
-                    let gap = if grouped { 4.0 * s } else { 11.0 * s };
+                    let gap = if grouped { 4.0 * s } else { 12.0 * s };
                     let bx = if is_self {
-                        body.x + body.width - pad_x - avatar_d - avatar_gap - max_bubble_w
+                        body.x + body.width - pad_x - avatar_d - avatar_gap - bubble_w
                     } else {
                         body.x + pad_x + avatar_d + avatar_gap
                     };
-                    let rect = Rect::new(bx, y, max_bubble_w, bubble_h);
+                    let rect = Rect::new(bx, y, bubble_w, bubble_h);
 
                     if rect.y + rect.height >= body.y && rect.y <= body.y + body.height {
                         let author_name = self
@@ -1932,16 +2012,13 @@ impl ChadApp for VibenetApp {
                                 .unwrap_or('?')
                                 .to_ascii_uppercase()
                                 .to_string();
-                            let im = self.renderer.measure_text(&init, 13.5 * s, true);
-                            self.renderer.label(
+                            self.renderer.centered_label(
                                 &mut layer,
                                 &init,
-                                Vec2::new(
-                                    av_rect.x + (av_rect.width - im.x) * 0.5,
-                                    av_rect.y + (av_rect.height - im.y) * 0.5,
-                                ),
+                                av_rect,
                                 13.5 * s,
                                 color(0xf5f8fd),
+                                true,
                                 true,
                                 body,
                             );
@@ -1980,7 +2057,7 @@ impl ChadApp for VibenetApp {
 
                         let ix = rect.x + 14.0 * s;
                         let iw = rect.width - 28.0 * s;
-                        let mut cy = rect.y + 9.0 * s;
+                        let mut cy = rect.y + 10.0 * s;
 
                         // Reply quote strip
                         if has_reply {
@@ -2001,25 +2078,28 @@ impl ChadApp for VibenetApp {
                                     format!("@{who}: {snip}{dots}")
                                 })
                                 .unwrap_or_else(|| "Replying to earlier message".into());
+                            let qrow = Rect::new(ix, cy, iw, 18.0 * s);
                             layer.rounded(
-                                Rect::new(ix, cy, 3.0 * s, 16.0 * s),
+                                Rect::new(ix, qrow.y + 2.0 * s, 3.0 * s, 14.0 * s),
                                 [1.5 * s; 4],
-                                color(0x5ec2f5),
+                                color(0x67d4ff),
                                 body,
                             );
-                            self.renderer.label(
+                            self.renderer.centered_label(
                                 &mut layer,
                                 &quote_text,
-                                Vec2::new(ix + 8.0 * s, cy + 1.0 * s),
+                                Rect::new(ix + 8.0 * s, qrow.y, iw - 8.0 * s, qrow.height),
                                 11.5 * s,
                                 color(0x90a8c4),
                                 false,
-                                intersect(Rect::new(ix, cy, iw, 18.0 * s), body),
+                                false,
+                                intersect(qrow, body),
                             );
                             cy += 22.0 * s;
                         }
 
                         if !grouped {
+                            let hrow = Rect::new(ix, cy, iw, 18.0 * s);
                             let name_color = if is_self {
                                 0x8fd4f8
                             } else if is_bot {
@@ -2027,25 +2107,33 @@ impl ChadApp for VibenetApp {
                             } else {
                                 0xdfe9f5
                             };
-                            let nw = self.renderer.label(
+                            let nw = self.renderer.centered_label(
                                 &mut layer,
                                 &author_name,
-                                Vec2::new(ix, cy),
+                                hrow,
                                 12.5 * s,
                                 color(name_color),
                                 true,
+                                false,
                                 body,
                             );
                             let mut mx = ix + nw + 8.0 * s;
                             if is_bot {
-                                let pill = Rect::new(mx, cy - 1.0 * s, 32.0 * s, 16.0 * s);
+                                let pill_h = 16.0 * s;
+                                let pill = Rect::new(
+                                    mx,
+                                    hrow.y + (hrow.height - pill_h) * 0.5,
+                                    32.0 * s,
+                                    pill_h,
+                                );
                                 layer.rounded(pill, [4.0 * s; 4], color(0x52429c), body);
-                                self.renderer.label(
+                                self.renderer.centered_label(
                                     &mut layer,
                                     "BOT",
-                                    Vec2::new(pill.x + 5.0 * s, pill.y + 2.0 * s),
-                                    10.0 * s,
+                                    pill,
+                                    9.5 * s,
                                     color(0xf0ebff),
+                                    true,
                                     true,
                                     body,
                                 );
@@ -2056,12 +2144,13 @@ impl ChadApp for VibenetApp {
                             } else {
                                 fmt_ts(msg.created_at)
                             };
-                            self.renderer.label(
+                            self.renderer.centered_label(
                                 &mut layer,
                                 &ts,
-                                Vec2::new(mx, cy + 1.0 * s),
+                                Rect::new(mx, hrow.y, (iw - (mx - ix)).max(20.0), hrow.height),
                                 11.0 * s,
                                 color(0x7c8fa6),
+                                false,
                                 false,
                                 body,
                             );
@@ -2079,7 +2168,7 @@ impl ChadApp for VibenetApp {
                                 is_self,
                                 body,
                             );
-                            cy += md_h + 4.0 * s;
+                            cy += md_h + 6.0 * s;
                         }
 
                         for att in &msg.attachments {
@@ -2102,12 +2191,13 @@ impl ChadApp for VibenetApp {
                             let chip = Rect::new(ix, cy, iw.min(280.0 * s), 22.0 * s);
                             layer.rounded(chip, [5.0 * s; 4], color(0x131922), body);
                             let chip_text = format!("{} ({} B)", att.filename, att.size);
-                            self.renderer.label(
+                            self.renderer.centered_label(
                                 &mut layer,
                                 &chip_text,
-                                Vec2::new(chip.x + 8.0 * s, chip.y + 4.0 * s),
+                                Rect::new(chip.x + 8.0 * s, chip.y, chip.width - 16.0 * s, chip.height),
                                 11.5 * s,
                                 color(0x9fc5e8),
+                                false,
                                 false,
                                 intersect(chip, body),
                             );
@@ -2121,8 +2211,8 @@ impl ChadApp for VibenetApp {
                                 let mine = grp.member_ids.iter().any(|id| id == &self_id);
                                 let text = format!("{} {}", grp.emoji, grp.member_ids.len());
                                 let w = self.renderer.measure_text(&text, 11.0 * s, mine).x
-                                    + 14.0 * s;
-                                let pill = Rect::new(rx_pos, cy + 2.0 * s, w, 20.0 * s);
+                                    + 16.0 * s;
+                                let pill = Rect::new(rx_pos, cy, w, 22.0 * s);
                                 let hit = Hit::ToggleReaction {
                                     message_id: msg.id.clone(),
                                     emoji: grp.emoji.clone(),
@@ -2134,14 +2224,15 @@ impl ChadApp for VibenetApp {
                                 } else {
                                     0x141b25
                                 };
-                                layer.rounded(pill, [10.0 * s; 4], color(pill_bg), body);
-                                self.renderer.label(
+                                layer.rounded(pill, [11.0 * s; 4], color(pill_bg), body);
+                                self.renderer.centered_label(
                                     &mut layer,
                                     &text,
-                                    Vec2::new(pill.x + 7.0 * s, pill.y + 3.5 * s),
+                                    pill,
                                     11.0 * s,
                                     color(if mine { 0xc9e9ff } else { 0x9eb0c7 }),
                                     mine,
+                                    true,
                                     intersect(pill, body),
                                 );
                                 self.hit_rects.push((hit, intersect(pill, body)));
@@ -2173,7 +2264,7 @@ impl ChadApp for VibenetApp {
                                 actions.push((Hit::EditMessage(msg.id.clone()), "Edit"));
                                 actions.push((Hit::DeleteMessage(msg.id.clone()), "Del"));
                             }
-                            let bar_h = 22.0 * s;
+                            let bar_h = 24.0 * s;
                             let mut total_w = 6.0 * s;
                             let widths: Vec<f32> = actions
                                 .iter()
@@ -2200,13 +2291,14 @@ impl ChadApp for VibenetApp {
                                     0x171f2b
                                 };
                                 layer.rounded(br, [4.0 * s; 4], color(bg), body);
-                                self.renderer.label(
+                                self.renderer.centered_label(
                                     &mut layer,
                                     lbl,
-                                    Vec2::new(br.x + 6.0 * s, br.y + 2.5 * s),
+                                    br,
                                     10.5 * s,
                                     color(0xd8e6f7),
                                     false,
+                                    true,
                                     intersect(br, body),
                                 );
                                 self.hit_rects.push((hit, intersect(br, body)));
@@ -2234,26 +2326,27 @@ impl ChadApp for VibenetApp {
         }
 
         // 4. Composer bar (typing indicator + reply/edit banner + pending attachments + input)
-        layer.rect(layout.composer, color(0x121720), layout.screen);
-        layer.rect(
-            Rect::new(layout.composer.x, layout.composer.y, layout.composer.width, 1.0),
-            color(0x232c3b),
-            layout.screen,
-        );
-        if self.active_stream_key().is_some() {
-            let mut cy = layout.composer.y + 6.0 * s;
+        if layout.composer.height > 0.0 {
+            layer.rect(layout.composer, color(0x121720), layout.screen);
+            layer.rect(
+                Rect::new(layout.composer.x, layout.composer.y, layout.composer.width, 1.0),
+                color(0x232c3b),
+                layout.screen,
+            );
+            let mut cy = layout.composer.y + 8.0 * s;
             if !active_typers.is_empty() {
                 let text = if active_typers.len() == 1 {
                     format!("{} is typing...", active_typers[0])
                 } else {
                     format!("{} are typing...", active_typers.join(", "))
                 };
-                self.renderer.label(
+                self.renderer.centered_label(
                     &mut layer,
                     &text,
-                    Vec2::new(layout.composer.x + 16.0 * s, cy),
+                    Rect::new(layout.composer.x + 16.0 * s, cy, layout.composer.width - 32.0 * s, 16.0 * s),
                     11.0 * s,
                     color(0x7ca7cc),
+                    false,
                     false,
                     layout.composer,
                 );
@@ -2272,20 +2365,21 @@ impl ChadApp for VibenetApp {
                 } else {
                     String::new()
                 };
-                self.renderer.label(
+                self.renderer.centered_label(
                     &mut layer,
                     &banner_text,
-                    Vec2::new(layout.composer.x + 16.0 * s, cy + 2.0 * s),
+                    Rect::new(layout.composer.x + 16.0 * s, cy, layout.composer.width - 100.0 * s, 20.0 * s),
                     11.5 * s,
                     color(0x88c8f5),
                     true,
+                    false,
                     layout.composer,
                 );
                 let cancel_r = Rect::new(
                     layout.composer.x + layout.composer.width - 74.0 * s,
                     cy,
                     60.0 * s,
-                    19.0 * s,
+                    20.0 * s,
                 );
                 self.paint_button(
                     &mut layer,
@@ -2304,14 +2398,15 @@ impl ChadApp for VibenetApp {
                     let chip_text = format!("{} [x]", att.filename);
                     let w = self.renderer.measure_text(&chip_text, 11.5 * s, false).x + 14.0 * s;
                     let r = Rect::new(cx, cy, w, 22.0 * s);
-                    layer.rounded(r, [5.0 * s; 4], color(0x203245), layout.composer);
-                    self.renderer.label(
+                    layer.rounded(r, [6.0 * s; 4], color(0x203245), layout.composer);
+                    self.renderer.centered_label(
                         &mut layer,
                         &chip_text,
-                        Vec2::new(r.x + 7.0 * s, r.y + 4.0 * s),
+                        r,
                         11.5 * s,
                         color(0xcfe4fa),
                         false,
+                        true,
                         layout.composer,
                     );
                     self.hit_rects.push((Hit::RemovePendingAttachment(i), r));
@@ -2319,30 +2414,32 @@ impl ChadApp for VibenetApp {
                 }
                 cy += 26.0 * s;
             }
-            let row_h = (layout.composer.y + layout.composer.height - cy - 8.0 * s).max(34.0 * s);
-            let attach_rect =
-                Rect::new(layout.composer.x + 12.0 * s, cy, 34.0 * s, row_h.min(36.0 * s));
+            let row_h = (layout.composer.y + layout.composer.height - cy - 12.0 * s).max(38.0 * s);
+            let btn_h = 38.0 * s;
+            let btn_y = cy + (row_h - btn_h).max(0.0);
+            let attach_rect = Rect::new(layout.composer.x + 14.0 * s, btn_y, btn_h, btn_h);
             self.paint_button(
                 &mut layer,
                 Hit::AttachFile,
                 attach_rect,
                 "+",
-                17.0 * s,
+                18.0 * s,
                 false,
                 layout.composer,
             );
 
-            let send_w = 68.0 * s;
+            let send_w = 74.0 * s;
             let send_rect = Rect::new(
-                layout.composer.x + layout.composer.width - send_w - 12.0 * s,
-                cy,
+                layout.composer.x + layout.composer.width - send_w - 14.0 * s,
+                btn_y,
                 send_w,
-                row_h.min(36.0 * s),
+                btn_h,
             );
-            let field_x = attach_rect.x + attach_rect.width + 8.0 * s;
-            let field_w = (send_rect.x - field_x - 8.0 * s).max(60.0);
+            let field_x = attach_rect.x + attach_rect.width + 10.0 * s;
+            let field_w = (send_rect.x - field_x - 10.0 * s).max(60.0);
             let field_rect = Rect::new(field_x, cy, field_w, row_h);
             let text_snapshot = self.composer.text.clone();
+            let can_send = !text_snapshot.trim().is_empty() || !self.pending_attachments.is_empty();
             let send_label = if self.editing_message_id.is_some() {
                 "Save"
             } else {
@@ -2358,23 +2455,14 @@ impl ChadApp for VibenetApp {
                 13.5 * s,
                 layout.composer,
             );
-            self.paint_button(
+            self.paint_button_styled(
                 &mut layer,
                 Hit::SendMessage,
                 send_rect,
                 send_label,
-                13.0 * s,
+                13.5 * s,
+                can_send,
                 true,
-                layout.composer,
-            );
-        } else if let Some(toast) = &self.toast {
-            self.renderer.label(
-                &mut layer,
-                toast,
-                Vec2::new(layout.composer.x + 16.0 * s, layout.composer.y + 18.0 * s),
-                12.5 * s,
-                color(0x9fb0c7),
-                false,
                 layout.composer,
             );
         }
@@ -2392,18 +2480,22 @@ impl ChadApp for VibenetApp {
                 layout.screen,
             );
 
-            let srv_title = self
-                .store
-                .active_profile()
-                .map(|p| p.name.as_str())
-                .unwrap_or("Vibenet");
-            self.renderer.label(
+            let srv_title = if !self.server_name.trim().is_empty() {
+                self.server_name.clone()
+            } else {
+                self.store
+                    .active_profile()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "Vibenet".into())
+            };
+            self.renderer.centered_label(
                 &mut layer,
-                srv_title,
-                Vec2::new(sb.x + 14.0 * s, sb.y + 15.0 * s),
-                15.0 * s,
-                color(0xeaf1fa),
+                &srv_title,
+                Rect::new(sb.x + 14.0 * s, sb.y, sb.width - 28.0 * s, 48.0 * s),
+                15.5 * s,
+                color(0xeef4fc),
                 true,
+                false,
                 sb,
             );
             layer.rect(
@@ -2417,7 +2509,8 @@ impl ChadApp for VibenetApp {
             } else {
                 0.0
             };
-            let footer_h = 46.0 * s + voice_bar_h;
+            let bottom_bar_h = 66.0 * s;
+            let footer_h = bottom_bar_h + voice_bar_h;
             let list_clip = Rect::new(
                 sb.x,
                 sb.y + 48.0 * s,
@@ -2427,13 +2520,14 @@ impl ChadApp for VibenetApp {
             let mut y = list_clip.y + 10.0 * s - self.sidebar_scroll;
 
             // Text channels
-            self.renderer.label(
+            self.renderer.centered_label(
                 &mut layer,
                 "TEXT CHANNELS",
-                Vec2::new(sb.x + 14.0 * s, y),
+                Rect::new(sb.x + 14.0 * s, y, sb.width - 28.0 * s, 18.0 * s),
                 10.5 * s,
                 color(0x6d7d94),
                 true,
+                false,
                 list_clip,
             );
             y += 20.0 * s;
@@ -2453,13 +2547,14 @@ impl ChadApp for VibenetApp {
                         list_clip,
                     );
                 }
-                self.renderer.label(
+                self.renderer.centered_label(
                     &mut layer,
                     &format!("# {}", ch.name),
-                    Vec2::new(r.x + 10.0 * s, r.y + 7.0 * s),
+                    Rect::new(r.x + 10.0 * s, r.y, r.width - 42.0 * s, r.height),
                     13.5 * s,
                     color(if active || unread > 0 { 0xf0f6ff } else { 0x9aa9be }),
                     active || unread > 0,
+                    false,
                     intersect(r, list_clip),
                 );
                 if mentions > 0 || unread > 0 {
@@ -2468,20 +2563,27 @@ impl ChadApp for VibenetApp {
                     } else {
                         unread.to_string()
                     };
-                    let bw = self.renderer.measure_text(&badge, 10.5 * s, true).x + 10.0 * s;
-                    let br = Rect::new(r.x + r.width - bw - 6.0 * s, r.y + 6.0 * s, bw, 18.0 * s);
+                    let bw = self.renderer.measure_text(&badge, 10.5 * s, true).x + 12.0 * s;
+                    let bh = 18.0 * s;
+                    let br = Rect::new(
+                        r.x + r.width - bw - 6.0 * s,
+                        r.y + (r.height - bh) * 0.5,
+                        bw,
+                        bh,
+                    );
                     layer.rounded(
                         br,
                         [9.0 * s; 4],
                         color(if mentions > 0 { 0xc94f5d } else { 0x2a6994 }),
                         list_clip,
                     );
-                    self.renderer.label(
+                    self.renderer.centered_label(
                         &mut layer,
                         &badge,
-                        Vec2::new(br.x + 5.0 * s, br.y + 2.5 * s),
+                        br,
                         10.5 * s,
                         color(0xffffff),
+                        true,
                         true,
                         list_clip,
                     );
@@ -2492,13 +2594,14 @@ impl ChadApp for VibenetApp {
 
             // Forum channels
             y += 10.0 * s;
-            self.renderer.label(
+            self.renderer.centered_label(
                 &mut layer,
                 "FORUMS",
-                Vec2::new(sb.x + 14.0 * s, y),
+                Rect::new(sb.x + 14.0 * s, y, sb.width - 28.0 * s, 18.0 * s),
                 10.5 * s,
                 color(0x6d7d94),
                 true,
+                false,
                 list_clip,
             );
             y += 20.0 * s;
@@ -2516,26 +2619,34 @@ impl ChadApp for VibenetApp {
                         list_clip,
                     );
                 }
-                self.renderer.label(
+                self.renderer.centered_label(
                     &mut layer,
                     &format!("F  {}", ch.name),
-                    Vec2::new(r.x + 10.0 * s, r.y + 7.0 * s),
+                    Rect::new(r.x + 10.0 * s, r.y, r.width - 42.0 * s, r.height),
                     13.5 * s,
                     color(if active || unread > 0 { 0xf0f6ff } else { 0x9aa9be }),
                     active || unread > 0,
+                    false,
                     intersect(r, list_clip),
                 );
                 if unread > 0 {
                     let badge = unread.to_string();
-                    let bw = self.renderer.measure_text(&badge, 10.5 * s, true).x + 10.0 * s;
-                    let br = Rect::new(r.x + r.width - bw - 6.0 * s, r.y + 6.0 * s, bw, 18.0 * s);
+                    let bw = self.renderer.measure_text(&badge, 10.5 * s, true).x + 12.0 * s;
+                    let bh = 18.0 * s;
+                    let br = Rect::new(
+                        r.x + r.width - bw - 6.0 * s,
+                        r.y + (r.height - bh) * 0.5,
+                        bw,
+                        bh,
+                    );
                     layer.rounded(br, [9.0 * s; 4], color(0x2a6994), list_clip);
-                    self.renderer.label(
+                    self.renderer.centered_label(
                         &mut layer,
                         &badge,
-                        Vec2::new(br.x + 5.0 * s, br.y + 2.5 * s),
+                        br,
                         10.5 * s,
                         color(0xffffff),
+                        true,
                         true,
                         list_clip,
                     );
@@ -2546,13 +2657,14 @@ impl ChadApp for VibenetApp {
 
             // Voice channels + live connected participants
             y += 10.0 * s;
-            self.renderer.label(
+            self.renderer.centered_label(
                 &mut layer,
                 "VOICE CHANNELS",
-                Vec2::new(sb.x + 14.0 * s, y),
+                Rect::new(sb.x + 14.0 * s, y, sb.width - 28.0 * s, 18.0 * s),
                 10.5 * s,
                 color(0x6d7d94),
                 true,
+                false,
                 list_clip,
             );
             y += 20.0 * s;
@@ -2570,27 +2682,30 @@ impl ChadApp for VibenetApp {
                         list_clip,
                     );
                 }
-                self.renderer.label(
+                self.renderer.centered_label(
                     &mut layer,
                     &format!("V  {}", ch.name),
-                    Vec2::new(r.x + 10.0 * s, r.y + 7.0 * s),
+                    Rect::new(r.x + 10.0 * s, r.y, r.width - 20.0 * s, r.height),
                     13.5 * s,
                     color(if in_voice { 0x8ef0b5 } else { 0x9aa9be }),
                     in_voice,
+                    false,
                     intersect(r, list_clip),
                 );
                 self.hit_rects.push((hit, intersect(r, list_clip)));
                 y += 32.0 * s;
 
                 for vp in voice_parts.iter().filter(|p| p.channel_id == ch.id) {
+                    let row = Rect::new(sb.x + 24.0 * s, y, sb.width - 32.0 * s, 22.0 * s);
                     let name = self
                         .members
                         .get(&vp.member_id)
                         .map(|m| m.handle.as_str())
                         .unwrap_or("member");
+                    let d = 7.0 * s;
                     layer.rounded(
-                        Rect::new(sb.x + 24.0 * s, y + 6.0 * s, 7.0 * s, 7.0 * s),
-                        [3.5 * s; 4],
+                        Rect::new(row.x, row.y + (row.height - d) * 0.5, d, d),
+                        [d * 0.5; 4],
                         color(if vp.muted { 0xc97070 } else { 0x57c985 }),
                         list_clip,
                     );
@@ -2601,13 +2716,14 @@ impl ChadApp for VibenetApp {
                     if vp.muted {
                         tags.push_str(" [MUTE]");
                     }
-                    self.renderer.label(
+                    self.renderer.centered_label(
                         &mut layer,
                         &format!("{name}{tags}"),
-                        Vec2::new(sb.x + 36.0 * s, y + 2.0 * s),
+                        Rect::new(row.x + 12.0 * s, row.y, row.width - 12.0 * s, row.height),
                         12.0 * s,
                         color(if vp.streaming { 0xf5b378 } else { 0xb5c6db }),
                         vp.streaming,
+                        false,
                         list_clip,
                     );
                     y += 22.0 * s;
@@ -2616,13 +2732,14 @@ impl ChadApp for VibenetApp {
 
             // Members
             y += 12.0 * s;
-            self.renderer.label(
+            self.renderer.centered_label(
                 &mut layer,
                 &format!("MEMBERS ({})", self.members.len()),
-                Vec2::new(sb.x + 14.0 * s, y),
+                Rect::new(sb.x + 14.0 * s, y, sb.width - 28.0 * s, 18.0 * s),
                 10.5 * s,
                 color(0x6d7d94),
                 true,
+                false,
                 list_clip,
             );
             y += 20.0 * s;
@@ -2634,10 +2751,12 @@ impl ChadApp for VibenetApp {
                 bo.cmp(&ao).then_with(|| a.handle.cmp(&b.handle))
             });
             for m in sorted_members {
+                let row = Rect::new(sb.x + 14.0 * s, y, sb.width - 24.0 * s, 24.0 * s);
                 let online = self.online_members.contains(&m.id);
+                let d = 8.0 * s;
                 layer.rounded(
-                    Rect::new(sb.x + 14.0 * s, y + 7.0 * s, 8.0 * s, 8.0 * s),
-                    [4.0 * s; 4],
+                    Rect::new(row.x, row.y + (row.height - d) * 0.5, d, d),
+                    [d * 0.5; 4],
                     color(if online { 0x57c985 } else { 0x4d596b }),
                     list_clip,
                 );
@@ -2646,37 +2765,43 @@ impl ChadApp for VibenetApp {
                 } else {
                     m.handle
                 };
-                self.renderer.label(
+                self.renderer.centered_label(
                     &mut layer,
                     &label,
-                    Vec2::new(sb.x + 28.0 * s, y + 3.0 * s),
+                    Rect::new(row.x + 14.0 * s, row.y, row.width - 14.0 * s, row.height),
                     13.0 * s,
                     color(if online { 0xd8e4f2 } else { 0x6f7e94 }),
+                    false,
                     false,
                     list_clip,
                 );
                 y += 24.0 * s;
             }
 
-            // Voice Connected Dock + Pair Device footer
+            // Voice Connected Dock + Pair Device + subtle Releases footer
             let footer_top = sb.y + sb.height - footer_h;
             if let Some(vch_id) = self.active_voice_channel_id.clone() {
                 let vbar = Rect::new(sb.x, footer_top, sb.width, voice_bar_h);
                 layer.rect(vbar, color(0x111c19), sb);
-                layer.rect(Rect::new(vbar.x, vbar.y, vbar.width, 1.0), color(0x244236), sb);
+                layer.rect(
+                    Rect::new(vbar.x, vbar.y, vbar.width, 1.0),
+                    color(0x244236),
+                    sb,
+                );
                 let vname = self
                     .channels
                     .iter()
                     .find(|c| c.id == vch_id)
                     .map(|c| c.name.as_str())
                     .unwrap_or("voice");
-                self.renderer.label(
+                self.renderer.centered_label(
                     &mut layer,
                     &format!("Voice Connected · {vname}"),
-                    Vec2::new(vbar.x + 12.0 * s, vbar.y + 8.0 * s),
+                    Rect::new(vbar.x + 12.0 * s, vbar.y + 4.0 * s, vbar.width - 24.0 * s, 22.0 * s),
                     11.5 * s,
                     color(0x7be8a8),
                     true,
+                    false,
                     vbar,
                 );
                 let bw = ((vbar.width - 28.0 * s) / 4.0).max(36.0 * s);
@@ -2724,8 +2849,13 @@ impl ChadApp for VibenetApp {
                 );
             }
 
-            let footer = Rect::new(sb.x, sb.y + sb.height - 46.0 * s, sb.width, 46.0 * s);
+            let footer = Rect::new(sb.x, sb.y + sb.height - bottom_bar_h, sb.width, bottom_bar_h);
             layer.rect(footer, color(0x10141c), sb);
+            layer.rect(
+                Rect::new(footer.x, footer.y, footer.width, 1.0),
+                color(0x1f2735),
+                sb,
+            );
             let pair_rect = Rect::new(
                 footer.x + 10.0 * s,
                 footer.y + 8.0 * s,
@@ -2741,6 +2871,19 @@ impl ChadApp for VibenetApp {
                 false,
                 footer,
             );
+            let rel_rect = Rect::new(footer.x + 10.0 * s, footer.y + 42.0 * s, footer.width - 20.0 * s, 20.0 * s);
+            let rel_hover = self.controls.is_hovered(&Hit::OpenReleases);
+            self.renderer.centered_label(
+                &mut layer,
+                "Desktop Releases",
+                rel_rect,
+                10.5 * s,
+                color(if rel_hover { 0x67d4ff } else { 0x67778e }),
+                false,
+                true,
+                footer,
+            );
+            self.hit_rects.push((Hit::OpenReleases, rel_rect));
         }
 
         // 6. Active modal overlay

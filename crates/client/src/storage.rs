@@ -132,7 +132,16 @@ mod imp {
     }
 
     pub fn initial_web_origin() -> Option<String> {
-        web_sys::window()?.location().origin().ok()
+        let loc = web_sys::window()?.location();
+        let origin = loc.origin().ok()?;
+        let path = loc.pathname().ok().unwrap_or_default();
+        let trimmed = path.trim_end_matches('/');
+        let base_path = trimmed.strip_suffix("/index.html").unwrap_or(trimmed);
+        if base_path.is_empty() {
+            Some(origin)
+        } else {
+            Some(format!("{origin}{base_path}"))
+        }
     }
 
     pub fn initial_web_invite() -> Option<String> {

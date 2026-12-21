@@ -15,12 +15,13 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::fs;
 use vibenet_proto::{
     ClientFrame, ErrorResponse, Member, MemberKind, PairDeviceRequest, PairDeviceResponse,
-    RedeemInviteRequest, RedeemInviteResponse, ServerFrame, UploadAttachmentResponse,
+    RedeemInviteRequest, RedeemInviteResponse, ServerFrame, ServerInfo, UploadAttachmentResponse,
 };
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/ws", get(ws_upgrade))
+        .route("/api/info", get(server_info))
         .route("/api/invites/redeem", post(redeem_invite))
         .route("/api/devices/pair", post(pair_device))
         .route(
@@ -28,12 +29,22 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(upload_attachment).layer(DefaultBodyLimit::max(26 * 1024 * 1024)),
         )
         .route("/api/attachments/{id}", get(download_attachment))
+        .route("/releases", get(serve_releases_index))
+        .route("/releases/", get(serve_releases_index))
+        .route("/releases/{file}", get(serve_release_file))
         .route("/", get(serve_index))
         .route("/app.js", get(serve_app_js))
         .route("/webrtc.js", get(serve_webrtc_js))
         .route("/pkg/{*file}", get(serve_pkg_file))
         .route("/fonts/{*file}", get(serve_font_file))
         .with_state(state)
+}
+
+async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
+    Json(ServerInfo {
+        server_name: state.server_name.clone(),
+        public_url: state.public_url.clone(),
+    })
 }
 
 fn bearer_auth(state: &AppState, headers: &HeaderMap) -> Result<(Member, String), Response> {
@@ -240,6 +251,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
     if send_ws_frame(
         &mut ws_tx,
         &ServerFrame::Hello {
+            server_name: state.server_name.clone(),
             member: member.clone(),
             device_id: device_id.clone(),
             channels,
@@ -613,6 +625,134 @@ async fn serve_font_file(State(state): State<Arc<AppState>>, Path(file): Path<St
         return StatusCode::BAD_REQUEST.into_response();
     };
     serve_static_file(state.fonts_dir.join(rel), "font/ttf").await
+}
+
+async fn serve_releases_index(State(state): State<Arc<AppState>>) -> Response {
+    let mut files: Vec<(String, u64)> = Vec::new();
+    if let Ok(mut rd) = fs::read_dir(&state.releases_dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            if let Ok(meta) = entry.metadata().await {
+                if meta.is_file() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if !name.starts_with('.') {
+                            files.push((name.to_owned(), meta.len()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let base_url = html_escape(state.public_url.trim_end_matches('/'));
+    let name_esc = html_escape(&state.server_name);
+    let rows = if files.is_empty() {
+        "<tr><td colspan=\"2\" class=\"muted\">No native desktop releases uploaded yet. Place binaries in the server's releases directory to publish them here.</td></tr>".to_owned()
+    } else {
+        files
+            .into_iter()
+            .map(|(fname, size)| {
+                let esc = html_escape(&fname);
+                let sz = if size < 1024 {
+                    format!("{size} B")
+                } else if size < 1024 * 1024 {
+                    format!("{:.1} KiB", size as f64 / 1024.0)
+                } else {
+                    format!("{:.2} MiB", size as f64 / (1024.0 * 1024.0))
+                };
+                format!(
+                    "<tr><td><a href=\"{base_url}/releases/{esc}\">{esc}</a></td><td class=\"muted\">{sz}</td></tr>"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{name_esc} — Releases</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{ margin:0; padding:28px 20px; background:#11151c; color:#e5ebf5; font:14px/1.5 system-ui,-apple-system,sans-serif; max-width:760px; margin:0 auto; }}
+  h1 {{ margin:0 0 6px; font-size:20px; }}
+  .sub {{ color:#8c9cb3; margin:0 0 20px; }}
+  a {{ color:#67d4ff; text-decoration:none; }}
+  a:hover {{ text-decoration:underline; }}
+  .card {{ background:#171d27; border:1px solid #263042; border-radius:10px; padding:16px; }}
+  table {{ width:100%; border-collapse:collapse; }}
+  th, td {{ text-align:left; padding:9px 8px; border-bottom:1px solid #232c3b; }}
+  th {{ color:#8c9cb3; font-weight:500; font-size:12px; text-transform:uppercase; letter-spacing:.04em; }}
+  tr:last-child td {{ border-bottom:none; }}
+  .muted {{ color:#8c9cb3; }}
+</style>
+</head>
+<body>
+  <h1>{name_esc} Releases</h1>
+  <p class="sub">Native desktop downloads · <a href="{base_url}/">Open Web Client</a></p>
+  <div class="card">
+    <table>
+      <thead><tr><th>File</th><th>Size</th></tr></thead>
+      <tbody>{rows}</tbody>
+    </table>
+  </div>
+</body>
+</html>"#
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Body::from(html))
+        .unwrap()
+}
+
+async fn serve_release_file(
+    State(state): State<Arc<AppState>>,
+    Path(file): Path<String>,
+) -> Response {
+    let Some(rel) = safe_rel_path(&file) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if rel.components().count() != 1 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let path = state.releases_dir.join(&rel);
+    match fs::read(&path).await {
+        Ok(bytes) => {
+            let safe_name = file.replace(['"', '\\', '\r', '\n', '/'], "_");
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{safe_name}\""),
+                )
+                .header("X-Content-Type-Options", "nosniff")
+                .body(Body::from(bytes))
+                .unwrap()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn safe_rel_path(raw: &str) -> Option<PathBuf> {

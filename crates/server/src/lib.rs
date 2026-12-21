@@ -15,12 +15,14 @@ use tokio::net::TcpListener;
 use vibenet_proto::{ErrorResponse, IceServer};
 
 pub struct ServerConfig {
+    pub server_name: String,
     pub public_listen: SocketAddr,
     pub admin_listen: SocketAddr,
     pub public_url: String,
     pub data_dir: PathBuf,
     pub web_dir: PathBuf,
     pub fonts_dir: PathBuf,
+    pub releases_dir: PathBuf,
     pub ice_servers: Vec<IceServer>,
 }
 
@@ -36,11 +38,13 @@ pub fn default_ice_servers() -> Vec<IceServer> {
 }
 
 pub struct AppState {
+    pub server_name: String,
     pub store: Store,
     pub hub: Hub,
     pub public_url: String,
     pub web_dir: PathBuf,
     pub fonts_dir: PathBuf,
+    pub releases_dir: PathBuf,
     pub ice_servers: Vec<IceServer>,
 }
 
@@ -48,11 +52,13 @@ impl AppState {
     pub fn open(config: &ServerConfig) -> Result<Arc<Self>, StoreError> {
         let store = Store::open(&config.data_dir)?;
         Ok(Arc::new(Self {
+            server_name: config.server_name.clone(),
             store,
             hub: Hub::new(),
             public_url: config.public_url.clone(),
             web_dir: config.web_dir.clone(),
             fonts_dir: config.fonts_dir.clone(),
+            releases_dir: config.releases_dir.clone(),
             ice_servers: config.ice_servers.clone(),
         }))
     }

@@ -22,12 +22,14 @@ async fn spawn_test_server() -> (String, String, TempDir) {
     let adm_url = format!("http://{adm_addr}");
 
     let cfg = ServerConfig {
+        server_name: "Leeknet".into(),
         public_listen: pub_addr,
         admin_listen: adm_addr,
         public_url: pub_url.clone(),
         data_dir: dir.path().join("data"),
         web_dir: dir.path().join("web"),
         fonts_dir: dir.path().join("fonts"),
+        releases_dir: dir.path().join("releases"),
         ice_servers: default_ice_servers(),
     };
     let state = AppState::open(&cfg).unwrap();
@@ -64,6 +66,26 @@ where
 async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     let (pub_url, adm_url, _dir) = spawn_test_server().await;
     let http = reqwest::Client::new();
+
+    // 0. Public /api/info and /releases serve the configured server name.
+    let info: vibenet_proto::ServerInfo = http
+        .get(format!("{pub_url}/api/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info.server_name, "Leeknet");
+    let rel_html = http
+        .get(format!("{pub_url}/releases"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(rel_html.contains("Leeknet Releases"));
 
     // 1. Admin creates user invite, bot invite, and a forum channel.
     let user_inv: AdminCreateInviteResponse = http

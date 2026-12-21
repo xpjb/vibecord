@@ -37,6 +37,7 @@ async fn get_status(State(state): State<Arc<AppState>>) -> Response {
             (
                 StatusCode::OK,
                 Json(AdminStatus {
+                    server_name: state.server_name.clone(),
                     public_url: state.public_url.clone(),
                     online_members,
                     total_members: counts.total_members,
@@ -377,7 +378,10 @@ async function refreshAll() {
     api('/admin/api/members'),
     api('/admin/api/invites')
   ]);
+  document.title = (st.server_name || 'Vibenet') + ' Admin';
+  document.querySelector('h1 span').textContent = (st.server_name || 'Vibenet') + ' Admin Dashboard';
   document.getElementById('stats').innerHTML = `
+    <span>Server: <strong>${esc(st.server_name)}</strong></span>
     <span>Public URL: <strong>${esc(st.public_url)}</strong></span>
     <span>Online: <strong>${st.online_members}</strong> / ${st.total_members}</span>
     <span>Channels: <strong>${st.total_channels}</strong></span>
