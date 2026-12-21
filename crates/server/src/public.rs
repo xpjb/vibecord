@@ -227,7 +227,7 @@ async fn download_attachment(
 }
 
 async fn ws_upgrade(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(1024 * 1024)
+    ws.max_message_size(2 * 1024 * 1024 + 4096)
         .on_upgrade(move |socket| handle_ws(state, socket))
 }
 
@@ -574,7 +574,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                 }
             }
             WsMessage::Binary(bytes) => {
-                if !bytes.is_empty() && bytes.len() <= 900 * 1024 {
+                if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
                     state.hub.relay_voice_binary(session_id, bytes.to_vec());
                 }
             }

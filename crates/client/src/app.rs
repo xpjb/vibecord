@@ -1,6 +1,6 @@
 use crate::{
     icons::Icon,
-    net::{NetClient, NetCommand, NetEvent},
+    net::{NetClient, NetCommand, NetEvent, StreamCodec},
     platform::{VoiceBridge, open_url, read_clipboard_png},
     render::{FontPack, Layer, Renderer, avatar_color, color, color_alpha, contains, intersect},
     storage::{
@@ -178,7 +178,7 @@ impl VibenetApp {
             local_actions: Arc::new(Mutex::new(Vec::new())),
             voice: VoiceBridge::default(),
             store,
-            server_name: "Ripcord".into(),
+            server_name: "Vibecord".into(),
             connected: false,
             status_line: "Disconnected".into(),
             self_member: None,
@@ -370,6 +370,19 @@ impl VibenetApp {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn inject_demo_h264_stream(&mut self, ctx: &Ctx, device_id: &str, annex_b: &[u8]) -> bool {
+        if self.renderer.update_h264_frame(ctx, device_id, annex_b) {
+            if !self.active_streams.iter().any(|d| d == device_id) {
+                self.active_streams.push(device_id.to_owned());
+                self.stream_hidden = false;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     fn connect_active(&mut self) {
         let Some(profile) = self.store.active_profile().cloned() else {
             return;
@@ -384,6 +397,7 @@ impl VibenetApp {
         self.active_voice_channel_id = None;
         for dev in self.active_streams.drain(..) {
             self.renderer.remove_stream(&dev);
+            self.voice.remove_relay_video(&dev);
         }
         self.stream_hidden = false;
         self.threads.clear();
@@ -464,6 +478,7 @@ impl VibenetApp {
         self.voice.leave();
         for dev in self.active_streams.drain(..) {
             self.renderer.remove_stream(&dev);
+            self.voice.remove_relay_video(&dev);
         }
         self.stream_hidden = false;
         self.active_voice_channel_id = Some(channel_id.clone());
@@ -742,13 +757,38 @@ impl VibenetApp {
                 NetEvent::AttachmentDownloaded { id, bytes } => {
                     self.renderer.upload_image(ctx, id, &bytes);
                 }
-                NetEvent::StreamFrame { device_id, jpeg } => {
-                    if self.active_voice_channel_id.is_some()
-                        && self.renderer.update_stream_frame(ctx, &device_id, &jpeg)
-                    {
-                        if !self.active_streams.iter().any(|d| d == &device_id) {
-                            self.active_streams.push(device_id);
-                            self.stream_hidden = false;
+                NetEvent::StreamFrame {
+                    device_id,
+                    codec,
+                    keyframe,
+                    data,
+                } => {
+                    if self.active_voice_channel_id.is_some() {
+                        match codec {
+                            StreamCodec::H264 => {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                {
+                                    let _ = keyframe;
+                                    if self.renderer.update_h264_frame(ctx, &device_id, &data)
+                                        && !self.active_streams.iter().any(|d| d == &device_id)
+                                    {
+                                        self.active_streams.push(device_id);
+                                        self.stream_hidden = false;
+                                    }
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    self.voice.handle_relay_video(&device_id, keyframe, &data);
+                                }
+                            }
+                            StreamCodec::Jpeg => {
+                                if self.renderer.update_stream_frame(ctx, &device_id, &data)
+                                    && !self.active_streams.iter().any(|d| d == &device_id)
+                                {
+                                    self.active_streams.push(device_id);
+                                    self.stream_hidden = false;
+                                }
+                            }
                         }
                     }
                 }
@@ -1070,6 +1110,7 @@ impl VibenetApp {
                     for dev in stale {
                         self.active_streams.retain(|d| d != &dev);
                         self.renderer.remove_stream(&dev);
+                        self.voice.remove_relay_video(&dev);
                     }
                 }
             }
@@ -3294,7 +3335,7 @@ impl ChadApp for VibenetApp {
                 self.store
                     .active_profile()
                     .map(|p| p.name.clone())
-                    .unwrap_or_else(|| "Ripcord".into())
+                    .unwrap_or_else(|| "Vibecord".into())
             };
             self.renderer.centered_label(
                 &mut layer,
@@ -3886,7 +3927,7 @@ impl ChadApp for VibenetApp {
                     0 => {
                         self.renderer.label(
                             &mut layer,
-                            "Join Ripcord Server",
+                            "Join Vibecord Server",
                             Vec2::new(card.x + pad, card.y + pad),
                             17.0 * s,
                             color(0xeff5fc),

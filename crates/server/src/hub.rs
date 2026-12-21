@@ -19,6 +19,7 @@ struct Session {
     device_id: String,
     tx: mpsc::UnboundedSender<Outbound>,
     voice: Option<VoiceParticipant>,
+    last_keyframe: Option<Vec<u8>>,
 }
 
 pub struct Hub {
@@ -50,6 +51,7 @@ impl Hub {
                 device_id,
                 tx,
                 voice: None,
+                last_keyframe: None,
             },
         );
         (id, rx, !was_online)
@@ -101,23 +103,42 @@ impl Hub {
     }
 
     /// Relays a binary screen-share frame from `sender_session_id` to all other
-    /// sessions currently in the same voice channel.
+    /// sessions currently in the same voice channel, caching H.264 keyframes for instant join.
     pub fn relay_voice_binary(&self, sender_session_id: u64, payload: Vec<u8>) {
-        let sessions = self.sessions.lock().unwrap();
-        let Some(sender) = sessions.get(&sender_session_id) else {
-            return;
+        let mut sessions = self.sessions.lock().unwrap();
+        let (channel_id, device_id) = match sessions.get(&sender_session_id) {
+            Some(s) => match &s.voice {
+                Some(v) => (v.channel_id.clone(), s.device_id.clone()),
+                None => return,
+            },
+            None => return,
         };
-        let Some(channel_id) = sender.voice.as_ref().map(|v| v.channel_id.as_str()) else {
-            return;
+        let dev_bytes = device_id.as_bytes();
+        let (packet, is_keyframe) = if payload.len() >= 3 && payload[0] == 0x02 {
+            // H.264 Annex-B: client sends [0x02][flags][annex_b]; server tags with device_id:
+            // [0x02][flags][dev_id_len: u16 BE][dev_id UTF-8][annex_b]
+            let flags = payload[1];
+            let mut pkt = Vec::with_capacity(4 + dev_bytes.len() + payload.len() - 2);
+            pkt.push(0x02);
+            pkt.push(flags);
+            pkt.extend_from_slice(&(dev_bytes.len() as u16).to_be_bytes());
+            pkt.extend_from_slice(dev_bytes);
+            pkt.extend_from_slice(&payload[2..]);
+            (pkt, (flags & 1) != 0)
+        } else {
+            // Legacy JPEG: [0x01][dev_id_len: u16 BE][dev_id UTF-8][jpeg]
+            let mut pkt = Vec::with_capacity(3 + dev_bytes.len() + payload.len());
+            pkt.push(0x01);
+            pkt.extend_from_slice(&(dev_bytes.len() as u16).to_be_bytes());
+            pkt.extend_from_slice(dev_bytes);
+            pkt.extend_from_slice(&payload);
+            (pkt, false)
         };
-        // Tag binary frame with the authenticated sender's device_id:
-        // [0x01][dev_id_len: u16 BE][dev_id UTF-8][jpeg payload]
-        let dev_bytes = sender.device_id.as_bytes();
-        let mut packet = Vec::with_capacity(3 + dev_bytes.len() + payload.len());
-        packet.push(0x01);
-        packet.extend_from_slice(&(dev_bytes.len() as u16).to_be_bytes());
-        packet.extend_from_slice(dev_bytes);
-        packet.extend_from_slice(&payload);
+        if is_keyframe {
+            if let Some(sender) = sessions.get_mut(&sender_session_id) {
+                sender.last_keyframe = Some(packet.clone());
+            }
+        }
         let msg = Outbound::Binary(packet);
         for (&id, session) in sessions.iter() {
             if id != sender_session_id
@@ -135,13 +156,30 @@ impl Hub {
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(session) = sessions.get_mut(&session_id) {
             session.voice = Some(VoiceParticipant {
-                channel_id,
+                channel_id: channel_id.clone(),
                 member_id: session.member_id.clone(),
                 device_id: session.device_id.clone(),
                 muted: false,
                 deafened: false,
                 streaming: false,
             });
+            session.last_keyframe = None;
+        }
+        // Replay cached H.264 keyframes from active streamers in this channel for instant video start.
+        let cached: Vec<Vec<u8>> = sessions
+            .iter()
+            .filter(|(id, s)| {
+                **id != session_id
+                    && s.voice
+                        .as_ref()
+                        .is_some_and(|v| v.channel_id == channel_id && v.streaming)
+            })
+            .filter_map(|(_, s)| s.last_keyframe.clone())
+            .collect();
+        if let Some(joiner) = sessions.get(&session_id) {
+            for pkt in cached {
+                let _ = joiner.tx.send(Outbound::Binary(pkt));
+            }
         }
         collect_voice(&sessions)
     }
@@ -150,6 +188,7 @@ impl Hub {
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(session) = sessions.get_mut(&session_id) {
             session.voice = None;
+            session.last_keyframe = None;
         }
         collect_voice(&sessions)
     }
@@ -167,6 +206,9 @@ impl Hub {
                 v.muted = muted;
                 v.deafened = deafened;
                 v.streaming = streaming;
+            }
+            if !streaming {
+                session.last_keyframe = None;
             }
         }
         collect_voice(&sessions)

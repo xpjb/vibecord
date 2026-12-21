@@ -189,6 +189,15 @@ struct CachedImage {
     pub size: (u32, u32),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct CachedYuvStream {
+    y_tex: wgpu::Texture,
+    u_tex: wgpu::Texture,
+    v_tex: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    size: (u32, u32),
+}
+
 struct CachedMarkdown {
     source_hash: u64,
     doc: Document,
@@ -200,6 +209,10 @@ pub struct Renderer {
     quad_pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
     image_layout: wgpu::BindGroupLayout,
+    #[cfg(not(target_arch = "wasm32"))]
+    yuv_pipeline: wgpu::RenderPipeline,
+    #[cfg(not(target_arch = "wasm32"))]
+    yuv_layout: wgpu::BindGroupLayout,
     image_sampler: wgpu::Sampler,
     pub text: TextService,
     pub faces: Faces,
@@ -207,6 +220,10 @@ pub struct Renderer {
     pub ui_bold: FontChainHandle,
     pub mono: FontChainHandle,
     images: HashMap<String, CachedImage>,
+    #[cfg(not(target_arch = "wasm32"))]
+    yuv_streams: HashMap<String, CachedYuvStream>,
+    #[cfg(not(target_arch = "wasm32"))]
+    h264_decoders: HashMap<String, openh264::decoder::Decoder>,
     icon_cache: HashMap<(Icon, u32, u32), wgpu::BindGroup>,
     markdown: HashMap<String, CachedMarkdown>,
     next_namespace: u32,
@@ -408,10 +425,106 @@ impl Renderer {
             ..Default::default()
         });
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let (yuv_layout, yuv_pipeline) = {
+            let yuv_layout =
+                ctx.device
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("vibenet-yuv-layout"),
+                        entries: &[
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 0,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                    view_dimension: wgpu::TextureViewDimension::D2,
+                                    multisampled: false,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 1,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                    view_dimension: wgpu::TextureViewDimension::D2,
+                                    multisampled: false,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 2,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                    view_dimension: wgpu::TextureViewDimension::D2,
+                                    multisampled: false,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 3,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                                count: None,
+                            },
+                        ],
+                    });
+            let yuv_pipe_layout =
+                ctx.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("vibenet-yuv-pipe-layout"),
+                        bind_group_layouts: &[Some(&yuv_layout)],
+                        immediate_size: 0,
+                    });
+            let yuv_shader = ctx
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("vibenet-yuv-shader"),
+                    source: wgpu::ShaderSource::Wgsl(YUV_SHADER.into()),
+                });
+            let yuv_pipeline = ctx
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("vibenet-yuv-pipeline"),
+                    layout: Some(&yuv_pipe_layout),
+                    vertex: wgpu::VertexState {
+                        module: &yuv_shader,
+                        entry_point: Some("vs"),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<ImageVertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &image_attrs,
+                        })],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &yuv_shader,
+                        entry_point: Some("fs"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: ctx.surface_format,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            (yuv_layout, yuv_pipeline)
+        };
+
         Ok(Self {
             quad_pipeline,
             image_pipeline,
             image_layout,
+            #[cfg(not(target_arch = "wasm32"))]
+            yuv_pipeline,
+            #[cfg(not(target_arch = "wasm32"))]
+            yuv_layout,
             image_sampler,
             text,
             faces,
@@ -419,6 +532,10 @@ impl Renderer {
             ui_bold,
             mono,
             images: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            yuv_streams: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            h264_decoders: HashMap::new(),
             icon_cache: HashMap::new(),
             markdown: HashMap::new(),
             next_namespace: 1,
@@ -588,11 +705,156 @@ impl Renderer {
         true
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn update_h264_frame(&mut self, ctx: &Ctx, device_id: &str, annex_b: &[u8]) -> bool {
+        use openh264::formats::YUVSource;
+
+        if !self.h264_decoders.contains_key(device_id) {
+            let Ok(dec) = openh264::decoder::Decoder::new() else {
+                return false;
+            };
+            self.h264_decoders.insert(device_id.to_owned(), dec);
+        }
+        let decoder = self.h264_decoders.get_mut(device_id).unwrap();
+        let mut decoded_any = false;
+        let mut last_dims = (0u32, 0u32);
+        let mut last_strides = (0u32, 0u32, 0u32);
+        let mut y_plane = Vec::new();
+        let mut u_plane = Vec::new();
+        let mut v_plane = Vec::new();
+
+        for nal in openh264::nal_units(annex_b) {
+            if let Ok(Some(yuv)) = decoder.decode(nal) {
+                let (w, h) = yuv.dimensions();
+                if w >= 2 && h >= 2 {
+                    let (sy, su, sv) = yuv.strides();
+                    last_dims = (w as u32, h as u32);
+                    last_strides = (sy as u32, su as u32, sv as u32);
+                    y_plane.clear();
+                    y_plane.extend_from_slice(yuv.y());
+                    u_plane.clear();
+                    u_plane.extend_from_slice(yuv.u());
+                    v_plane.clear();
+                    v_plane.extend_from_slice(yuv.v());
+                    decoded_any = true;
+                }
+            }
+        }
+        if !decoded_any {
+            return false;
+        }
+        let (w, h) = last_dims;
+        let (sy, su, sv) = last_strides;
+        let cw = (w / 2).max(1);
+        let ch = (h / 2).max(1);
+        let key = format!("stream:{device_id}");
+        let needs_alloc = self
+            .yuv_streams
+            .get(&key)
+            .is_none_or(|s| s.size != (w, h));
+        if needs_alloc {
+            let mk_tex = |label, tw, th| {
+                ctx.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: tw,
+                        height: th,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+            };
+            let y_tex = mk_tex("vibenet-stream-y", w, h);
+            let u_tex = mk_tex("vibenet-stream-u", cw, ch);
+            let v_tex = mk_tex("vibenet-stream-v", cw, ch);
+            let yv = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let uv = u_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let vv = v_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vibenet-stream-yuv-bg"),
+                layout: &self.yuv_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&yv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&uv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&vv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                    },
+                ],
+            });
+            self.yuv_streams.insert(
+                key.clone(),
+                CachedYuvStream {
+                    y_tex,
+                    u_tex,
+                    v_tex,
+                    bind_group,
+                    size: (w, h),
+                },
+            );
+        }
+        let stream = self.yuv_streams.get(&key).unwrap();
+        let upload_plane = |tex: &wgpu::Texture, data: &[u8], stride: u32, pw: u32, ph: u32| {
+            let need = (stride as usize) * (ph as usize);
+            if data.len() < need {
+                return;
+            }
+            ctx.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &data[..need],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: Some(ph),
+                },
+                wgpu::Extent3d {
+                    width: pw,
+                    height: ph,
+                    depth_or_array_layers: 1,
+                },
+            );
+        };
+        upload_plane(&stream.y_tex, &y_plane, sy, w, h);
+        upload_plane(&stream.u_tex, &u_plane, su, cw, ch);
+        upload_plane(&stream.v_tex, &v_plane, sv, cw, ch);
+        true
+    }
+
     pub fn remove_stream(&mut self, device_id: &str) {
-        self.images.remove(&format!("stream:{device_id}"));
+        let key = format!("stream:{device_id}");
+        self.images.remove(&key);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.yuv_streams.remove(&key);
+            self.h264_decoders.remove(device_id);
+        }
     }
 
     pub fn image_size(&self, id: &str) -> Option<(u32, u32)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(s) = self.yuv_streams.get(id) {
+            return Some(s.size);
+        }
         self.images.get(id).map(|i| i.size)
     }
 
@@ -950,7 +1212,11 @@ impl Renderer {
 
             let mut img_draws = Vec::new();
             for (id, rect, clip) in &layer.images[prev.2..next.2] {
-                if self.images.contains_key(id) {
+                #[cfg(not(target_arch = "wasm32"))]
+                let has_stream = self.yuv_streams.contains_key(id);
+                #[cfg(target_arch = "wasm32")]
+                let has_stream = false;
+                if self.images.contains_key(id) || has_stream {
                     let clip = intersect(*clip, Rect::new(0.0, 0.0, sw_f, sh_f));
                     if clip.width > 0.0 && clip.height > 0.0 {
                         let iv = image_vertices(*rect, sw_f, sh_f);
@@ -1021,9 +1287,18 @@ impl Renderer {
                     }
                 }
                 if !image_slices[idx].is_empty() {
-                    pass.set_pipeline(&self.image_pipeline);
                     for (id, clip, buf) in &image_slices[idx] {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(yuv) = self.yuv_streams.get(id) {
+                            pass.set_pipeline(&self.yuv_pipeline);
+                            set_scissor(&mut pass, *clip, sw, sh);
+                            pass.set_bind_group(0, &yuv.bind_group, &[]);
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            pass.draw(0..6, 0..1);
+                            continue;
+                        }
                         if let Some(img) = self.images.get(id) {
+                            pass.set_pipeline(&self.image_pipeline);
                             set_scissor(&mut pass, *clip, sw, sh);
                             pass.set_bind_group(0, &img.bind_group, &[]);
                             pass.set_vertex_buffer(0, buf.slice(..));
@@ -1160,5 +1435,38 @@ struct Out {
 }
 @fragment fn fs(in: Out) -> @location(0) vec4<f32> {
     return textureSample(image_tex, image_sampler, in.uv);
+}
+"#;
+
+#[cfg(not(target_arch = "wasm32"))]
+const YUV_SHADER: &str = r#"
+struct Out {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+@group(0) @binding(0) var y_tex: texture_2d<f32>;
+@group(0) @binding(1) var u_tex: texture_2d<f32>;
+@group(0) @binding(2) var v_tex: texture_2d<f32>;
+@group(0) @binding(3) var yuv_sampler: sampler;
+
+@vertex fn vs(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> Out {
+    return Out(vec4<f32>(pos, 0.0, 1.0), uv);
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let low = c / 12.92;
+    let high = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(high, low, c <= vec3<f32>(0.04045));
+}
+
+@fragment fn fs(in: Out) -> @location(0) vec4<f32> {
+    let y = (textureSample(y_tex, yuv_sampler, in.uv).r - (16.0 / 255.0)) * (255.0 / 219.0);
+    let u = textureSample(u_tex, yuv_sampler, in.uv).r - 0.5;
+    let v = textureSample(v_tex, yuv_sampler, in.uv).r - 0.5;
+    let r = y + 1.5748 * v;
+    let g = y - 0.1873 * u - 0.4681 * v;
+    let b = y + 1.8556 * u;
+    let srgb = clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(srgb_to_linear(srgb), 1.0);
 }
 "#;

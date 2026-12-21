@@ -12,15 +12,15 @@ platform=${ANDROID_PLATFORM:-$(find "$sdk/platforms" -mindepth 1 -maxdepth 1 -ty
 llvm=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin
 abi=${ANDROID_ABI:-arm64-v8a}
 case "$abi" in
-    arm64-v8a) triple=aarch64-linux-android; clang=aarch64-linux-android30-clang; suffix=arm64 ;;
-    x86_64) triple=x86_64-linux-android; clang=x86_64-linux-android30-clang; suffix=x86_64 ;;
+    arm64-v8a) triple=aarch64-linux-android; clang=aarch64-linux-android30-clang; clangxx=aarch64-linux-android30-clang++; suffix=arm64 ;;
+    x86_64) triple=x86_64-linux-android; clang=x86_64-linux-android30-clang; clangxx=x86_64-linux-android30-clang++; suffix=x86_64 ;;
     *) echo "Unsupported ABI: $abi" >&2; exit 1 ;;
 esac
 
 jar=$platform/android.jar
 target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 out=$target/android/$abi
-apk=$root/dist/Ripcord-$suffix.apk
+apk=$root/dist/Vibecord-$suffix.apk
 keystore=${ANDROID_KEYSTORE:-$HOME/.android/debug.keystore}
 for tool in "$llvm/$clang" "$llvm/llvm-ar" "$llvm/llvm-strip" "$tools/aapt2" "$tools/d8" "$tools/zipalign" "$tools/apksigner"; do
     test -x "$tool" || { echo "Missing Android build tool: $tool" >&2; exit 1; }
@@ -35,6 +35,7 @@ fi
 
 triple_env=${triple//-/_}
 export "CC_${triple_env}=$llvm/$clang"
+export "CXX_${triple_env}=$llvm/$clangxx"
 export "AR_${triple_env}=$llvm/llvm-ar"
 
 cargo build --release -p vibenet-client --lib --target "$triple" \

@@ -7,7 +7,7 @@ async fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let mut server_name =
-        env::var("VIBENET_SERVER_NAME").unwrap_or_else(|_| "Ripcord".into());
+        env::var("VIBENET_SERVER_NAME").unwrap_or_else(|_| "Vibecord".into());
     let mut public_listen: SocketAddr = env::var("VIBENET_PUBLIC_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()

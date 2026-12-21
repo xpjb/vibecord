@@ -76,6 +76,8 @@ mod imp {
         pub fn set_muted(&self, _muted: bool) {}
         pub fn set_deafened(&self, _deafened: bool) {}
         pub fn handle_signal(&self, _from_device_id: &str, _payload: &serde_json::Value) {}
+        pub fn handle_relay_video(&self, _device_id: &str, _is_keyframe: bool, _annex_b: &[u8]) {}
+        pub fn remove_relay_video(&self, _device_id: &str) {}
 
         pub fn supports_media(&self) -> bool {
             false
@@ -101,7 +103,7 @@ mod imp {
             }
             #[cfg(target_os = "android")]
             {
-                Err("Android can watch live streams; broadcasting uses desktop or web".into())
+                Err("Android can watch live H.264 streams; broadcasting uses desktop or web".into())
             }
             #[cfg(not(target_os = "android"))]
             {
@@ -111,38 +113,15 @@ mod imp {
                 let Some(on_changed) = self.on_stream_changed.clone() else {
                     return Err("Not connected to a server".into());
                 };
-                let first_frame = capture_desktop_jpeg()?;
-                on_frame(first_frame);
-                on_changed(true);
-
                 let stop = Arc::new(AtomicBool::new(false));
                 let stop_bg = stop.clone();
                 self.stop_capture = Some(stop);
+                on_changed(true);
+
                 std::thread::Builder::new()
-                    .name("ripcord-screen-share".into())
+                    .name("vibecord-h264-share".into())
                     .spawn(move || {
-                        let interval = std::time::Duration::from_millis(90);
-                        let mut consecutive_failures = 0u32;
-                        while !stop_bg.load(Ordering::Relaxed) {
-                            let started = std::time::Instant::now();
-                            match capture_desktop_jpeg() {
-                                Ok(jpeg) => {
-                                    consecutive_failures = 0;
-                                    if !stop_bg.load(Ordering::Relaxed) {
-                                        on_frame(jpeg);
-                                    }
-                                }
-                                Err(_) => {
-                                    consecutive_failures += 1;
-                                    if consecutive_failures >= 15 {
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some(rem) = interval.checked_sub(started.elapsed()) {
-                                std::thread::sleep(rem);
-                            }
-                        }
+                        run_desktop_h264_capture(stop_bg, on_frame);
                         on_changed(false);
                     })
                     .map_err(|e| format!("Failed to start capture thread: {e}"))?;
@@ -159,9 +138,42 @@ mod imp {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn make_h264_encoder() -> Result<openh264::encoder::Encoder, String> {
+        use openh264::{
+            OpenH264API,
+            encoder::{
+                BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Profile,
+                UsageType, VuiConfig,
+            },
+        };
+        let cfg = EncoderConfig::new()
+            .bitrate(BitRate::from_bps(2_200_000))
+            .max_frame_rate(FrameRate::from_hz(30.0))
+            .usage_type(UsageType::ScreenContentRealTime)
+            .profile(Profile::Baseline)
+            .complexity(Complexity::Low)
+            .intra_frame_period(IntraFramePeriod::from_num_frames(60))
+            .vui(VuiConfig::bt709());
+        Encoder::with_api_config(OpenH264API::from_source(), cfg)
+            .map_err(|e| format!("OpenH264 encoder init failed: {e}"))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn wrap_h264_packet(is_keyframe: bool, annex_b: &[u8]) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(2 + annex_b.len());
+        pkt.push(0x02);
+        pkt.push(if is_keyframe { 1 } else { 0 });
+        pkt.extend_from_slice(annex_b);
+        pkt
+    }
+
     #[cfg(target_os = "windows")]
-    fn capture_desktop_jpeg() -> Result<Vec<u8>, String> {
-        use image::{ImageBuffer, Rgb, codecs::jpeg::JpegEncoder, imageops::FilterType};
+    fn run_desktop_h264_capture(stop: Arc<AtomicBool>, on_frame: StreamFrameCb) {
+        use openh264::{
+            encoder::FrameType,
+            formats::{BgraSliceU8, YUVBuffer},
+        };
         use windows_sys::Win32::Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
             CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -171,148 +183,301 @@ mod imp {
             GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
         };
 
-        unsafe {
-            let w = GetSystemMetrics(SM_CXSCREEN);
-            let h = GetSystemMetrics(SM_CYSCREEN);
-            if w <= 0 || h <= 0 {
-                return Err("Unable to read Windows screen dimensions".into());
-            }
-            let screen_dc = GetDC(std::ptr::null_mut());
-            if screen_dc.is_null() {
-                return Err("GetDC failed".into());
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
-            let old = SelectObject(mem_dc, bmp);
-            let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY);
-            let mut bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [std::mem::zeroed()],
+        let Ok(mut encoder) = make_h264_encoder() else {
+            return;
+        };
+        let interval = std::time::Duration::from_millis(33);
+        let mut frame_idx = 0u64;
+        let mut encoded_buf = Vec::with_capacity(64 * 1024);
+
+        while !stop.load(Ordering::Relaxed) {
+            let started = std::time::Instant::now();
+            let captured = unsafe {
+                let w = GetSystemMetrics(SM_CXSCREEN);
+                let h = GetSystemMetrics(SM_CYSCREEN);
+                if w < 16 || h < 16 {
+                    None
+                } else {
+                    let screen_dc = GetDC(std::ptr::null_mut());
+                    if screen_dc.is_null() {
+                        None
+                    } else {
+                        let mem_dc = CreateCompatibleDC(screen_dc);
+                        let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+                        let old = SelectObject(mem_dc, bmp);
+                        let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY);
+                        let mut bmi = BITMAPINFO {
+                            bmiHeader: BITMAPINFOHEADER {
+                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: w,
+                                biHeight: -h,
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: BI_RGB,
+                                biSizeImage: 0,
+                                biXPelsPerMeter: 0,
+                                biYPelsPerMeter: 0,
+                                biClrUsed: 0,
+                                biClrImportant: 0,
+                            },
+                            bmiColors: [std::mem::zeroed()],
+                        };
+                        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+                        let rows = if ok != 0 {
+                            GetDIBits(
+                                mem_dc,
+                                bmp,
+                                0,
+                                h as u32,
+                                bgra.as_mut_ptr().cast(),
+                                &mut bmi,
+                                DIB_RGB_COLORS,
+                            )
+                        } else {
+                            0
+                        };
+                        SelectObject(mem_dc, old);
+                        DeleteObject(bmp);
+                        DeleteDC(mem_dc);
+                        ReleaseDC(std::ptr::null_mut(), screen_dc);
+                        if rows > 0 {
+                            Some((bgra, w as usize, h as usize))
+                        } else {
+                            None
+                        }
+                    }
+                }
             };
-            let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-            let rows = if ok != 0 {
-                GetDIBits(
-                    mem_dc,
-                    bmp,
-                    0,
-                    h as u32,
-                    bgra.as_mut_ptr().cast(),
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                )
-            } else {
-                0
-            };
-            SelectObject(mem_dc, old);
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
-            ReleaseDC(std::ptr::null_mut(), screen_dc);
-            if rows == 0 {
-                return Err("BitBlt/GetDIBits screen capture failed".into());
+
+            if let Some((bgra, w, h)) = captured {
+                let (dw, dh, scaled) = downscale_bgra_even(&bgra, w, h, 1280);
+                let yuv = YUVBuffer::from_bgra8_source(BgraSliceU8::new(&scaled, (dw, dh)));
+                if frame_idx % 60 == 0 {
+                    encoder.force_intra_frame();
+                }
+                if let Ok(bs) = encoder.encode(&yuv) {
+                    let ft = bs.frame_type();
+                    if ft != FrameType::Skip && ft != FrameType::Invalid {
+                        encoded_buf.clear();
+                        bs.write_vec(&mut encoded_buf);
+                        if !encoded_buf.is_empty() {
+                            let is_key = matches!(ft, FrameType::IDR | FrameType::I);
+                            on_frame(wrap_h264_packet(is_key, &encoded_buf));
+                        }
+                    }
+                }
+                frame_idx += 1;
             }
-            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-            for px in bgra.chunks_exact(4) {
-                rgb.push(px[2]);
-                rgb.push(px[1]);
-                rgb.push(px[0]);
+            if let Some(rem) = interval.checked_sub(started.elapsed()) {
+                std::thread::sleep(rem);
             }
-            let img = ImageBuffer::<Rgb<u8>, _>::from_raw(w as u32, h as u32, rgb)
-                .ok_or("Invalid Windows screen buffer")?;
-            let max_w = 1280u32;
-            let resized = if (w as u32) > max_w {
-                let new_h = ((h as u64) * (max_w as u64) / (w as u64)).max(1) as u32;
-                image::imageops::resize(&img, max_w, new_h, FilterType::Triangle)
-            } else {
-                img
-            };
-            let mut out = Vec::with_capacity(96 * 1024);
-            let mut enc = JpegEncoder::new_with_quality(&mut out, 72);
-            enc.encode(
-                resized.as_raw(),
-                resized.width(),
-                resized.height(),
-                image::ExtendedColorType::Rgb8,
-            )
-            .map_err(|e| format!("JPEG encode failed: {e}"))?;
-            Ok(out)
         }
     }
 
-    #[cfg(all(unix, not(target_os = "android")))]
-    fn capture_desktop_jpeg() -> Result<Vec<u8>, String> {
-        use std::process::Command;
-
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            if let Ok(out) = Command::new("grim").args(["-t", "jpeg", "-q", "72", "-"]).output() {
-                if out.status.success() && !out.stdout.is_empty() {
-                    return Ok(out.stdout);
-                }
+    #[cfg(target_os = "windows")]
+    fn downscale_bgra_even(src: &[u8], w: usize, h: usize, max_w: usize) -> (usize, usize, Vec<u8>) {
+        let mut dw = if w > max_w { max_w } else { w };
+        let mut dh = (h * dw) / w;
+        dw = (dw & !1).max(16);
+        dh = (dh & !1).max(16);
+        if dw == w && dh == h {
+            return (w, h, src.to_vec());
+        }
+        let mut out = vec![0u8; dw * dh * 4];
+        for y in 0..dh {
+            let sy = (y * h) / dh;
+            for x in 0..dw {
+                let sx = (x * w) / dw;
+                let si = (sy * w + sx) * 4;
+                let di = (y * dw + x) * 4;
+                out[di..di + 4].copy_from_slice(&src[si..si + 4]);
             }
         }
+        (dw, dh, out)
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn run_desktop_h264_capture(stop: Arc<AtomicBool>, on_frame: StreamFrameCb) {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        // 1. Primary Linux X11 path: single persistent ffmpeg x11grab -> 30 fps H.264 Annex-B pipe.
         if let Ok(display) = std::env::var("DISPLAY") {
-            if let Ok(out) = Command::new("ffmpeg")
+            if let Ok(mut child) = Command::new("ffmpeg")
                 .args([
                     "-loglevel",
                     "error",
                     "-f",
                     "x11grab",
+                    "-framerate",
+                    "30",
                     "-i",
                     &display,
-                    "-vframes",
-                    "1",
                     "-vf",
-                    "scale='min(1280,iw)':-2",
+                    "scale='min(1280,iw)':-2,format=yuv420p",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-profile:v",
+                    "baseline",
+                    "-level",
+                    "3.1",
+                    "-g",
+                    "60",
+                    "-keyint_min",
+                    "60",
+                    "-sc_threshold",
+                    "0",
+                    "-b:v",
+                    "2200k",
+                    "-maxrate",
+                    "2800k",
+                    "-bufsize",
+                    "1200k",
+                    "-x264-params",
+                    "repeat-headers=1:annexb=1",
                     "-f",
-                    "image2pipe",
-                    "-vcodec",
-                    "mjpeg",
-                    "-q:v",
-                    "7",
-                    "-",
+                    "h264",
+                    "pipe:1",
                 ])
-                .output()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
             {
-                if out.status.success() && !out.stdout.is_empty() {
-                    return Ok(out.stdout);
+                if let Some(mut stdout) = child.stdout.take() {
+                    let mut raw = Vec::<u8>::with_capacity(128 * 1024);
+                    let mut au = Vec::<u8>::with_capacity(64 * 1024);
+                    let mut au_is_key = false;
+                    let mut chunk = [0u8; 16384];
+                    while !stop.load(Ordering::Relaxed) {
+                        match stdout.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&chunk[..n]);
+                                drain_annex_b_aus(&mut raw, &mut au, &mut au_is_key, &on_frame);
+                            }
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
                 }
-            }
-            if let Ok(out) = Command::new("import")
-                .args(["-window", "root", "-resize", "1280x720>", "-quality", "72", "jpg:-"])
-                .output()
-            {
-                if out.status.success() && !out.stdout.is_empty() {
-                    return Ok(out.stdout);
-                }
+                let _ = child.kill();
+                let _ = child.wait();
             }
         }
-        #[cfg(target_os = "macos")]
-        {
-            let tmp = std::env::temp_dir().join("ripcord_cap.jpg");
-            if let Ok(st) = Command::new("screencapture")
-                .args(["-x", "-t", "jpg", tmp.to_str().unwrap_or("/tmp/ripcord_cap.jpg")])
-                .status()
-            {
-                if st.success() {
-                    if let Ok(bytes) = std::fs::read(&tmp) {
-                        let _ = std::fs::remove_file(&tmp);
-                        return Ok(bytes);
+
+        // 2. Wayland fallback: grim PNG/PPM -> OpenH264 real-time screen encoder.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            use openh264::{
+                encoder::FrameType,
+                formats::{RgbSliceU8, YUVBuffer},
+            };
+            if let Ok(mut encoder) = make_h264_encoder() {
+                let interval = std::time::Duration::from_millis(66);
+                let mut frame_idx = 0u64;
+                let mut encoded_buf = Vec::with_capacity(64 * 1024);
+                while !stop.load(Ordering::Relaxed) {
+                    let started = std::time::Instant::now();
+                    let Ok(out) = Command::new("grim").args(["-t", "ppm", "-"]).output() else {
+                        break;
+                    };
+                    if !out.status.success() || out.stdout.is_empty() {
+                        break;
+                    }
+                    if let Ok(img) = image::load_from_memory(&out.stdout) {
+                        let rgb = img.to_rgb8();
+                        let (w, h) = rgb.dimensions();
+                        let max_w = 1280u32;
+                        let target_w = (w.min(max_w) & !1).max(16);
+                        let target_h = (((h as u64 * target_w as u64) / w.max(1) as u64) as u32 & !1)
+                            .max(16);
+                        let resized = if target_w != w || target_h != h {
+                            image::imageops::resize(
+                                &rgb,
+                                target_w,
+                                target_h,
+                                image::imageops::FilterType::Triangle,
+                            )
+                        } else {
+                            rgb
+                        };
+                        let yuv = YUVBuffer::from_rgb8_source(RgbSliceU8::new(
+                            resized.as_raw(),
+                            (resized.width() as usize, resized.height() as usize),
+                        ));
+                        if frame_idx % 30 == 0 {
+                            encoder.force_intra_frame();
+                        }
+                        if let Ok(bs) = encoder.encode(&yuv) {
+                            let ft = bs.frame_type();
+                            if ft != FrameType::Skip && ft != FrameType::Invalid {
+                                encoded_buf.clear();
+                                bs.write_vec(&mut encoded_buf);
+                                if !encoded_buf.is_empty() {
+                                    let is_key = matches!(ft, FrameType::IDR | FrameType::I);
+                                    on_frame(wrap_h264_packet(is_key, &encoded_buf));
+                                }
+                            }
+                        }
+                        frame_idx += 1;
+                    }
+                    if let Some(rem) = interval.checked_sub(started.elapsed()) {
+                        std::thread::sleep(rem);
                     }
                 }
             }
         }
-        Err("Screen share requires grim (Wayland), ffmpeg, or ImageMagick import (X11)".into())
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn drain_annex_b_aus(
+        raw: &mut Vec<u8>,
+        au: &mut Vec<u8>,
+        au_is_key: &mut bool,
+        on_frame: &StreamFrameCb,
+    ) {
+        let mut starts: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i + 3 < raw.len() {
+            if raw[i] == 0 && raw[i + 1] == 0 {
+                if raw[i + 2] == 1 {
+                    starts.push((i, 3));
+                    i += 3;
+                    continue;
+                } else if i + 3 < raw.len() && raw[i + 2] == 0 && raw[i + 3] == 1 {
+                    starts.push((i, 4));
+                    i += 4;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if starts.len() < 2 {
+            return;
+        }
+        for pair in starts.windows(2) {
+            let (s0, sc_len) = pair[0];
+            let (s1, _) = pair[1];
+            if s0 + sc_len >= s1 {
+                continue;
+            }
+            let nal_type = raw[s0 + sc_len] & 0x1f;
+            au.extend_from_slice(&raw[s0..s1]);
+            if nal_type == 5 {
+                *au_is_key = true;
+            }
+            if nal_type == 1 || nal_type == 5 {
+                on_frame(wrap_h264_packet(*au_is_key, au));
+                au.clear();
+                *au_is_key = false;
+            }
+        }
+        let keep_from = starts.last().unwrap().0;
+        raw.drain(..keep_from);
     }
 }
 
@@ -345,6 +510,10 @@ mod imp {
         fn rtc_toggle_screen_share();
         #[wasm_bindgen(js_namespace = ["window", "__vibenetRtc"], js_name = handleSignal)]
         fn rtc_handle_signal(from_device_id: &str, payload_json: &str);
+        #[wasm_bindgen(js_namespace = ["window", "__vibenetRtc"], js_name = handleRelayVideo)]
+        fn rtc_handle_relay_video(device_id: &str, is_keyframe: bool, data: &[u8]);
+        #[wasm_bindgen(js_namespace = ["window", "__vibenetRtc"], js_name = removeRelayVideo)]
+        fn rtc_remove_relay_video(device_id: &str);
 
         #[wasm_bindgen(js_namespace = window, js_name = __vibenetPickFile)]
         fn web_pick_file(cb: &js_sys::Function);
@@ -484,6 +653,14 @@ mod imp {
             if let Ok(json) = serde_json::to_string(payload) {
                 rtc_handle_signal(from_device_id, &json);
             }
+        }
+
+        pub fn handle_relay_video(&self, device_id: &str, is_keyframe: bool, annex_b: &[u8]) {
+            rtc_handle_relay_video(device_id, is_keyframe, annex_b);
+        }
+
+        pub fn remove_relay_video(&self, device_id: &str) {
+            rtc_remove_relay_video(device_id);
         }
 
         pub fn supports_media(&self) -> bool {

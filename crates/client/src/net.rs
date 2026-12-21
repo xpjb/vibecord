@@ -42,6 +42,12 @@ pub enum NetCommand {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamCodec {
+    Jpeg,
+    H264,
+}
+
 #[derive(Debug)]
 pub enum NetEvent {
     Redeemed {
@@ -59,23 +65,41 @@ pub enum NetEvent {
     },
     StreamFrame {
         device_id: String,
-        jpeg: Vec<u8>,
+        codec: StreamCodec,
+        keyframe: bool,
+        data: Vec<u8>,
     },
     FeedbackSent,
     Error(String),
 }
 
-pub fn decode_stream_packet(bytes: &[u8]) -> Option<(String, Vec<u8>)> {
-    if bytes.len() < 4 || bytes[0] != 0x01 {
-        return None;
+pub fn decode_stream_packet(bytes: &[u8]) -> Option<(String, StreamCodec, bool, Vec<u8>)> {
+    match *bytes.first()? {
+        0x01 => {
+            if bytes.len() < 4 {
+                return None;
+            }
+            let id_len = u16::from_be_bytes([bytes[1], bytes[2]]) as usize;
+            if bytes.len() <= 3 + id_len {
+                return None;
+            }
+            let device_id = std::str::from_utf8(&bytes[3..3 + id_len]).ok()?.to_owned();
+            Some((device_id, StreamCodec::Jpeg, true, bytes[3 + id_len..].to_vec()))
+        }
+        0x02 => {
+            if bytes.len() < 5 {
+                return None;
+            }
+            let keyframe = (bytes[1] & 1) != 0;
+            let id_len = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
+            if bytes.len() <= 4 + id_len {
+                return None;
+            }
+            let device_id = std::str::from_utf8(&bytes[4..4 + id_len]).ok()?.to_owned();
+            Some((device_id, StreamCodec::H264, keyframe, bytes[4 + id_len..].to_vec()))
+        }
+        _ => None,
     }
-    let id_len = u16::from_be_bytes([bytes[1], bytes[2]]) as usize;
-    if bytes.len() <= 3 + id_len {
-        return None;
-    }
-    let device_id = std::str::from_utf8(&bytes[3..3 + id_len]).ok()?.to_owned();
-    let jpeg = bytes[3 + id_len..].to_vec();
-    Some((device_id, jpeg))
 }
 
 pub fn ws_url_for(server_url: &str) -> String {
@@ -231,12 +255,14 @@ mod imp {
                                                     }
                                                 }
                                                 Ok(WsMessage::Binary(bytes)) => {
-                                                    if let Some((device_id, jpeg)) =
+                                                    if let Some((device_id, codec, keyframe, data)) =
                                                         decode_stream_packet(&bytes)
                                                     {
                                                         let _ = ev_tx_c.send(NetEvent::StreamFrame {
                                                             device_id,
-                                                            jpeg,
+                                                            codec,
+                                                            keyframe,
+                                                            data,
                                                         });
                                                         waker_c.wake();
                                                     }
@@ -573,10 +599,15 @@ mod imp {
                             }
                         } else if let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
                             let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-                            if let Some((device_id, jpeg)) = decode_stream_packet(&bytes) {
-                                events_msg
-                                    .borrow_mut()
-                                    .push(NetEvent::StreamFrame { device_id, jpeg });
+                            if let Some((device_id, codec, keyframe, data)) =
+                                decode_stream_packet(&bytes)
+                            {
+                                events_msg.borrow_mut().push(NetEvent::StreamFrame {
+                                    device_id,
+                                    codec,
+                                    keyframe,
+                                    data,
+                                });
                                 waker_msg.wake();
                             }
                         }

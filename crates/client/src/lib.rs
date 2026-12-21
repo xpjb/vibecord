@@ -18,7 +18,7 @@ use chad::{Config, RedrawMode};
 pub fn run_native() -> Result<(), String> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cfg = Config {
-        title: "Ripcord".into(),
+        title: "Vibecord".into(),
         size: (1220, 780),
         redraw: RedrawMode::OnDemand,
         ..Default::default()
@@ -43,7 +43,7 @@ pub fn start_web(sans: Vec<u8>, bold: Vec<u8>, italic: Vec<u8>, mono: Vec<u8>) -
     };
     let mut fonts_opt = Some(fonts);
     let cfg = Config {
-        title: "Ripcord".into(),
+        title: "Vibecord".into(),
         size: (1280, 800),
         redraw: RedrawMode::OnDemand,
         ..Default::default()

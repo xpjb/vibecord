@@ -204,7 +204,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Ripcord Admin</title>
+<title>Vibecord Admin</title>
 <style>
   :root { color-scheme: dark; --bg:#12151b; --card:#191e27; --border:#273040; --fg:#e5ebf5; --muted:#8c9ab0; --accent:#4ea8de; --danger:#e06c75; --ok:#6cc68c; }
   * { box-sizing: border-box; }
@@ -237,7 +237,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 </head>
 <body>
 <h1>
-  <span>Ripcord Admin Dashboard</span>
+  <span>Vibecord Admin Dashboard</span>
   <button onclick="refreshAll()">Refresh</button>
 </h1>
 <div class="stats" id="stats">Loading...</div>
@@ -395,8 +395,8 @@ async function refreshAll() {
     api('/admin/api/invites'),
     api('/admin/api/feedback')
   ]);
-  document.title = (st.server_name || 'Ripcord') + ' Admin';
-  document.querySelector('h1 span').textContent = (st.server_name || 'Ripcord') + ' Admin Dashboard';
+  document.title = (st.server_name || 'Vibecord') + ' Admin';
+  document.querySelector('h1 span').textContent = (st.server_name || 'Vibecord') + ' Admin Dashboard';
   document.getElementById('stats').innerHTML = `
     <span>Server: <strong>${esc(st.server_name)}</strong></span>
     <span>Public URL: <strong>${esc(st.public_url)}</strong></span>

@@ -175,11 +175,34 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
     let chat_rgba = app.read_rgba8().expect("read chat frame");
     assert_ne!(chat_rgba, modal_rgba);
 
-    // 3. Forum thread list renders cleanly.
+    // 3. Real H.264 encode -> decode -> GPU YUV420 shader live stream stage renders cleanly.
+    let (sw, sh) = (320usize, 180usize);
+    let mut rgb = vec![0u8; sw * sh * 3];
+    for y in 0..sh {
+        for x in 0..sw {
+            let i = (y * sw + x) * 3;
+            rgb[i] = ((x * 255) / sw) as u8;
+            rgb[i + 1] = ((y * 255) / sh) as u8;
+            rgb[i + 2] = 180;
+        }
+    }
+    let yuv = openh264::formats::YUVBuffer::from_rgb8_source(
+        openh264::formats::RgbSliceU8::new(&rgb, (sw, sh)),
+    );
+    let mut enc = openh264::encoder::Encoder::new().expect("openh264 encoder");
+    let bs = enc.encode(&yuv).expect("encode h264 frame");
+    let annex_b = bs.to_vec();
+    assert!(!annex_b.is_empty());
+    assert!(app.app.inject_demo_h264_stream(&app.ctx, "dev-alex", &annex_b));
+    app.step(1.0 / 60.0);
+    let stream_rgba = app.read_rgba8().expect("read live stream frame");
+    assert_ne!(stream_rgba, chat_rgba);
+
+    // 4. Forum thread list renders cleanly.
     app.app.select_channel_by_index(1);
     app.step(1.0 / 60.0);
     let forum_rgba = app.read_rgba8().expect("read forum frame");
-    assert_ne!(forum_rgba, chat_rgba);
+    assert_ne!(forum_rgba, stream_rgba);
 
     if let Ok(dir) = std::env::var("VIBENET_DUMP_SCREENSHOTS") {
         let dir = std::path::PathBuf::from(dir);
