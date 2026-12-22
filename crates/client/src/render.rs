@@ -1266,6 +1266,40 @@ impl Renderer {
         nearest.map(|(pt, _, _)| pt)
     }
 
+    /// Strict hit-test: returns a text position only when `point` actually lands on (or within
+    /// tight margin of) a visible markdown glyph box, never snapping from empty space.
+    pub fn text_at(&self, point: Vec2, max_dy: f32, max_dx: f32) -> Option<TextPoint> {
+        let mut best: Option<(TextPoint, f32, f32)> = None;
+        for key in &self.message_order {
+            let Some((scene, clip)) = self.scenes.get(key) else {
+                continue;
+            };
+            if !contains(*clip, point) {
+                continue;
+            }
+            let Some(m) = self.markdown.get(key) else {
+                continue;
+            };
+            if let Some((byte, dy, dx)) = m.preview.nearest_source(scene, point, &self.text, &m.doc)
+                && dy <= max_dy
+                && dx <= max_dx
+                && best
+                    .as_ref()
+                    .is_none_or(|(_, y, x)| dy < *y || (dy == *y && dx < *x))
+            {
+                best = Some((
+                    TextPoint {
+                        key: key.clone(),
+                        byte,
+                    },
+                    dy,
+                    dx,
+                ));
+            }
+        }
+        best.map(|(pt, _, _)| pt)
+    }
+
     fn selection_range(&self, key: &str) -> Option<std::ops::Range<usize>> {
         let s = self.selection.as_ref()?;
         let a = self.message_order.iter().position(|k| k == &s.anchor.key)?;

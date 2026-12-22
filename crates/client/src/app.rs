@@ -266,6 +266,10 @@ pub struct VibenetApp {
     reaction_picker_msg: Option<String>,
     mobile_action_msg: Option<String>,
     touch_selection_active: bool,
+    last_input_touch: bool,
+    last_tap_ms: i64,
+    last_tap_pos: Vec2,
+    tap_count: u8,
     controls: Controls,
     hit_rects: Vec<(Hit, Rect)>,
     cursor: Vec2,
@@ -370,6 +374,10 @@ impl VibenetApp {
             reaction_picker_msg: None,
             mobile_action_msg: None,
             touch_selection_active: false,
+            last_input_touch: false,
+            last_tap_ms: 0,
+            last_tap_pos: Vec2::default(),
+            tap_count: 0,
             controls: Controls::default(),
             hit_rects: Vec::new(),
             cursor: Vec2::default(),
@@ -3146,16 +3154,18 @@ impl ChadApp for VibenetApp {
                         self.body_scroll.stop();
                         self.minimap.cancel();
                         self.reaction_picker_msg = None;
-                        let msg_id = match hit {
-                            Some(Hit::MessageBubble(id)) => Some(id),
-                            _ => self.renderer.nearest_text(start).map(|p| p.key),
-                        };
-                        self.mobile_action_msg = msg_id;
-                        if let Some(pt) = self.renderer.nearest_text(start) {
+                        if let Some(pt) = self.renderer.text_at(start, 8.0 * scale, 14.0 * scale) {
+                            self.mobile_action_msg = Some(pt.key.clone());
                             self.renderer.select_word_at(&pt);
                             self.selecting_messages = true;
                             t.selection = Some(TouchSelectionDrag::MessageLongPress);
                             self.touch_selection_active = true;
+                        } else if let Some(Hit::MessageBubble(id)) = hit
+                            && !id.starts_with("__outbox:")
+                        {
+                            self.renderer.clear_selection();
+                            self.touch_selection_active = false;
+                            self.mobile_action_msg = Some(id);
                         }
                         animated = true;
                     }
@@ -3377,6 +3387,7 @@ impl ChadApp for VibenetApp {
                 }
             }
             WindowEvent::PointerMoved { position, .. } => {
+                self.last_input_touch = false;
                 self.cursor = Vec2::new(position.x as f32, position.y as f32);
                 if let Some(auto) = &mut self.autoscroll {
                     auto.pointer = self.cursor;
@@ -3440,6 +3451,8 @@ impl ChadApp for VibenetApp {
                 button: ButtonSource::Touch { finger_id, .. },
                 ..
             } => {
+                self.last_input_touch = true;
+                self.controls.move_pointer(None);
                 let pos = Vec2::new(position.x as f32, position.y as f32);
                 self.cursor = pos;
                 let fid = finger_id.into_raw();
@@ -3575,7 +3588,6 @@ impl ChadApp for VibenetApp {
                     selection: None,
                 });
                 let hit = hit_test(&self.hit_rects, pos);
-                self.controls.move_pointer(hit.clone());
                 self.controls.press(hit);
                 ctx.request_redraw();
             }
@@ -3585,8 +3597,10 @@ impl ChadApp for VibenetApp {
                 button: ButtonSource::Touch { finger_id, .. },
                 ..
             } => {
+                self.last_input_touch = true;
                 let pos = Vec2::new(position.x as f32, position.y as f32);
                 self.cursor = pos;
+                let scale = ctx.scale_factor() as f32;
                 let fid = finger_id.into_raw();
                 if self.minimap.touch_finger == Some(fid) {
                     if self.minimap.release() {
@@ -3610,44 +3624,106 @@ impl ChadApp for VibenetApp {
                 }
                 let was_scrolling = ended.as_ref().is_some_and(|t| t.scrolling);
                 if !was_scrolling {
+                    let now_ms = Utc::now().timestamp_millis();
+                    let dx = pos.x - self.last_tap_pos.x;
+                    let dy = pos.y - self.last_tap_pos.y;
+                    if now_ms - self.last_tap_ms <= 420 && (dx * dx + dy * dy).sqrt() <= 24.0 * scale {
+                        self.tap_count = (self.tap_count % 3) + 1;
+                    } else {
+                        self.tap_count = 1;
+                    }
+                    self.last_tap_ms = now_ms;
+                    self.last_tap_pos = pos;
+                    let taps = self.tap_count;
+
                     let hit = hit_test(&self.hit_rects, pos);
-                    let keep_mobile_ui = matches!(
-                        hit,
-                        Some(
-                            Hit::CopySelection
-                                | Hit::CopyMessage(_)
-                                | Hit::ReplyMessage(_)
-                                | Hit::EditMessage(_)
-                                | Hit::DeleteMessage(_)
-                                | Hit::OpenReactionPicker(_)
-                                | Hit::ToggleReaction { .. }
-                        )
-                    );
-                    if !keep_mobile_ui {
+                    if let Some(activated) = self.controls.release(hit) {
+                        match activated {
+                            Hit::MessageBubble(ref msg_id) if !msg_id.starts_with("__outbox:") => {
+                                self.reaction_picker_msg = None;
+                                self.focus = Focus::None;
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    self.web_ime_focused = false;
+                                    crate::platform::blur_web_ime();
+                                }
+                                #[cfg(target_os = "android")]
+                                ctx.hide_keyboard();
+                                if taps == 1
+                                    && let Some(url) = self.renderer.hit_markdown_link(msg_id, pos)
+                                {
+                                    self.mobile_action_msg = None;
+                                    self.touch_selection_active = false;
+                                    self.renderer.clear_selection();
+                                    open_url(&url);
+                                } else if taps == 2
+                                    && let Some(pt) =
+                                        self.renderer.text_at(pos, 10.0 * scale, 16.0 * scale)
+                                {
+                                    self.renderer.select_word_at(&pt);
+                                    self.touch_selection_active = true;
+                                    self.mobile_action_msg = Some(msg_id.clone());
+                                } else if taps >= 3
+                                    && let Some(pt) =
+                                        self.renderer.text_at(pos, 10.0 * scale, 16.0 * scale)
+                                {
+                                    self.renderer.select_message(&pt.key);
+                                    self.touch_selection_active = true;
+                                    self.mobile_action_msg = Some(msg_id.clone());
+                                } else if self.mobile_action_msg.as_deref() == Some(msg_id.as_str())
+                                    && !self.renderer.has_non_empty_selection()
+                                {
+                                    self.mobile_action_msg = None;
+                                    self.touch_selection_active = false;
+                                } else {
+                                    self.renderer.clear_selection();
+                                    self.touch_selection_active = false;
+                                    self.mobile_action_msg = Some(msg_id.clone());
+                                }
+                                ctx.request_redraw();
+                            }
+                            other => {
+                                let keep_mobile_ui = matches!(
+                                    other,
+                                    Hit::CopySelection
+                                        | Hit::CopyMessage(_)
+                                        | Hit::ReplyMessage(_)
+                                        | Hit::EditMessage(_)
+                                        | Hit::DeleteMessage(_)
+                                        | Hit::OpenReactionPicker(_)
+                                        | Hit::ToggleReaction { .. }
+                                );
+                                if !keep_mobile_ui {
+                                    self.mobile_action_msg = None;
+                                    self.touch_selection_active = false;
+                                    self.renderer.clear_selection();
+                                    self.reaction_picker_msg = None;
+                                }
+                                if matches!(
+                                    other,
+                                    Hit::Composer | Hit::ModalField(_) | Hit::ForumPostField(_)
+                                ) {
+                                    let chain = self.renderer.ui_regular;
+                                    if let Some(ed) = editor_for_hit_in(
+                                        &other,
+                                        &mut self.modal,
+                                        &mut self.forum_title,
+                                        &mut self.forum_body,
+                                        &mut self.composer,
+                                    ) {
+                                        ed.mouse_down(&mut self.renderer.text, chain, pos, taps, false);
+                                    }
+                                    self.touch_selection_active = taps >= 2;
+                                }
+                                self.activate_hit(other.clone(), ctx);
+                                self.request_soft_keyboard(&other);
+                            }
+                        }
+                    } else {
                         self.mobile_action_msg = None;
                         self.touch_selection_active = false;
                         self.renderer.clear_selection();
                         self.reaction_picker_msg = None;
-                    }
-                    if let Some(activated) = self.controls.release(hit) {
-                        if matches!(
-                            activated,
-                            Hit::Composer | Hit::ModalField(_) | Hit::ForumPostField(_)
-                        ) {
-                            let chain = self.renderer.ui_regular;
-                            if let Some(ed) = editor_for_hit_in(
-                                &activated,
-                                &mut self.modal,
-                                &mut self.forum_title,
-                                &mut self.forum_body,
-                                &mut self.composer,
-                            ) {
-                                ed.hit(&mut self.renderer.text, chain, pos, false);
-                            }
-                        }
-                        self.activate_hit(activated.clone(), ctx);
-                        self.request_soft_keyboard(&activated);
-                    } else {
                         self.focus = Focus::None;
                         #[cfg(target_arch = "wasm32")]
                         {
@@ -3659,7 +3735,6 @@ impl ChadApp for VibenetApp {
                         ctx.request_redraw();
                     }
                 } else {
-                    let scale = ctx.scale_factor() as f32;
                     let now = now_secs();
                     if ended.is_some_and(|t| t.in_sidebar) {
                         self.sidebar_motion.end_drag(now, scale);
@@ -3730,6 +3805,7 @@ impl ChadApp for VibenetApp {
                 button: ButtonSource::Mouse(MouseButton::Left),
                 ..
             } => {
+                self.last_input_touch = false;
                 #[cfg(target_arch = "wasm32")]
                 {
                     self.web_ime_focused = false;
@@ -3848,7 +3924,7 @@ impl ChadApp for VibenetApp {
                 if is_body_text {
                     let scale = ctx.scale_factor() as f32;
                     if contains(self.last_body_rect, self.cursor)
-                        && let Some(pt) = self.renderer.nearest_text(self.cursor)
+                        && let Some(pt) = self.renderer.text_at(self.cursor, 8.0 * scale, 14.0 * scale)
                     {
                         let now_ms = Utc::now().timestamp_millis();
                         let dx = self.cursor.x - self.last_click_pos.x;
@@ -5062,7 +5138,8 @@ impl ChadApp for VibenetApp {
                         let is_outbox = msg.id.starts_with("__outbox:");
                         let is_hovered = !is_outbox
                             && !self.selecting_messages
-                            && (hovered_msg.as_deref() == Some(msg.id.as_str())
+                            && ((!self.last_input_touch
+                                && hovered_msg.as_deref() == Some(msg.id.as_str()))
                                 || picker_msg.as_deref() == Some(msg.id.as_str())
                                 || mobile_msg.as_deref() == Some(msg.id.as_str()));
                         self.paint_message_row(
@@ -5083,9 +5160,13 @@ impl ChadApp for VibenetApp {
                             is_hovered,
                             false,
                         );
-                        if mobile_msg.as_deref() == Some(msg.id.as_str()) {
+                        if mobile_msg.as_deref() == Some(msg.id.as_str()) && !is_outbox {
                             mobile_anchor = Some((msg.id.clone(), row_rect, lay.is_self));
-                        } else if is_hovered && mobile_msg.is_none() && !self.touch_selection_active {
+                        } else if !self.last_input_touch
+                            && is_hovered
+                            && mobile_msg.is_none()
+                            && !self.touch_selection_active
+                        {
                             hovered_toolbar = Some((msg.id.clone(), row_rect, lay.is_self));
                         }
                         if picker_msg.as_deref() == Some(msg.id.as_str()) {
