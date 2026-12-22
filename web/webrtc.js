@@ -512,12 +512,45 @@ class VibenetIme {
     this.onEnter = null;
     this.onPasteText = null;
     this.onPasteImage = null;
+    this.onDropFile = null;
+    this.onDragHover = null;
+    this.dragDepth = 0;
     this.composing = false;
     this.compStart = -1;
     this.multiline = false;
     this.lastText = "";
     this.lastAnchor = 0;
     this.lastFocus = 0;
+    const hasFiles = (dt) => dt && dt.types && Array.from(dt.types).includes("Files");
+    window.addEventListener("dragenter", (ev) => {
+      if (!hasFiles(ev.dataTransfer)) return;
+      ev.preventDefault();
+      this.dragDepth += 1;
+      if (this.dragDepth === 1 && this.onDragHover) this.onDragHover(true);
+    });
+    window.addEventListener("dragover", (ev) => {
+      if (!hasFiles(ev.dataTransfer)) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+    });
+    window.addEventListener("dragleave", (ev) => {
+      if (this.dragDepth <= 0) return;
+      this.dragDepth -= 1;
+      if (this.dragDepth === 0 && this.onDragHover) this.onDragHover(false);
+    });
+    window.addEventListener("drop", (ev) => {
+      const hadDrag = this.dragDepth > 0;
+      this.dragDepth = 0;
+      if (hadDrag && this.onDragHover) this.onDragHover(false);
+      const dt = ev.dataTransfer;
+      if (!dt || !dt.files || dt.files.length === 0) return;
+      ev.preventDefault();
+      const file = dt.files[0];
+      if (!file || !this.onDropFile) return;
+      file.arrayBuffer().then((buf) => {
+        this.onDropFile(file.name || "drop.bin", file.type || "application/octet-stream", new Uint8Array(buf));
+      });
+    });
     window.addEventListener("paste", (ev) => {
       const dt = ev.clipboardData;
       if (!dt) return;
@@ -609,11 +642,13 @@ class VibenetIme {
     this.onSync(text, anchor, focus, compStart, compEnd);
   }
 
-  configure(onSync, onEnter, onPasteText, onPasteImage) {
+  configure(onSync, onEnter, onPasteText, onPasteImage, onDropFile, onDragHover) {
     this.onSync = onSync;
     this.onEnter = onEnter;
     this.onPasteText = onPasteText || null;
     this.onPasteImage = onPasteImage || null;
+    this.onDropFile = onDropFile || null;
+    this.onDragHover = onDragHover || null;
   }
 
   focus(multiline, text, anchorU16, focusU16) {

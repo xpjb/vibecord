@@ -273,7 +273,7 @@ mod imp {
                                             });
 
                                             let mut heartbeat = tokio::time::interval(
-                                                std::time::Duration::from_secs(15),
+                                                std::time::Duration::from_secs(8),
                                             );
                                             heartbeat.tick().await;
                                             let mut awaiting_pong = false;
@@ -885,7 +885,7 @@ mod imp {
             }
         }) as Box<dyn FnMut()>);
         if let Ok(id) =
-            win.set_interval_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 15_000)
+            win.set_interval_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 8_000)
         {
             let mut st = state.borrow_mut();
             st.heartbeat_timer = Some(id);
@@ -984,7 +984,7 @@ mod imp {
                     }) as Box<dyn FnOnce()>);
                     if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                         cb.as_ref().unchecked_ref(),
-                        5_000,
+                        2_500,
                     ) {
                         state.borrow_mut().probe_timer = Some(id);
                         cb.forget();
@@ -1029,6 +1029,20 @@ mod imp {
                 );
                 env_closures.push(on_online.into_js_value());
 
+                let ws_focus = ws.clone();
+                let on_focus = Closure::wrap(Box::new(move |_e: web_sys::Event| {
+                    probe_or_reconnect(&ws_focus);
+                }) as Box<dyn FnMut(_)>);
+                let _ = win.add_event_listener_with_callback(
+                    "focus",
+                    on_focus.as_ref().unchecked_ref(),
+                );
+                let _ = win.add_event_listener_with_callback(
+                    "pageshow",
+                    on_focus.as_ref().unchecked_ref(),
+                );
+                env_closures.push(on_focus.into_js_value());
+
                 if let Some(doc) = win.document() {
                     let ws_vis = ws.clone();
                     let doc_c = doc.clone();
@@ -1062,11 +1076,34 @@ mod imp {
                     st.detach_socket();
                 }
                 NetCommand::Send(frame) => {
-                    if let Some(ws) = &self.ws.borrow().socket
-                        && ws.ready_state() == web_sys::WebSocket::OPEN
-                    {
-                        if let Ok(json) = serde_json::to_string(&frame) {
-                            let _ = ws.send_with_str(&json);
+                    let failed = {
+                        let st = self.ws.borrow();
+                        match &st.socket {
+                            Some(ws) if ws.ready_state() == web_sys::WebSocket::OPEN => {
+                                if let Ok(json) = serde_json::to_string(&frame) {
+                                    ws.send_with_str(&json).is_err()
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => st.target.is_some(),
+                        }
+                    };
+                    if failed {
+                        let should_dial = {
+                            let mut st = self.ws.borrow_mut();
+                            let had_socket = st.socket.is_some();
+                            if had_socket {
+                                st.detach_socket();
+                                st.events.borrow_mut().push(NetEvent::Disconnected(
+                                    "connection lost".into(),
+                                ));
+                                st.waker.wake();
+                            }
+                            st.target.is_some() && st.retry_timer.is_none()
+                        };
+                        if should_dial {
+                            dial_ws(&self.ws);
                         }
                     }
                 }

@@ -21,18 +21,48 @@ window.addEventListener("error", (ev) => fail(ev.error ?? ev.message));
 window.addEventListener("unhandledrejection", (ev) => fail(ev.reason));
 
 function bindVisualViewport() {
+  let settleTimer = null;
   const sync = () => {
-    const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
-    document.documentElement.style.height = `${Math.round(h)}px`;
-    document.body.style.height = `${Math.round(h)}px`;
+    const vv = window.visualViewport;
+    const canvas = document.querySelector("canvas");
+    // On Android Chrome/Brave, interactive-widget=resizes-content shrinks window.innerHeight
+    // cleanly to the exact keyboard top; forcing vv.height there leaves a ~48dp bottom gap.
+    // On iOS Safari (which ignores interactive-widget), vv.height shrinks well below innerHeight.
+    if (vv && window.innerHeight - vv.height > 80) {
+      const h = `${Math.round(vv.height)}px`;
+      const top = `${Math.round(vv.offsetTop)}px`;
+      document.documentElement.style.height = h;
+      document.body.style.height = h;
+      document.body.style.top = top;
+      if (canvas) {
+        canvas.style.height = h;
+        canvas.style.top = top;
+      }
+    } else {
+      document.documentElement.style.height = "";
+      document.body.style.height = "";
+      document.body.style.top = "";
+      if (canvas) {
+        canvas.style.height = "100%";
+        canvas.style.top = "0";
+      }
+    }
     window.scrollTo(0, 0);
     window.dispatchEvent(new Event("resize"));
   };
-  if (window.visualViewport) {
-    window.visualViewport.addEventListener("resize", sync);
-    window.visualViewport.addEventListener("scroll", sync);
+  const scheduleSync = () => {
     sync();
+    if (settleTimer) clearTimeout(settleTimer);
+    settleTimer = setTimeout(sync, 180);
+  };
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", scheduleSync);
+    window.visualViewport.addEventListener("scroll", scheduleSync);
   }
+  window.addEventListener("resize", sync);
+  window.addEventListener("focusin", scheduleSync);
+  window.addEventListener("focusout", scheduleSync);
+  sync();
 }
 
 async function fetchWithProgress(url, onBytes) {

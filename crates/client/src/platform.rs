@@ -524,6 +524,8 @@ mod imp {
             on_enter: &js_sys::Function,
             on_paste_text: &js_sys::Function,
             on_paste_image: &js_sys::Function,
+            on_drop_file: &js_sys::Function,
+            on_drag_hover: &js_sys::Function,
         );
         #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = focus)]
         fn ime_focus(multiline: bool, text: &str, anchor_u16: u32, focus_u16: u32);
@@ -559,6 +561,8 @@ mod imp {
         on_enter: impl Fn(bool) + 'static,
         on_paste_text: impl Fn(String) + 'static,
         on_paste_image: impl Fn(String, String, Vec<u8>) + 'static,
+        on_drop_file: impl Fn(String, String, Vec<u8>) + 'static,
+        on_drag_hover: impl Fn(bool) + 'static,
     ) {
         let sync_cb = Closure::wrap(Box::new(
             move |text: String, anchor: u32, focus: u32, comp_start: i32, comp_end: i32| {
@@ -578,16 +582,28 @@ mod imp {
                 on_paste_image(name, mime, data.to_vec());
             },
         ) as Box<dyn FnMut(String, String, js_sys::Uint8Array)>);
+        let drop_cb = Closure::wrap(Box::new(
+            move |name: String, mime: String, data: js_sys::Uint8Array| {
+                on_drop_file(name, mime, data.to_vec());
+            },
+        ) as Box<dyn FnMut(String, String, js_sys::Uint8Array)>);
+        let hover_cb = Closure::wrap(Box::new(move |over: bool| {
+            on_drag_hover(over);
+        }) as Box<dyn FnMut(bool)>);
         ime_configure(
             sync_cb.as_ref().unchecked_ref(),
             enter_cb.as_ref().unchecked_ref(),
             paste_text_cb.as_ref().unchecked_ref(),
             paste_img_cb.as_ref().unchecked_ref(),
+            drop_cb.as_ref().unchecked_ref(),
+            hover_cb.as_ref().unchecked_ref(),
         );
         sync_cb.forget();
         enter_cb.forget();
         paste_text_cb.forget();
         paste_img_cb.forget();
+        drop_cb.forget();
+        hover_cb.forget();
     }
 
     pub fn focus_web_ime(multiline: bool, text: &str, anchor_u16: usize, focus_u16: usize) {

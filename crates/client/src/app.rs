@@ -77,6 +77,26 @@ enum LocalAction {
         mime: String,
         bytes: Vec<u8>,
     },
+    #[cfg(target_arch = "wasm32")]
+    DropFile {
+        filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
+    #[cfg(target_arch = "wasm32")]
+    DragHover(bool),
+}
+
+#[derive(Clone, Debug)]
+struct OutboxEntry {
+    client_nonce: String,
+    channel_id: String,
+    thread_id: Option<String>,
+    reply_to: Option<String>,
+    body: String,
+    attachment_ids: Vec<String>,
+    last_sent_at: f64,
+    created_at: i64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -147,6 +167,15 @@ enum Modal {
         busy: bool,
         return_to_connect: Option<Box<JoinStep>>,
     },
+    ConfirmUpload {
+        filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+        has_preview: bool,
+        caption: Editor,
+        error: Option<String>,
+        busy: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -204,6 +233,16 @@ pub struct VibenetApp {
     replying_to: Option<String>,
     editing_message_id: Option<String>,
     pending_attachments: Vec<Attachment>,
+    pending_confirm_send: Option<(StreamKey, Option<String>, String)>,
+    outbox: Vec<OutboxEntry>,
+    pending_edits: Vec<(String, String, f64)>,
+    next_nonce: u64,
+    drag_hover: bool,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pending_drops: HashSet<(
+        chad::winit::data_transfer::DataTransferId,
+        chad::winit::event_loop::AsyncRequestSerial,
+    )>,
     requested_attachments: HashSet<String>,
     previewable_attachments: HashSet<String>,
     text_previews: HashMap<String, String>,
@@ -301,6 +340,13 @@ impl VibenetApp {
             replying_to: None,
             editing_message_id: None,
             pending_attachments: Vec::new(),
+            pending_confirm_send: None,
+            outbox: Vec::new(),
+            pending_edits: Vec::new(),
+            next_nonce: 1,
+            drag_hover: false,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            pending_drops: HashSet::new(),
             requested_attachments: HashSet::new(),
             previewable_attachments: HashSet::new(),
             text_previews: HashMap::new(),
@@ -358,6 +404,10 @@ impl VibenetApp {
             let wk_pt = app.waker.clone();
             let act_pi = app.local_actions.clone();
             let wk_pi = app.waker.clone();
+            let act_df = app.local_actions.clone();
+            let wk_df = app.waker.clone();
+            let act_dh = app.local_actions.clone();
+            let wk_dh = app.waker.clone();
             crate::platform::configure_web_ime(
                 move |text, anchor_u16, focus_u16, comp_start_u16, comp_end_u16| {
                     act_s.lock().unwrap().push(LocalAction::ImeSync {
@@ -384,6 +434,18 @@ impl VibenetApp {
                         bytes,
                     });
                     wk_pi.wake();
+                },
+                move |filename, mime, bytes| {
+                    act_df.lock().unwrap().push(LocalAction::DropFile {
+                        filename,
+                        mime,
+                        bytes,
+                    });
+                    wk_df.wake();
+                },
+                move |over| {
+                    act_dh.lock().unwrap().push(LocalAction::DragHover(over));
+                    wk_dh.wake();
                 },
             );
         }
@@ -551,6 +613,9 @@ impl VibenetApp {
         self.typing_until.clear();
         self.replying_to = None;
         self.editing_message_id = None;
+        self.pending_confirm_send = None;
+        self.outbox.clear();
+        self.pending_edits.clear();
         self.active_channel_id = None;
         self.active_thread_id = None;
         self.body_scroll.stop();
@@ -732,10 +797,19 @@ impl VibenetApp {
         if let Some(edit_id) = self.editing_message_id.take() {
             if !body.is_empty() {
                 self.composer.clear();
-                self.net.send(NetCommand::Send(ClientFrame::EditMessage {
-                    message_id: edit_id,
-                    body,
-                }));
+                let now = now_secs();
+                self.pending_edits.retain(|(id, _, _)| id != &edit_id);
+                self.pending_edits.push((edit_id.clone(), body.clone(), now));
+                if self.connected {
+                    self.net.send(NetCommand::Send(ClientFrame::EditMessage {
+                        message_id: edit_id,
+                        body,
+                    }));
+                } else {
+                    self.conn_state = ConnState::Connecting;
+                    self.toast = Some("Edit queued — reconnecting...".into());
+                    self.net.send(NetCommand::ReconnectNow);
+                }
             }
             return;
         }
@@ -754,14 +828,108 @@ impl VibenetApp {
         self.composer.clear();
         self.body_scroll.stop();
         self.stick_to_bottom = true;
-        self.net.send(NetCommand::Send(ClientFrame::SendMessage {
-            channel_id: key.channel_id,
-            thread_id: key.thread_id,
-            reply_to,
-            body,
-            attachment_ids,
-            client_nonce: None,
-        }));
+        self.enqueue_send_message(key, reply_to, body, attachment_ids);
+    }
+
+    fn enqueue_send_message(
+        &mut self,
+        key: StreamKey,
+        reply_to: Option<String>,
+        body: String,
+        attachment_ids: Vec<String>,
+    ) {
+        let now = now_secs();
+        let created_at = Utc::now().timestamp();
+        self.next_nonce = self.next_nonce.wrapping_add(1).max(1);
+        let nonce = format!("v-{}-{}", Utc::now().timestamp_millis(), self.next_nonce);
+        let entry = OutboxEntry {
+            client_nonce: nonce.clone(),
+            channel_id: key.channel_id.clone(),
+            thread_id: key.thread_id.clone(),
+            reply_to: reply_to.clone(),
+            body: body.clone(),
+            attachment_ids: attachment_ids.clone(),
+            last_sent_at: now,
+            created_at,
+        };
+        self.outbox.push(entry);
+        if self.connected {
+            self.net.send(NetCommand::Send(ClientFrame::SendMessage {
+                channel_id: key.channel_id,
+                thread_id: key.thread_id,
+                reply_to,
+                body,
+                attachment_ids,
+                client_nonce: Some(nonce),
+            }));
+        } else {
+            self.conn_state = ConnState::Connecting;
+            self.toast = Some("Message queued — reconnecting...".into());
+            self.net.send(NetCommand::ReconnectNow);
+        }
+    }
+
+    fn flush_outbox_for_stream(&mut self, key: &StreamKey) {
+        if !self.connected {
+            return;
+        }
+        let now = now_secs();
+        for entry in &mut self.outbox {
+            if entry.channel_id == key.channel_id && entry.thread_id == key.thread_id {
+                entry.last_sent_at = now;
+                self.net.send(NetCommand::Send(ClientFrame::SendMessage {
+                    channel_id: entry.channel_id.clone(),
+                    thread_id: entry.thread_id.clone(),
+                    reply_to: entry.reply_to.clone(),
+                    body: entry.body.clone(),
+                    attachment_ids: entry.attachment_ids.clone(),
+                    client_nonce: Some(entry.client_nonce.clone()),
+                }));
+            }
+        }
+        for (message_id, body, sent_at) in &mut self.pending_edits {
+            *sent_at = now;
+            self.net.send(NetCommand::Send(ClientFrame::EditMessage {
+                message_id: message_id.clone(),
+                body: body.clone(),
+            }));
+        }
+    }
+
+    fn open_drop_confirm(&mut self, ctx: &mut Ctx, filename: String, mime: String, bytes: Vec<u8>) {
+        if self.store.active_profile().is_none() || self.active_stream_key().is_none() {
+            self.toast = Some("Open a channel first to send files".into());
+            return;
+        }
+        self.renderer.remove_image("__drop_preview__");
+        let is_img = mime.to_ascii_lowercase().starts_with("image/")
+            || matches!(
+                filename
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp"
+            );
+        if is_img {
+            self.renderer
+                .upload_image(ctx, "__drop_preview__".into(), &bytes);
+        }
+        let has_preview = self.renderer.image_size("__drop_preview__").is_some();
+        let initial_caption = self.composer.value.clone();
+        self.modal = Some(Modal::ConfirmUpload {
+            filename,
+            mime,
+            bytes,
+            has_preview,
+            caption: Editor::multi(initial_caption),
+            error: None,
+            busy: false,
+        });
+        self.focus = Focus::ModalField;
+        self.drag_hover = false;
+        ctx.request_redraw();
     }
 
     fn pick_and_upload_file(&mut self) {
@@ -911,6 +1079,18 @@ impl VibenetApp {
                         self.toast = Some("Uploading attachment...".into());
                     }
                 }
+                #[cfg(target_arch = "wasm32")]
+                LocalAction::DropFile {
+                    filename,
+                    mime,
+                    bytes,
+                } => {
+                    self.open_drop_confirm(ctx, filename, mime, bytes);
+                }
+                #[cfg(target_arch = "wasm32")]
+                LocalAction::DragHover(over) => {
+                    self.drag_hover = over;
+                }
             }
         }
 
@@ -1022,14 +1202,28 @@ impl VibenetApp {
                     });
                 }
                 NetEvent::AttachmentUploaded(att) => {
-                    self.toast = Some(format!("Attached {}", att.filename));
-                    if let Some(Modal::Feedback {
+                    if let Some((key, reply_to, caption)) = self.pending_confirm_send.take() {
+                        self.renderer.remove_image("__drop_preview__");
+                        if matches!(self.modal, Some(Modal::ConfirmUpload { .. })) {
+                            self.modal = None;
+                            self.focus = Focus::Composer;
+                        }
+                        self.composer.clear();
+                        #[cfg(target_arch = "wasm32")]
+                        self.sync_web_ime_from_active();
+                        self.body_scroll.stop();
+                        self.stick_to_bottom = true;
+                        self.toast = None;
+                        self.enqueue_send_message(key, reply_to, caption, vec![att.id]);
+                    } else if let Some(Modal::Feedback {
                         attachments, error, ..
                     }) = &mut self.modal
                     {
+                        self.toast = Some(format!("Attached {}", att.filename));
                         *error = None;
                         attachments.push(att);
                     } else {
+                        self.toast = Some(format!("Attached {}", att.filename));
                         self.pending_attachments.push(att);
                     }
                 }
@@ -1121,6 +1315,10 @@ impl VibenetApp {
                             }
                         }
                     } else if let Some(Modal::Feedback { error, busy, .. }) = &mut self.modal {
+                        *error = Some(msg);
+                        *busy = false;
+                    } else if let Some(Modal::ConfirmUpload { error, busy, .. }) = &mut self.modal {
+                        self.pending_confirm_send = None;
                         *error = Some(msg);
                         *busy = false;
                     } else if let Some(Modal::Settings { pair_status, .. }) = &mut self.modal {
@@ -1243,12 +1441,25 @@ impl VibenetApp {
                 for m in &messages {
                     self.ensure_image_downloads(&m.attachments);
                 }
+                let self_id = self.self_member.as_ref().map(|m| m.id.as_str());
+                if let Some(sid) = self_id {
+                    self.outbox.retain(|e| {
+                        !(e.channel_id == channel_id
+                            && e.thread_id == thread_id
+                            && messages.iter().any(|m| {
+                                m.author_id == sid
+                                    && m.body == e.body
+                                    && (m.created_at - e.created_at).abs() <= 120
+                            }))
+                    });
+                }
                 let key = StreamKey {
                     channel_id,
                     thread_id,
                 };
-                self.messages.insert(key, messages);
+                self.messages.insert(key.clone(), messages);
                 self.stick_to_bottom = true;
+                self.flush_outbox_for_stream(&key);
             }
             ServerFrame::Threads {
                 channel_id,
@@ -1282,12 +1493,26 @@ impl VibenetApp {
                     *self.unread_counts.entry(thread.channel_id).or_insert(0) += 1;
                 }
             }
-            ServerFrame::MessageCreated { message, .. } => {
+            ServerFrame::MessageCreated {
+                message,
+                client_nonce,
+            } => {
                 self.ensure_image_downloads(&message.attachments);
                 let is_self = self
                     .self_member
                     .as_ref()
                     .is_some_and(|m| m.id == message.author_id);
+                if let Some(nonce) = client_nonce.as_deref() {
+                    self.outbox.retain(|e| e.client_nonce != nonce);
+                } else if is_self {
+                    if let Some(pos) = self.outbox.iter().position(|e| {
+                        e.channel_id == message.channel_id
+                            && e.thread_id == message.thread_id
+                            && e.body == message.body
+                    }) {
+                        self.outbox.remove(pos);
+                    }
+                }
                 let viewing_same = self.active_channel_id.as_deref()
                     == Some(message.channel_id.as_str())
                     && self.active_thread_id == message.thread_id;
@@ -1330,6 +1555,8 @@ impl VibenetApp {
                 }
             }
             ServerFrame::MessageUpdated { message } => {
+                self.pending_edits
+                    .retain(|(id, body, _)| !(id == &message.id && body == &message.body));
                 let key = StreamKey {
                     channel_id: message.channel_id.clone(),
                     thread_id: message.thread_id.clone(),
@@ -1558,6 +1785,8 @@ impl VibenetApp {
             .active_channel()
             .map(|c| format!("#{}", c.name))
             .unwrap_or_else(|| "join".into());
+        let active_stream = self.active_stream_key();
+        let active_profile = self.store.active_profile().cloned();
         enum Action {
             None,
             Inspect { server_url: String, code: String },
@@ -1573,6 +1802,15 @@ impl VibenetApp {
                 body: String,
                 context: String,
                 attachment_ids: Vec<String>,
+            },
+            ConfirmUpload {
+                server_url: String,
+                token: String,
+                filename: String,
+                mime: String,
+                bytes: Vec<u8>,
+                stream_key: StreamKey,
+                caption: String,
             },
         }
         let mut action = Action::None;
@@ -1695,6 +1933,38 @@ impl VibenetApp {
                         attachment_ids,
                     };
                 }
+                Modal::ConfirmUpload {
+                    filename,
+                    mime,
+                    bytes,
+                    caption,
+                    error,
+                    busy,
+                    ..
+                } => {
+                    if *busy {
+                        return;
+                    }
+                    let Some(profile) = active_profile.clone() else {
+                        *error = Some("Sign in first to upload files".into());
+                        return;
+                    };
+                    let Some(stream_key) = active_stream.clone() else {
+                        *error = Some("Select a channel first".into());
+                        return;
+                    };
+                    *error = None;
+                    *busy = true;
+                    action = Action::ConfirmUpload {
+                        server_url: profile.url,
+                        token: profile.access_token,
+                        filename: filename.clone(),
+                        mime: mime.clone(),
+                        bytes: bytes.clone(),
+                        stream_key,
+                        caption: caption.value.trim().to_owned(),
+                    };
+                }
             }
         }
         match action {
@@ -1729,6 +1999,25 @@ impl VibenetApp {
                     body,
                     context,
                     attachment_ids,
+                });
+            }
+            Action::ConfirmUpload {
+                server_url,
+                token,
+                filename,
+                mime,
+                bytes,
+                stream_key,
+                caption,
+            } => {
+                let reply_to = self.replying_to.take();
+                self.pending_confirm_send = Some((stream_key, reply_to, caption));
+                self.net.send(NetCommand::UploadAttachment {
+                    server_url,
+                    token,
+                    filename,
+                    mime,
+                    bytes,
                 });
             }
         }
@@ -2076,6 +2365,10 @@ impl VibenetApp {
                 true
             }
             Some(_) => {
+                if matches!(self.modal, Some(Modal::ConfirmUpload { .. })) {
+                    self.pending_confirm_send = None;
+                    self.renderer.remove_image("__drop_preview__");
+                }
                 self.modal = None;
                 self.focus = if self.active_stream_key().is_some() {
                     Focus::Composer
@@ -2107,7 +2400,9 @@ impl VibenetApp {
 
     fn handle_enter_key(&mut self, shift: bool, ctx: &mut Ctx) {
         if self.modal.is_some() {
-            if let Some(Modal::Feedback { body, .. }) = &mut self.modal {
+            if let Some(Modal::Feedback { body, .. } | Modal::ConfirmUpload { caption: body, .. }) =
+                &mut self.modal
+            {
                 if shift && self.focus == Focus::ModalField {
                     body.replace("\n");
                     return;
@@ -2148,6 +2443,7 @@ impl VibenetApp {
                 Modal::ConnectInvite(JoinStep::ChooseHandle { .. }) => Some((11, false)),
                 Modal::ConnectInvite(_) => None,
                 Modal::Feedback { .. } => Some((20, true)),
+                Modal::ConfirmUpload { .. } => Some((21, true)),
                 Modal::Settings { .. } => Some((25, false)),
             };
         }
@@ -2485,18 +2781,28 @@ impl VibenetApp {
                 );
                 mx += 38.0 * s;
             }
-            let ts = if msg.edited_at.is_some() {
-                format!("{} (edited)", fmt_ts(msg.created_at))
+            let is_pending = msg.id.starts_with("__outbox:");
+            let (ts, ts_col) = if is_pending {
+                (
+                    if self.connected {
+                        "Sending...".into()
+                    } else {
+                        "Queued · Reconnecting...".into()
+                    },
+                    0xe5a93b,
+                )
+            } else if msg.edited_at.is_some() {
+                (format!("{} (edited)", fmt_ts(msg.created_at)), 0x74859c)
             } else {
-                fmt_ts(msg.created_at)
+                (fmt_ts(msg.created_at), 0x74859c)
             };
             self.renderer.centered_label(
                 layer,
                 &ts,
                 Rect::new(mx, hrow.y, (content_w - (mx - content_x)).max(20.0), hrow.height),
                 11.0 * s,
-                color(0x74859c),
-                false,
+                color(ts_col),
+                is_pending,
                 false,
                 clip,
             );
@@ -2886,6 +3192,25 @@ impl ChadApp for VibenetApp {
                 }
             }
         }
+        // Outbox watchdog: if a sent message/edit is un-acked after 4s on a supposedly live socket,
+        // assume half-open TCP death and reconnect immediately so queued text is delivered without drop.
+        if self.connected && (!self.outbox.is_empty() || !self.pending_edits.is_empty()) {
+            let stale_msg = self.outbox.iter().any(|e| now - e.last_sent_at >= 4.0);
+            let stale_edit = self.pending_edits.iter().any(|(_, _, t)| now - *t >= 4.0);
+            if stale_msg || stale_edit {
+                self.connected = false;
+                self.conn_state = ConnState::Connecting;
+                self.status_line = "Reconnecting...".into();
+                for e in &mut self.outbox {
+                    e.last_sent_at = now;
+                }
+                for (_, _, t) in &mut self.pending_edits {
+                    *t = now;
+                }
+                self.net.send(NetCommand::ReconnectNow);
+            }
+            animated = true;
+        }
         if animated {
             ctx.request_redraw();
         }
@@ -2895,6 +3220,59 @@ impl ChadApp for VibenetApp {
         match event {
             WindowEvent::CloseRequested => ctx.exit(),
             WindowEvent::Focused(_) => ctx.request_redraw(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            WindowEvent::DragEntered { id, .. } => {
+                use chad::winit::{data_transfer::TypeHint, event_loop::DndAction};
+                if let Some(el) = ctx.event_loop()
+                    && el.data_transfer(*id).is_ok_and(|t| t.has_type(&TypeHint::UriList))
+                {
+                    let _ = el.set_valid_dnd_actions(*id, &[DndAction::Copy]);
+                    self.drag_hover = true;
+                    ctx.request_redraw();
+                }
+            }
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            WindowEvent::DragDropped { id, .. } => {
+                use chad::winit::data_transfer::TypeHint;
+                self.drag_hover = false;
+                if let Some(el) = ctx.event_loop()
+                    && let Ok(serial) = el.fetch_data_transfer(*id, &TypeHint::UriList)
+                {
+                    self.pending_drops.insert((*id, serial));
+                }
+                ctx.request_redraw();
+            }
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            WindowEvent::DragLeft { id } => {
+                self.drag_hover = false;
+                self.pending_drops.retain(|(drop_id, _)| drop_id != id);
+                ctx.request_redraw();
+            }
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            WindowEvent::DataTransferReceived { id, serial, value }
+                if self.pending_drops.contains(&(*id, *serial)) =>
+            {
+                match value.try_as_uris() {
+                    Ok(uris) => {
+                        self.pending_drops.remove(&(*id, *serial));
+                        if let Some(path) = uris.iter().find_map(|u| parse_file_uri(u))
+                            && let Ok(bytes) = std::fs::read(&path)
+                        {
+                            let filename = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file.bin")
+                                .to_owned();
+                            let mime = guess_mime(&filename).to_owned();
+                            self.open_drop_confirm(ctx, filename, mime, bytes);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => {
+                        self.pending_drops.remove(&(*id, *serial));
+                    }
+                }
+            }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::PointerMoved {
                 position,
@@ -4493,14 +4871,37 @@ impl ChadApp for VibenetApp {
                 }
             }
         } else if let Some(stream_key) = self.active_stream_key() {
-            let messages = self.messages.get(&stream_key).cloned().unwrap_or_default();
-            self.renderer
-                .order_messages(messages.iter().map(|m| m.id.clone()));
+            let mut messages = self.messages.get(&stream_key).cloned().unwrap_or_default();
             let self_id = self
                 .self_member
                 .as_ref()
                 .map(|m| m.id.clone())
                 .unwrap_or_default();
+            for entry in &self.outbox {
+                if entry.channel_id == stream_key.channel_id
+                    && entry.thread_id == stream_key.thread_id
+                {
+                    messages.push(Message {
+                        id: format!("__outbox:{}", entry.client_nonce),
+                        seq: 0,
+                        channel_id: entry.channel_id.clone(),
+                        thread_id: entry.thread_id.clone(),
+                        reply_to: entry.reply_to.clone(),
+                        author_id: self_id.clone(),
+                        body: if entry.body.is_empty() {
+                            "[uploading attachment...]".into()
+                        } else {
+                            entry.body.clone()
+                        },
+                        attachments: Vec::new(),
+                        reactions: Vec::new(),
+                        created_at: entry.created_at,
+                        edited_at: None,
+                    });
+                }
+            }
+            self.renderer
+                .order_messages(messages.iter().map(|m| m.id.clone()));
             let hovered_msg = self.hovered_message_id().map(str::to_owned);
             let picker_msg = self.reaction_picker_msg.clone();
 
@@ -4628,7 +5029,9 @@ impl ChadApp for VibenetApp {
                     let row_rect = Rect::new(body.x, row_y, row_w, lay.row_h);
 
                     if row_rect.y + row_rect.height >= body.y && row_rect.y <= body.y + body.height {
-                        let is_hovered = !self.selecting_messages
+                        let is_outbox = msg.id.starts_with("__outbox:");
+                        let is_hovered = !is_outbox
+                            && !self.selecting_messages
                             && (hovered_msg.as_deref() == Some(msg.id.as_str())
                                 || picker_msg.as_deref() == Some(msg.id.as_str())
                                 || mobile_msg.as_deref() == Some(msg.id.as_str()));
@@ -5780,6 +6183,13 @@ impl ChadApp for VibenetApp {
                         316.0 * s
                     }
                 }
+                Modal::ConfirmUpload { has_preview, .. } => {
+                    if *has_preview {
+                        430.0 * s
+                    } else {
+                        260.0 * s
+                    }
+                }
             };
             let card = Rect::new(
                 layout.screen.x + (layout.screen.width - cw) * 0.5,
@@ -6363,8 +6773,171 @@ impl ChadApp for VibenetApp {
                         card,
                     );
                 }
+                Modal::ConfirmUpload {
+                    filename,
+                    bytes,
+                    has_preview,
+                    caption,
+                    error,
+                    busy,
+                    ..
+                } => {
+                    let ch_label = self
+                        .active_channel()
+                        .map(|c| format!("Send to #{}", c.name))
+                        .unwrap_or_else(|| "Send file".into());
+                    self.renderer.label(
+                        &mut layer,
+                        &ch_label,
+                        Vec2::new(card.x + pad, card.y + pad),
+                        16.5 * s,
+                        color(0xeff5fc),
+                        true,
+                        card,
+                    );
+                    let meta = format!("{}  ·  {}", filename, fmt_size(bytes.len() as u64));
+                    self.renderer.label(
+                        &mut layer,
+                        &meta,
+                        Vec2::new(card.x + pad, card.y + 48.0 * s),
+                        12.0 * s,
+                        color(0x9fb0c7),
+                        false,
+                        card,
+                    );
+                    let mut next_y = card.y + 72.0 * s;
+                    if *has_preview
+                        && let Some((iw, ih)) = self.renderer.image_size("__drop_preview__")
+                    {
+                        let box_h = 190.0 * s;
+                        let frame = Rect::new(card.x + pad, next_y, fw, box_h);
+                        layer.rounded(frame, [8.0 * s; 4], color(0x0f141c), card);
+                        let sc = ((fw - 16.0 * s) / iw as f32)
+                            .min((box_h - 16.0 * s) / ih as f32)
+                            .min(1.0);
+                        let dw = iw as f32 * sc;
+                        let dh = ih as f32 * sc;
+                        layer.image(
+                            "__drop_preview__".into(),
+                            Rect::new(
+                                frame.x + (frame.width - dw) * 0.5,
+                                frame.y + (frame.height - dh) * 0.5,
+                                dw,
+                                dh,
+                            ),
+                            frame,
+                        );
+                        next_y += box_h + 12.0 * s;
+                    } else {
+                        let pill = Rect::new(card.x + pad, next_y, fw, 36.0 * s);
+                        layer.rounded(pill, [8.0 * s; 4], color(0x111722), card);
+                        let isz = 16.0 * s;
+                        layer.icon(
+                            Icon::FileText,
+                            0x67d4ff,
+                            Rect::new(pill.x + 12.0 * s, pill.y + (pill.height - isz) * 0.5, isz, isz),
+                            card,
+                        );
+                        self.renderer.centered_label(
+                            &mut layer,
+                            filename,
+                            Rect::new(pill.x + 36.0 * s, pill.y, pill.width - 46.0 * s, pill.height),
+                            12.5 * s,
+                            color(0xdbe8f8),
+                            false,
+                            false,
+                            card,
+                        );
+                        next_y += 48.0 * s;
+                    }
+                    let cap_rect = Rect::new(card.x + pad, next_y, fw, 64.0 * s);
+                    caption.draw(
+                        &mut self.renderer,
+                        &mut layer,
+                        cap_rect,
+                        13.5 * s,
+                        app_focused && self.focus == Focus::ModalField,
+                        "Add a caption (optional)...",
+                        card,
+                    );
+                    self.hit_rects.push((Hit::ModalField(0), cap_rect));
+                    next_y += 72.0 * s;
+                    if let Some(err) = error.as_deref() {
+                        self.renderer.label(
+                            &mut layer,
+                            err,
+                            Vec2::new(card.x + pad, next_y),
+                            12.0 * s,
+                            color(0xeb7882),
+                            false,
+                            card,
+                        );
+                    }
+                    let btn_y = card.y + card.height - pad - 34.0 * s;
+                    self.paint_button(
+                        &mut layer,
+                        Hit::ModalCancel,
+                        Rect::new(card.x + pad, btn_y, 88.0 * s, 34.0 * s),
+                        "Cancel",
+                        13.0 * s,
+                        false,
+                        card,
+                    );
+                    let send_label = if *busy { "Uploading..." } else { "Send" };
+                    self.paint_button_styled(
+                        &mut layer,
+                        Hit::ModalSubmit,
+                        Rect::new(
+                            card.x + card.width - pad - 110.0 * s,
+                            btn_y,
+                            110.0 * s,
+                            34.0 * s,
+                        ),
+                        send_label,
+                        13.5 * s,
+                        !*busy,
+                        true,
+                        card,
+                    );
+                }
             }
             self.modal = Some(modal);
+        }
+
+        // Full-window drag-and-drop indicator overlay
+        if self.drag_hover {
+            layer.above();
+            layer.rect(layout.screen, color_alpha(0x0b1018, 0.78), layout.screen);
+            let box_w = (320.0 * s).min(layout.screen.width - 40.0 * s);
+            let box_h = 120.0 * s;
+            let drop_box = Rect::new(
+                layout.screen.x + (layout.screen.width - box_w) * 0.5,
+                layout.screen.y + (layout.screen.height - box_h) * 0.5,
+                box_w,
+                box_h,
+            );
+            layer.rounded(drop_box, [14.0 * s; 4], color(0x67d4ff), layout.screen);
+            layer.rounded(
+                Rect::new(
+                    drop_box.x + 2.0,
+                    drop_box.y + 2.0,
+                    drop_box.width - 4.0,
+                    drop_box.height - 4.0,
+                ),
+                [12.0 * s; 4],
+                color(0x131c29),
+                layout.screen,
+            );
+            self.renderer.centered_label(
+                &mut layer,
+                "Drop image or file to send",
+                drop_box,
+                16.0 * s,
+                color(0xe6f6ff),
+                true,
+                true,
+                drop_box,
+            );
         }
 
         // Touch selection teardrops for the active text editor (composer, forum, or modal).
@@ -6614,6 +7187,7 @@ fn active_input_in<'a>(
             Modal::ConnectInvite(JoinStep::ChooseHandle { handle, .. }) => Some(handle),
             Modal::ConnectInvite(_) => None,
             Modal::Feedback { body, .. } => Some(body),
+            Modal::ConfirmUpload { caption, .. } => Some(caption),
             Modal::Settings { handle, .. } => Some(handle),
         };
     }
@@ -6647,6 +7221,7 @@ fn editor_for_hit_in<'a>(
             Modal::ConnectInvite(JoinStep::ChooseHandle { handle, .. }) => Some(handle),
             Modal::Settings { handle, .. } => Some(handle),
             Modal::Feedback { body, .. } => Some(body),
+            Modal::ConfirmUpload { caption, .. } => Some(caption),
             _ => None,
         },
         _ => None,
@@ -6759,6 +7334,43 @@ fn fmt_ts(unix: i64) -> String {
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn parse_file_uri(uri: &str) -> Option<std::path::PathBuf> {
+    let trimmed = uri.trim();
+    let rest = trimmed
+        .strip_prefix("file://localhost/")
+        .map(|s| format!("/{s}"))
+        .or_else(|| trimmed.strip_prefix("file://").map(str::to_owned))?;
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    #[cfg(windows)]
+    let decoded = decoded.strip_prefix('/').unwrap_or(&decoded).to_owned();
+    Some(std::path::PathBuf::from(decoded))
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn guess_mime(filename: &str) -> &'static str {
     match filename
         .rsplit('.')
@@ -6775,5 +7387,17 @@ fn guess_mime(filename: &str) -> &'static str {
         "json" => "application/json",
         "pdf" => "application/pdf",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_file_uri_decodes_spaces_and_unicode() {
+        let p = parse_file_uri("file:///tmp/my%20meme%20%231.png").unwrap();
+        assert_eq!(p.to_string_lossy(), "/tmp/my meme #1.png");
+        assert!(parse_file_uri("https://example.com/a.png").is_none());
     }
 }

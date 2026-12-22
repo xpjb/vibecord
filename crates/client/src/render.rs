@@ -897,6 +897,10 @@ impl Renderer {
         true
     }
 
+    pub fn remove_image(&mut self, id: &str) {
+        self.images.remove(id);
+    }
+
     pub fn remove_stream(&mut self, device_id: &str) {
         let key = format!("stream:{device_id}");
         self.images.remove(&key);
