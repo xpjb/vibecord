@@ -1,12 +1,14 @@
-use crate::{AppState, error_response};
+use crate::{AppState, db::StoreError, error_response};
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Path, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
 };
 use std::sync::Arc;
+use tokio::fs;
 use vibenet_proto::{
     AdminCreateChannelRequest, AdminCreateInviteRequest, AdminCreateInviteResponse,
     AdminReorderChannelsRequest, AdminStatus, ServerFrame,
@@ -25,6 +27,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/admin/api/channels/reorder", post(reorder_channels))
         .route("/admin/api/channels/{id}", delete(delete_channel))
         .route("/admin/api/feedback", get(list_feedback))
+        .route("/admin/api/attachments/{id}", get(download_attachment))
         .with_state(state)
 }
 
@@ -213,6 +216,36 @@ async fn list_feedback(State(state): State<Arc<AppState>>) -> Response {
         Ok(list) => (StatusCode::OK, Json(list)).into_response(),
         Err(err) => error_response(err),
     }
+}
+
+async fn download_attachment(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let stored = match state.store.get_attachment(&id) {
+        Ok(s) => s,
+        Err(err) => return error_response(err),
+    };
+    let bytes = match fs::read(&stored.path).await {
+        Ok(b) => b,
+        Err(_) => {
+            return error_response(StoreError::NotFound(
+                "blob_missing",
+                "attachment file missing on disk".into(),
+            ));
+        }
+    };
+    let safe_name = stored.meta.filename.replace(['"', '\\', '\r', '\n'], "_");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, stored.meta.mime)
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("inline; filename=\"{safe_name}\""),
+        )
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Body::from(bytes))
+        .unwrap()
 }
 
 const ADMIN_HTML: &str = r##"<!doctype html>
@@ -502,12 +535,21 @@ async function refreshAll() {
   }).join('');
 
   document.getElementById('feedback-body').innerHTML = feedback.length
-    ? feedback.map(fb => `<tr>
-        <td class="muted">${fmtTime(fb.created_at)}</td>
-        <td>@${esc(fb.handle)}</td>
-        <td class="muted">${esc(fb.context || '-')}</td>
-        <td style="white-space:pre-wrap">${esc(fb.body)}</td>
-      </tr>`).join('')
+    ? feedback.map(fb => {
+        const atts = (fb.attachments || []).map(a => {
+          const url = '/admin/api/attachments/' + encodeURIComponent(a.id);
+          if (a.mime && a.mime.startsWith('image/')) {
+            return `<div style="margin-top:6px"><a href="${url}" target="_blank"><img src="${url}" alt="${esc(a.filename)}" style="max-width:320px;max-height:220px;border:1px solid #2b3442;display:block"></a></div>`;
+          }
+          return `<div style="margin-top:4px"><a href="${url}" target="_blank">${esc(a.filename)}</a> (${fmtBytes(a.size)})</div>`;
+        }).join('');
+        return `<tr>
+          <td class="muted">${fmtTime(fb.created_at)}</td>
+          <td>@${esc(fb.handle)}</td>
+          <td class="muted">${esc(fb.context || '-')}</td>
+          <td style="white-space:pre-wrap">${esc(fb.body)}${atts}</td>
+        </tr>`;
+      }).join('')
     : '<tr><td colspan="4" class="muted">none</td></tr>';
 }
 

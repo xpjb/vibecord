@@ -63,7 +63,7 @@ async fn submit_feedback(
         .map(|(m, _)| m);
     match state
         .store
-        .save_feedback(member.as_ref(), &req.body, req.context.as_deref())
+        .save_feedback(member.as_ref(), &req.body, req.context.as_deref(), &req.attachment_ids)
     {
         Ok(entry) => (StatusCode::CREATED, Json(entry)).into_response(),
         Err(err) => error_response(err),

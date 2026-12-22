@@ -44,6 +44,7 @@ pub enum NetCommand {
         token: Option<String>,
         body: String,
         context: String,
+        attachment_ids: Vec<String>,
     },
 }
 
@@ -524,6 +525,7 @@ mod imp {
                                     token,
                                     body,
                                     context,
+                                    attachment_ids,
                                 } => {
                                     let http = http.clone();
                                     let ev_tx = ev_tx.clone();
@@ -533,6 +535,7 @@ mod imp {
                                         let mut req = http.post(&url).json(&SubmitFeedbackRequest {
                                             body,
                                             context: Some(context),
+                                            attachment_ids,
                                         });
                                         if let Some(tok) = token {
                                             req = req.bearer_auth(tok);
@@ -825,6 +828,7 @@ mod imp {
                     token,
                     body,
                     context,
+                    attachment_ids,
                 } => {
                     let events = self.events.clone();
                     let waker = self.waker.clone();
@@ -833,6 +837,7 @@ mod imp {
                         let body_json = serde_json::to_string(&SubmitFeedbackRequest {
                             body,
                             context: Some(context),
+                            attachment_ids,
                         })
                         .unwrap();
                         match fetch_json::<FeedbackEntry>(

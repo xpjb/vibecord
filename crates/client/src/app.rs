@@ -120,6 +120,7 @@ enum Modal {
     },
     Feedback {
         body: Editor,
+        attachments: Vec<Attachment>,
         error: Option<String>,
         busy: bool,
         return_to_connect: Option<Box<JoinStep>>,
@@ -819,7 +820,9 @@ impl VibenetApp {
                     mime,
                     bytes,
                 } => {
-                    if self.modal.is_none() && self.active_stream_key().is_some() {
+                    let can_attach = matches!(self.modal, Some(Modal::Feedback { .. }))
+                        || (self.modal.is_none() && self.active_stream_key().is_some());
+                    if can_attach {
                         if let Some(profile) = self.store.active_profile().cloned() {
                             self.net.send(NetCommand::UploadAttachment {
                                 server_url: profile.url,
@@ -829,6 +832,8 @@ impl VibenetApp {
                                 bytes,
                             });
                             self.toast = Some("Uploading pasted image...".into());
+                        } else if let Some(Modal::Feedback { error, .. }) = &mut self.modal {
+                            *error = Some("Sign in first to attach screenshots".into());
                         }
                     }
                 }
@@ -954,7 +959,15 @@ impl VibenetApp {
                 }
                 NetEvent::AttachmentUploaded(att) => {
                     self.toast = Some(format!("Attached {}", att.filename));
-                    self.pending_attachments.push(att);
+                    if let Some(Modal::Feedback {
+                        attachments, error, ..
+                    }) = &mut self.modal
+                    {
+                        *error = None;
+                        attachments.push(att);
+                    } else {
+                        self.pending_attachments.push(att);
+                    }
                 }
                 NetEvent::AttachmentDownloaded { id, bytes } => {
                     self.renderer.upload_image(ctx, id, &bytes);
@@ -1462,6 +1475,7 @@ impl VibenetApp {
                 token: Option<String>,
                 body: String,
                 context: String,
+                attachment_ids: Vec<String>,
             },
         }
         let mut action = Action::None;
@@ -1535,6 +1549,7 @@ impl VibenetApp {
                 }
                 Modal::Feedback {
                     body,
+                    attachments,
                     error,
                     busy,
                     return_to_connect,
@@ -1543,8 +1558,8 @@ impl VibenetApp {
                         return;
                     }
                     let text = body.value.trim().to_owned();
-                    if text.is_empty() {
-                        *error = Some("Please write a note first".into());
+                    if text.is_empty() && attachments.is_empty() {
+                        *error = Some("Please write a note or paste a screenshot first".into());
                         return;
                     }
                     let return_url = return_to_connect.as_deref().and_then(|s| match s {
@@ -1572,6 +1587,7 @@ impl VibenetApp {
                     } else {
                         "desktop"
                     };
+                    let attachment_ids = attachments.iter().map(|a| a.id.clone()).collect();
                     *error = None;
                     *busy = true;
                     action = Action::SubmitFeedback {
@@ -1579,6 +1595,7 @@ impl VibenetApp {
                         token,
                         body: text,
                         context: format!("{target} · {ch_ctx}"),
+                        attachment_ids,
                     };
                 }
             }
@@ -1607,12 +1624,14 @@ impl VibenetApp {
                 token,
                 body,
                 context,
+                attachment_ids,
             } => {
                 self.net.send(NetCommand::SubmitFeedback {
                     server_url,
                     token,
                     body,
                     context,
+                    attachment_ids,
                 });
             }
         }
@@ -1788,6 +1807,7 @@ impl VibenetApp {
                 };
                 self.modal = Some(Modal::Feedback {
                     body: Editor::multi(""),
+                    attachments: Vec::new(),
                     error: None,
                     busy: false,
                     return_to_connect,
@@ -1843,7 +1863,11 @@ impl VibenetApp {
             Hit::AttachFile => self.pick_and_upload_file(),
             Hit::SendMessage => self.send_composer_message(),
             Hit::RemovePendingAttachment(idx) => {
-                if idx < self.pending_attachments.len() {
+                if let Some(Modal::Feedback { attachments, .. }) = &mut self.modal {
+                    if idx < attachments.len() {
+                        attachments.remove(idx);
+                    }
+                } else if idx < self.pending_attachments.len() {
                     self.pending_attachments.remove(idx);
                 }
             }
@@ -2632,7 +2656,9 @@ impl ChadApp for VibenetApp {
                         return;
                     }
                     if is_key("v", KeyCode::KeyV) {
-                        if self.modal.is_none() && self.active_stream_key().is_some() {
+                        let can_attach = matches!(self.modal, Some(Modal::Feedback { .. }))
+                            || (self.modal.is_none() && self.active_stream_key().is_some());
+                        if can_attach {
                             if let Some(png_bytes) = read_clipboard_png() {
                                 if let Some(profile) = self.store.active_profile().cloned() {
                                     self.net.send(NetCommand::UploadAttachment {
@@ -4530,7 +4556,13 @@ impl ChadApp for VibenetApp {
                         310.0 * s
                     }
                 }
-                Modal::Feedback { .. } => 280.0 * s,
+                Modal::Feedback { attachments, .. } => {
+                    if attachments.is_empty() {
+                        286.0 * s
+                    } else {
+                        316.0 * s
+                    }
+                }
             };
             let card = Rect::new(
                 layout.screen.x + (layout.screen.width - cw) * 0.5,
@@ -4999,7 +5031,11 @@ impl ChadApp for VibenetApp {
                     );
                 }
                 Modal::Feedback {
-                    body, error, busy, ..
+                    body,
+                    attachments,
+                    error,
+                    busy,
+                    ..
                 } => {
                     self.renderer.label(
                         &mut layer,
@@ -5012,7 +5048,7 @@ impl ChadApp for VibenetApp {
                     );
                     self.renderer.label(
                         &mut layer,
-                        "Bugs, alignment issues, or feature ideas go straight to the server log.",
+                        "Paste a screenshot (Ctrl+V) or attach a file — goes straight to the server log.",
                         Vec2::new(card.x + pad, card.y + 46.0 * s),
                         11.5 * s,
                         color(0x8c9cb3),
@@ -5026,43 +5062,80 @@ impl ChadApp for VibenetApp {
                         field_rect,
                         13.5 * s,
                         app_focused && self.focus == Focus::ModalField,
-                        "Write your feedback (Shift+Enter for newline, Enter to send)...",
+                        "Write your feedback (Shift+Enter newline, Ctrl+V screenshot)...",
                         card,
                     );
                     self.hit_rects.push((Hit::ModalField(0), field_rect));
+                    let mut next_y = card.y + 206.0 * s;
+                    if !attachments.is_empty() {
+                        let mut cx = card.x + pad;
+                        for (i, att) in attachments.iter().enumerate() {
+                            let chip_text = format!("{} [x]", att.filename);
+                            let w =
+                                self.renderer.measure_text(&chip_text, 11.5 * s, false).x + 14.0 * s;
+                            let r = Rect::new(cx, next_y, w.min(fw), 22.0 * s);
+                            layer.rounded(r, [6.0 * s; 4], color(0x203245), card);
+                            self.renderer.centered_label(
+                                &mut layer,
+                                &chip_text,
+                                r,
+                                11.5 * s,
+                                color(0xcfe4fa),
+                                false,
+                                true,
+                                card,
+                            );
+                            self.hit_rects.push((Hit::RemovePendingAttachment(i), r));
+                            cx += r.width + 6.0 * s;
+                            if cx > card.x + card.width - pad - 40.0 * s {
+                                break;
+                            }
+                        }
+                        next_y += 28.0 * s;
+                    }
                     if let Some(err) = error.as_deref() {
                         self.renderer.label(
                             &mut layer,
                             err,
-                            Vec2::new(card.x + pad, card.y + 204.0 * s),
+                            Vec2::new(card.x + pad, next_y),
                             12.0 * s,
                             color(0xeb7882),
                             false,
                             card,
                         );
                     }
+                    let btn_y = card.y + card.height - pad - 34.0 * s;
                     self.paint_button(
                         &mut layer,
                         Hit::ModalCancel,
-                        Rect::new(
-                            card.x + pad,
-                            card.y + card.height - pad - 34.0 * s,
-                            88.0 * s,
-                            34.0 * s,
-                        ),
+                        Rect::new(card.x + pad, btn_y, 88.0 * s, 34.0 * s),
                         "Cancel",
                         13.0 * s,
                         false,
                         card,
                     );
+                    if has_profile {
+                        self.paint_icon_button(
+                            &mut layer,
+                            Hit::AttachFile,
+                            Rect::new(card.x + pad + 96.0 * s, btn_y, 34.0 * s, 34.0 * s),
+                            Icon::Attach,
+                            18.0 * s,
+                            !*busy,
+                            false,
+                            false,
+                            false,
+                            card,
+                        );
+                    }
                     let submit_label = if *busy { "Sending..." } else { "Send" };
-                    let can_send = !*busy && !body.value.trim().is_empty();
+                    let can_send = !*busy && (!body.value.trim().is_empty() || !attachments.is_empty());
                     self.paint_button_styled(
                         &mut layer,
                         Hit::ModalSubmit,
                         Rect::new(
                             card.x + card.width - pad - 110.0 * s,
-                            card.y + card.height - pad - 34.0 * s,
+                            btn_y,
                             110.0 * s,
                             34.0 * s,
                         ),

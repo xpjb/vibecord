@@ -199,6 +199,8 @@ pub struct SubmitFeedbackRequest {
     pub body: String,
     #[serde(default)]
     pub context: Option<String>,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -208,6 +210,8 @@ pub struct FeedbackEntry {
     pub handle: String,
     pub body: String,
     pub context: String,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
     pub created_at: i64,
 }
 

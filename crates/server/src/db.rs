@@ -173,6 +173,10 @@ impl Store {
             "ALTER TABLE messages ADD COLUMN reply_to_id TEXT REFERENCES messages(id) ON DELETE SET NULL",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE feedback ADD COLUMN attachment_ids_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
 
         let channel_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0))?;
@@ -1332,9 +1336,10 @@ impl Store {
         member: Option<&Member>,
         body: &str,
         context: Option<&str>,
+        attachment_ids: &[String],
     ) -> Result<FeedbackEntry, StoreError> {
         let body = body.trim();
-        if body.is_empty() {
+        if body.is_empty() && attachment_ids.is_empty() {
             return Err(StoreError::BadRequest("empty_feedback", "feedback cannot be empty".into()));
         }
         if body.len() > 4096 {
@@ -1355,9 +1360,37 @@ impl Store {
             .collect();
 
         let conn = self.conn.lock().unwrap();
+        let mut attachments = Vec::new();
+        let mut valid_ids = Vec::new();
+        if let Some(m) = member {
+            for att_id in attachment_ids.iter().take(6) {
+                let row: Option<(String, String, String, i64, String)> = conn
+                    .query_row(
+                        "SELECT id, filename, mime, size, uploader_id FROM attachments WHERE id = ?1",
+                        params![att_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .optional()?;
+                if let Some((aid, filename, mime, size, uploader_id)) = row
+                    && uploader_id == m.id
+                {
+                    valid_ids.push(aid.clone());
+                    attachments.push(Attachment {
+                        id: aid,
+                        filename,
+                        mime,
+                        size: size.max(0) as u64,
+                    });
+                }
+            }
+        }
+        if body.is_empty() && attachments.is_empty() {
+            return Err(StoreError::BadRequest("empty_feedback", "feedback cannot be empty".into()));
+        }
+        let att_json = serde_json::to_string(&valid_ids).unwrap_or_else(|_| "[]".into());
         conn.execute(
-            "INSERT INTO feedback (id, member_id, handle, body, context, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, member_id, handle, body, ctx_clean, now],
+            "INSERT INTO feedback (id, member_id, handle, body, context, attachment_ids_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, member_id, handle, body, ctx_clean, att_json, now],
         )?;
         drop(conn);
 
@@ -1367,6 +1400,7 @@ impl Store {
             handle,
             body: body.to_owned(),
             context: ctx_clean,
+            attachments,
             created_at: now,
         };
         if let Ok(line) = serde_json::to_string(&entry) {
@@ -1380,9 +1414,10 @@ impl Store {
             }
         }
         log::info!(
-            "[feedback] from=@{} ctx={:?} body={:?}",
+            "[feedback] from=@{} ctx={:?} attachments={} body={:?}",
             entry.handle,
             entry.context,
+            entry.attachments.len(),
             entry.body
         );
         Ok(entry)
@@ -1391,21 +1426,51 @@ impl Store {
     pub fn list_feedback(&self) -> Result<Vec<FeedbackEntry>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, member_id, handle, body, context, created_at FROM feedback ORDER BY created_at DESC LIMIT 200",
+            "SELECT id, member_id, handle, body, context, attachment_ids_json, created_at FROM feedback ORDER BY created_at DESC LIMIT 200",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(FeedbackEntry {
-                id: r.get(0)?,
-                member_id: r.get(1)?,
-                handle: r.get(2)?,
-                body: r.get(3)?,
-                context: r.get(4)?,
-                created_at: r.get(5)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        let raw_rows: Vec<(String, Option<String>, String, String, String, String, i64)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "[]".into()),
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (id, member_id, handle, body, context, att_json, created_at) in raw_rows {
+            let ids: Vec<String> = serde_json::from_str(&att_json).unwrap_or_default();
+            let mut attachments = Vec::new();
+            for aid in ids {
+                if let Some((filename, mime, size)) = conn
+                    .query_row(
+                        "SELECT filename, mime, size FROM attachments WHERE id = ?1",
+                        params![aid],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+                    )
+                    .optional()?
+                {
+                    attachments.push(Attachment {
+                        id: aid,
+                        filename,
+                        mime,
+                        size: size.max(0) as u64,
+                    });
+                }
+            }
+            out.push(FeedbackEntry {
+                id,
+                member_id,
+                handle,
+                body,
+                context,
+                attachments,
+                created_at,
+            });
         }
         Ok(out)
     }

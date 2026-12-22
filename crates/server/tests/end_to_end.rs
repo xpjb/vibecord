@@ -576,13 +576,32 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     assert_eq!(alice_phone.member.id, alice.member.id);
     assert_ne!(alice_phone.device_id, alice.device_id);
 
-    // 7b. Feedback endpoint stores entry in SQLite + feedback.log + Tailnet admin API.
+    // 7b. Feedback endpoint stores entry (with optional shared attachment) in SQLite + feedback.log + Tailnet admin API.
+    let fb_att: UploadAttachmentResponse = http
+        .post(format!("{pub_url}/api/attachments"))
+        .bearer_auth(&alice.access_token)
+        .multipart(
+            reqwest::multipart::Form::new().part(
+                "file",
+                reqwest::multipart::Part::bytes(b"fake-png-bytes".to_vec())
+                    .file_name("snip.png")
+                    .mime_str("image/png")
+                    .unwrap(),
+            ),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let fb_resp = http
         .post(format!("{pub_url}/api/feedback"))
         .bearer_auth(&alice.access_token)
         .json(&vibenet_proto::SubmitFeedbackRequest {
             body: "Send button looks way cleaner now!".into(),
             context: Some("web · #general".into()),
+            attachment_ids: vec![fb_att.attachment.id.clone()],
         })
         .send()
         .await
@@ -599,6 +618,15 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     assert_eq!(fb_list.len(), 1);
     assert_eq!(fb_list[0].handle, "alice");
     assert!(fb_list[0].body.contains("Send button"));
+    assert_eq!(fb_list[0].attachments.len(), 1);
+    assert_eq!(fb_list[0].attachments[0].filename, "snip.png");
+    let adm_att = http
+        .get(format!("{adm_url}/admin/api/attachments/{}", fb_att.attachment.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adm_att.status(), reqwest::StatusCode::OK);
+    assert_eq!(adm_att.bytes().await.unwrap().as_ref(), b"fake-png-bytes");
 
     // 7c. Self-service handle change broadcasts MemberUpdated live; duplicate handle is rejected.
     sink_a
