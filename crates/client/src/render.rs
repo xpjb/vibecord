@@ -1015,6 +1015,55 @@ impl Renderer {
         h
     }
 
+    pub fn mono_preview_height(&mut self, text: &str, size: f32) -> f32 {
+        if text.is_empty() {
+            return size * 1.25;
+        }
+        let style = Style {
+            chain: self.mono,
+            wrap_em: None,
+            align: Align::Left,
+            line_spacing: 1.25,
+        };
+        let Some(block) = self.text.shape_transient(text, &style) else {
+            return size * 1.25;
+        };
+        (self.text.measure(block).height_em() * size).max(size * 1.25)
+    }
+
+    pub fn mono_preview(
+        &mut self,
+        layer: &mut Layer,
+        text: &str,
+        at: Vec2,
+        size: f32,
+        color: Color,
+        clip: Rect,
+    ) -> f32 {
+        if text.is_empty() {
+            return size * 1.25;
+        }
+        let style = Style {
+            chain: self.mono,
+            wrap_em: None,
+            align: Align::Left,
+            line_spacing: 1.25,
+        };
+        let Some(block) = self.text.shape_transient(text, &style) else {
+            return size * 1.25;
+        };
+        let h = self.text.measure(block).height_em() * size;
+        layer.draws.push(Draw {
+            block,
+            at,
+            size,
+            color,
+            clip: Some(clip),
+            paint: None,
+        });
+        h
+    }
+
     pub fn measure_text(&mut self, text: &str, size: f32, bold: bool) -> Vec2 {
         if text.is_empty() {
             return Vec2::new(0.0, size * 1.15);

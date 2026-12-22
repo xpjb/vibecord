@@ -4,7 +4,7 @@ use crate::{
     net::{NetClient, NetCommand, NetEvent, StreamCodec},
     platform::{VoiceBridge, open_url, read_clipboard_png},
     render::{FontPack, Layer, Renderer, avatar_color, color, color_alpha, contains, intersect},
-    scroll::ScrollMotion,
+    scroll::{Autoscroll, MinimapDrag, MinimapGeometry, MinimapState, ScrollMotion, minimap_strip_width},
     storage::{
         ClientStore, ServerProfile, clear_web_invite_hash, copy_to_clipboard, initial_web_invite,
         initial_web_origin, read_from_clipboard,
@@ -136,7 +136,11 @@ enum Focus {
     ModalField,
 }
 
-const QUICK_REACTIONS: [&str; 2] = ["+1", "fire"];
+const REACTION_PALETTE: [&str; 18] = [
+    "👍", "👎", "❤️", "😂", "🔥", "🎉",
+    "👀", "🤔", "💀", "🫡", "💯", "🚀",
+    "😮", "😢", "🙏", "👏", "🥒", "🥪",
+];
 
 pub struct VibenetApp {
     renderer: Renderer,
@@ -177,7 +181,10 @@ pub struct VibenetApp {
     replying_to: Option<String>,
     editing_message_id: Option<String>,
     pending_attachments: Vec<Attachment>,
-    requested_images: HashSet<String>,
+    requested_attachments: HashSet<String>,
+    previewable_attachments: HashSet<String>,
+    text_previews: HashMap<String, String>,
+    expanded_previews: HashSet<String>,
     composer: Editor,
     focus: Focus,
     #[cfg(target_arch = "wasm32")]
@@ -185,12 +192,16 @@ pub struct VibenetApp {
     scroll_y: f32,
     body_max_scroll: f32,
     body_scroll: ScrollMotion,
+    autoscroll: Option<Autoscroll>,
+    minimap: MinimapState,
+    last_body_rect: Rect,
     stick_to_bottom: bool,
     sidebar_scroll: f32,
     sidebar_max_scroll: f32,
     sidebar_motion: ScrollMotion,
     sidebar_open: bool,
     modal: Option<Modal>,
+    reaction_picker_msg: Option<String>,
     controls: Controls,
     hit_rects: Vec<(Hit, Rect)>,
     cursor: Vec2,
@@ -264,7 +275,10 @@ impl VibenetApp {
             replying_to: None,
             editing_message_id: None,
             pending_attachments: Vec::new(),
-            requested_images: HashSet::new(),
+            requested_attachments: HashSet::new(),
+            previewable_attachments: HashSet::new(),
+            text_previews: HashMap::new(),
+            expanded_previews: HashSet::new(),
             composer: Editor::composer(""),
             focus: Focus::None,
             #[cfg(target_arch = "wasm32")]
@@ -272,12 +286,16 @@ impl VibenetApp {
             scroll_y: 0.0,
             body_max_scroll: 0.0,
             body_scroll: ScrollMotion::default(),
+            autoscroll: None,
+            minimap: MinimapState::default(),
+            last_body_rect: Rect::new(0.0, 0.0, 1.0, 1.0),
             stick_to_bottom: true,
             sidebar_scroll: 0.0,
             sidebar_max_scroll: 0.0,
             sidebar_motion: ScrollMotion::default(),
             sidebar_open: false,
             modal: None,
+            reaction_picker_msg: None,
             controls: Controls::default(),
             hit_rects: Vec::new(),
             cursor: Vec2::default(),
@@ -458,6 +476,9 @@ impl VibenetApp {
             self.active_thread_id = None;
             self.scroll_y = 0.0;
             self.body_scroll.stop();
+            self.autoscroll = None;
+            self.minimap.cancel();
+            self.reaction_picker_msg = None;
             self.renderer.clear_selection();
             self.stick_to_bottom = true;
         }
@@ -503,6 +524,9 @@ impl VibenetApp {
         self.active_channel_id = None;
         self.active_thread_id = None;
         self.body_scroll.stop();
+        self.autoscroll = None;
+        self.minimap.cancel();
+        self.reaction_picker_msg = None;
         self.renderer.clear_selection();
         self.net.send(NetCommand::Connect {
             server_url: profile.url,
@@ -546,6 +570,9 @@ impl VibenetApp {
             self.mention_counts.remove(&ch.id);
             self.scroll_y = 0.0;
             self.body_scroll.stop();
+            self.autoscroll = None;
+            self.minimap.cancel();
+            self.reaction_picker_msg = None;
             self.renderer.clear_selection();
             self.stick_to_bottom = true;
             self.sidebar_open = false;
@@ -638,6 +665,9 @@ impl VibenetApp {
         self.editing_message_id = None;
         self.scroll_y = 0.0;
         self.body_scroll.stop();
+        self.autoscroll = None;
+        self.minimap.cancel();
+        self.reaction_picker_msg = None;
         self.renderer.clear_selection();
         self.stick_to_bottom = true;
         self.focus = Focus::Composer;
@@ -970,7 +1000,13 @@ impl VibenetApp {
                     }
                 }
                 NetEvent::AttachmentDownloaded { id, bytes } => {
-                    self.renderer.upload_image(ctx, id, &bytes);
+                    if self.previewable_attachments.contains(&id) {
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            self.text_previews.insert(id, text);
+                        }
+                    } else {
+                        self.renderer.upload_image(ctx, id, &bytes);
+                    }
                 }
                 NetEvent::StreamFrame {
                     device_id,
@@ -1424,7 +1460,12 @@ impl VibenetApp {
             return;
         };
         for att in attachments {
-            if att.is_image() && self.requested_images.insert(att.id.clone()) {
+            let want_preview = is_text_previewable(att);
+            if (att.is_image() || want_preview) && self.requested_attachments.insert(att.id.clone())
+            {
+                if want_preview {
+                    self.previewable_attachments.insert(att.id.clone());
+                }
                 self.net.send(NetCommand::DownloadAttachment {
                     server_url: profile.url.clone(),
                     token: profile.access_token.clone(),
@@ -1449,6 +1490,7 @@ impl VibenetApp {
             | Hit::EditMessage(id)
             | Hit::DeleteMessage(id)
             | Hit::CopyMessage(id)
+            | Hit::OpenReactionPicker(id)
             | Hit::ToggleReaction {
                 message_id: id, ..
             } => Some(id.as_str()),
@@ -1844,12 +1886,31 @@ impl VibenetApp {
                     self.toast = Some("Copied message text".into());
                 }
             }
+            Hit::OpenReactionPicker(msg_id) => {
+                if self.reaction_picker_msg.as_deref() == Some(msg_id.as_str()) {
+                    self.reaction_picker_msg = None;
+                } else {
+                    self.reaction_picker_msg = Some(msg_id);
+                }
+            }
             Hit::ToggleReaction { message_id, emoji } => {
+                self.reaction_picker_msg = None;
                 self.net
                     .send(NetCommand::Send(ClientFrame::ToggleReaction {
                         message_id,
                         emoji,
                     }));
+            }
+            Hit::CopyFilePreview(att_id) => {
+                if let Some(text) = self.text_previews.get(&att_id) {
+                    copy_to_clipboard(text);
+                    self.toast = Some("Copied file contents".into());
+                }
+            }
+            Hit::ToggleFilePreview(att_id) => {
+                if !self.expanded_previews.remove(&att_id) {
+                    self.expanded_previews.insert(att_id);
+                }
             }
             Hit::CancelReplyOrEdit => {
                 if self.editing_message_id.take().is_some() {
@@ -2178,6 +2239,28 @@ impl ChadApp for VibenetApp {
         let now = now_secs();
         let scale = ctx.scale_factor() as f32;
         let mut animated = false;
+        if let Some(auto) = &self.autoscroll {
+            let speed = auto.speed(scale);
+            if speed != 0.0 && self.body_max_scroll > 0.0 {
+                let prev = self.scroll_y;
+                self.scroll_y = (self.scroll_y + speed * ctx.dt.clamp(0.0, 0.05))
+                    .clamp(0.0, self.body_max_scroll);
+                if speed < 0.0 {
+                    self.stick_to_bottom = false;
+                } else if self.scroll_y > prev && self.scroll_y >= self.body_max_scroll - 1.0 {
+                    self.stick_to_bottom = true;
+                }
+            }
+            animated = true;
+        }
+        if let Some(next_y) =
+            self.minimap
+                .advance(self.scroll_y, self.body_max_scroll, ctx.dt, scale)
+        {
+            self.scroll_y = next_y;
+            self.stick_to_bottom = next_y >= self.body_max_scroll - 1.0;
+            animated = true;
+        }
         if self.body_scroll.active() {
             let prev = self.scroll_y;
             self.scroll_y = self
@@ -2248,6 +2331,32 @@ impl ChadApp for VibenetApp {
             }
             WindowEvent::PointerMoved { position, .. } => {
                 self.cursor = Vec2::new(position.x as f32, position.y as f32);
+                if let Some(auto) = &mut self.autoscroll {
+                    auto.pointer = self.cursor;
+                    ctx.request_redraw();
+                    return;
+                }
+                if let Some(drag) = self.minimap.drag {
+                    let scale = ctx.scale_factor() as f32;
+                    if let Some(g) = MinimapGeometry::compute(
+                        self.last_body_rect,
+                        self.scroll_y,
+                        self.body_max_scroll,
+                        scale,
+                    ) {
+                        let grab = match drag {
+                            MinimapDrag::Slider { grab } => grab,
+                            MinimapDrag::Track => 0.5,
+                        };
+                        self.minimap.jump_target = None;
+                        self.body_scroll.stop();
+                        self.scroll_y =
+                            g.scroll_for_drag(self.cursor.y, grab, self.body_max_scroll);
+                        self.stick_to_bottom = self.scroll_y >= self.body_max_scroll - 1.0;
+                    }
+                    ctx.request_redraw();
+                    return;
+                }
                 if let Some(drag_hit) = self.dragging_editor.clone() {
                     let pos = self.cursor;
                     let chain = self.renderer.ui_regular;
@@ -2360,6 +2469,59 @@ impl ChadApp for VibenetApp {
             WindowEvent::PointerButton {
                 state: ElementState::Pressed,
                 position,
+                button: ButtonSource::Mouse(MouseButton::Middle),
+                ..
+            } => {
+                self.cursor = Vec2::new(position.x as f32, position.y as f32);
+                if self.autoscroll.take().is_some() {
+                    ctx.request_redraw();
+                    return;
+                }
+                if self.modal.is_none()
+                    && contains(self.last_body_rect, self.cursor)
+                    && self.body_max_scroll > 1.0
+                {
+                    self.body_scroll.stop();
+                    self.minimap.cancel();
+                    self.selecting_messages = false;
+                    self.controls.press(None);
+                    self.autoscroll = Some(Autoscroll {
+                        anchor: self.cursor,
+                        pointer: self.cursor,
+                        pressed_at: Some(now_secs()),
+                    });
+                    ctx.request_redraw();
+                }
+            }
+            WindowEvent::PointerButton {
+                state: ElementState::Released,
+                position,
+                button: ButtonSource::Mouse(MouseButton::Middle),
+                ..
+            } => {
+                self.cursor = Vec2::new(position.x as f32, position.y as f32);
+                if let Some(auto) = &mut self.autoscroll
+                    && auto
+                        .pressed_at
+                        .take()
+                        .is_some_and(|t| now_secs() - t >= 0.22)
+                {
+                    self.autoscroll = None;
+                    ctx.request_redraw();
+                }
+            }
+            WindowEvent::PointerButton {
+                state: ElementState::Pressed,
+                button: ButtonSource::Mouse(MouseButton::Right),
+                ..
+            } => {
+                if self.autoscroll.take().is_some() || self.reaction_picker_msg.take().is_some() {
+                    ctx.request_redraw();
+                }
+            }
+            WindowEvent::PointerButton {
+                state: ElementState::Pressed,
+                position,
                 button: ButtonSource::Mouse(MouseButton::Left),
                 ..
             } => {
@@ -2369,7 +2531,50 @@ impl ChadApp for VibenetApp {
                     crate::platform::blur_web_ime();
                 }
                 self.cursor = Vec2::new(position.x as f32, position.y as f32);
+                if self.autoscroll.take().is_some() {
+                    self.controls.press(None);
+                    ctx.request_redraw();
+                    return;
+                }
+                if self.modal.is_none() {
+                    let scale = ctx.scale_factor() as f32;
+                    if let Some(g) = MinimapGeometry::compute(
+                        self.last_body_rect,
+                        self.scroll_y,
+                        self.body_max_scroll,
+                        scale,
+                    ) && contains(g.track, self.cursor)
+                    {
+                        self.body_scroll.stop();
+                        self.reaction_picker_msg = None;
+                        self.selecting_messages = false;
+                        self.controls.press(None);
+                        if contains(g.slider, self.cursor) {
+                            let grab = ((self.cursor.y - g.slider.y) / g.slider.height)
+                                .clamp(0.0, 1.0);
+                            self.minimap.jump_target = None;
+                            self.minimap.drag = Some(MinimapDrag::Slider { grab });
+                        } else {
+                            let target = g.scroll_for_jump(
+                                self.cursor.y,
+                                self.last_body_rect.height,
+                                self.body_max_scroll,
+                            );
+                            self.stick_to_bottom = target >= self.body_max_scroll - 1.0;
+                            self.minimap.jump_target = Some(target);
+                            self.minimap.drag = Some(MinimapDrag::Track);
+                        }
+                        ctx.request_redraw();
+                        return;
+                    }
+                }
                 let hit = hit_test(&self.hit_rects, self.cursor);
+                if !matches!(
+                    hit,
+                    Some(Hit::OpenReactionPicker(_) | Hit::ToggleReaction { .. })
+                ) {
+                    self.reaction_picker_msg = None;
+                }
                 if let Some(ref h) = hit
                     && matches!(h, Hit::Composer | Hit::ModalField(_) | Hit::ForumPostField(_))
                 {
@@ -2421,15 +2626,7 @@ impl ChadApp for VibenetApp {
                     && matches!(hit, None | Some(Hit::MessageBubble(_)));
                 if is_body_text {
                     let scale = ctx.scale_factor() as f32;
-                    let show_rail = !cfg!(any(target_arch = "wasm32", target_os = "android"));
-                    let layout = Layout::compute(
-                        self.viewport_rect(ctx),
-                        scale,
-                        show_rail,
-                        self.sidebar_open,
-                        68.0 * scale,
-                    );
-                    if contains(layout.body, self.cursor)
+                    if contains(self.last_body_rect, self.cursor)
                         && let Some(pt) = self.renderer.nearest_text(self.cursor)
                     {
                         let now_ms = Utc::now().timestamp_millis();
@@ -2476,6 +2673,10 @@ impl ChadApp for VibenetApp {
                 ..
             } => {
                 self.cursor = Vec2::new(position.x as f32, position.y as f32);
+                if self.minimap.drag.take().is_some() {
+                    ctx.request_redraw();
+                    return;
+                }
                 if self.dragging_editor.take().is_some() {
                     ctx.request_redraw();
                     return;
@@ -2498,6 +2699,8 @@ impl ChadApp for VibenetApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                self.autoscroll = None;
+                self.minimap.jump_target = None;
                 let scale = ctx.scale_factor() as f32;
                 let (dx, dy, precise) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x * 64.0 * scale, y * 64.0 * scale, false),
@@ -2593,7 +2796,11 @@ impl ChadApp for VibenetApp {
                 let ctrl = self.modifiers.control_key() || self.modifiers.meta_key();
 
                 if event.logical_key == Key::Named(NamedKey::Escape) {
-                    if self.dismiss_modal() {
+                    if self.autoscroll.take().is_some() {
+                        ctx.request_redraw();
+                    } else if self.reaction_picker_msg.take().is_some() {
+                        ctx.request_redraw();
+                    } else if self.dismiss_modal() {
                         ctx.request_redraw();
                     } else if self.renderer.has_non_empty_selection() {
                         self.renderer.clear_selection();
@@ -3180,6 +3387,7 @@ impl ChadApp for VibenetApp {
             .as_ref()
             .is_some_and(|c| c.kind == ChannelKind::Forum)
             && active_th.is_none();
+        self.last_body_rect = body;
 
         if show_forum_list {
             let ch_id = active_ch.as_ref().unwrap().id.clone();
@@ -3408,19 +3616,35 @@ impl ChadApp for VibenetApp {
                 .map(|m| m.id.clone())
                 .unwrap_or_default();
             let hovered_msg = self.hovered_message_id().map(str::to_owned);
-            let pad_x = 18.0 * s;
-            let pad_y = 14.0 * s;
-            let avatar_d = 30.0 * s;
-            let avatar_gap = 10.0 * s;
-            let max_bubble_w = ((body.width - pad_x * 2.0 - avatar_d - avatar_gap) * 0.78)
-                .clamp(200.0 * s, 700.0 * s);
+            let picker_msg = self.reaction_picker_msg.clone();
+
+            let pad_y = 12.0 * s;
+            let avatar_d = 36.0 * s;
+            let gutter_w = 64.0 * s;
+            let reserve_map = if self.body_max_scroll > 1.0 {
+                minimap_strip_width(body.width, s)
+            } else {
+                0.0
+            };
+            let row_w = (body.width - reserve_map).max(160.0 * s);
+            let content_x = body.x + gutter_w;
+            let content_w = (row_w - gutter_w - 20.0 * s).max(120.0 * s);
             let font_px = 14.5 * s;
 
             let by_id: HashMap<&str, &Message> =
                 messages.iter().map(|m| (m.id.as_str(), m)).collect();
 
-            let mut layouts: Vec<(f32, f32, bool, bool, bool, bool)> = Vec::with_capacity(messages.len());
-            let mut total_h = pad_y * 2.0;
+            struct MsgLayout {
+                doc_y: f32,
+                row_h: f32,
+                grouped: bool,
+                is_self: bool,
+                is_bot: bool,
+                has_reply: bool,
+            }
+
+            let mut layouts: Vec<MsgLayout> = Vec::with_capacity(messages.len());
+            let mut total_h = pad_y;
             for (idx, msg) in messages.iter().enumerate() {
                 let has_reply = msg.reply_to.is_some();
                 let grouped = idx > 0
@@ -3433,49 +3657,39 @@ impl ChadApp for VibenetApp {
                     .get(&msg.author_id)
                     .is_some_and(|m| m.kind == MemberKind::Bot);
 
-                // Shrink-wrap short single-paragraph bubbles while expanding structured Markdown cleanly.
-                let structured = msg.body.contains('\n')
-                    || msg.body.contains("```")
-                    || msg.body.contains("| ")
-                    || !msg.attachments.is_empty();
-                let bubble_w = if structured {
-                    max_bubble_w
-                } else {
-                    let author_w = self
-                        .members
-                        .get(&msg.author_id)
-                        .map(|m| self.renderer.measure_text(&m.handle, 12.5 * s, true).x)
-                        .unwrap_or(60.0 * s)
-                        + if is_bot { 46.0 * s } else { 0.0 }
-                        + 96.0 * s;
-                    let body_w = self.renderer.measure_text(&msg.body, font_px, false).x + 8.0 * s;
-                    let reply_w = if has_reply { 300.0 * s } else { 0.0 };
-                    let react_w = msg.reactions.len() as f32 * 56.0 * s;
-                    (author_w.max(body_w).max(reply_w).max(react_w) + 28.0 * s)
-                        .clamp(190.0 * s, max_bubble_w)
-                };
-
-                let inner_w = bubble_w - 28.0 * s;
+                if idx > 0 {
+                    total_h += if grouped { 1.0 * s } else { 10.0 * s };
+                }
+                let doc_y = total_h;
+                let pad_top = if grouped { 2.0 * s } else { 6.0 * s };
+                let pad_bot = if grouped { 2.0 * s } else { 6.0 * s };
                 let reply_h = if has_reply { 22.0 * s } else { 0.0 };
                 let head_h = if grouped { 0.0 } else { 22.0 * s };
                 let md_h = if msg.body.trim().is_empty() {
                     0.0
                 } else {
                     self.renderer
-                        .markdown_height(&msg.id, &msg.body, inner_w, font_px, is_self)
+                        .markdown_height(&msg.id, &msg.body, content_w, font_px, false)
+                        + 2.0 * s
                 };
                 let mut att_h = 0.0;
                 for att in &msg.attachments {
                     if att.is_image() {
                         if let Some((iw, ih)) = self.renderer.image_size(&att.id) {
-                            let scale_img =
-                                (inner_w / iw as f32).min((240.0 * s) / ih as f32).min(1.0);
-                            att_h += ih as f32 * scale_img + 8.0 * s;
+                            let max_w = content_w.min(480.0 * s);
+                            let sc = (max_w / iw as f32).min((320.0 * s) / ih as f32).min(1.0);
+                            att_h += ih as f32 * sc + 8.0 * s;
                         } else {
-                            att_h += 28.0 * s;
+                            att_h += 32.0 * s;
                         }
+                    } else if let Some(text) = self.text_previews.get(&att.id) {
+                        let expanded = self.expanded_previews.contains(&att.id);
+                        let (excerpt, extra_lines) = preview_excerpt(text, if expanded { 80 } else { 16 });
+                        let code_h = self.renderer.mono_preview_height(&excerpt, 12.0 * s);
+                        let more_h = if extra_lines > 0 { 16.0 * s } else { 0.0 };
+                        att_h += code_h + more_h + 16.0 * s + 30.0 * s + 8.0 * s;
                     } else {
-                        att_h += 28.0 * s;
+                        att_h += 34.0 * s;
                     }
                 }
                 let react_h = if msg.reactions.is_empty() {
@@ -3483,11 +3697,19 @@ impl ChadApp for VibenetApp {
                 } else {
                     28.0 * s
                 };
-                let bubble_h = reply_h + head_h + md_h + att_h + react_h + 20.0 * s;
-                let gap = if grouped { 4.0 * s } else { 12.0 * s };
-                total_h += bubble_h + gap;
-                layouts.push((bubble_w, bubble_h, grouped, is_self, is_bot, has_reply));
+                let row_h = (pad_top + reply_h + head_h + md_h + att_h + react_h + pad_bot)
+                    .max(if grouped { 22.0 * s } else { avatar_d + 10.0 * s });
+                total_h += row_h;
+                layouts.push(MsgLayout {
+                    doc_y,
+                    row_h,
+                    grouped,
+                    is_self,
+                    is_bot,
+                    has_reply,
+                });
             }
+            total_h += pad_y;
 
             let max_scroll = (total_h - body.height).max(0.0);
             self.body_max_scroll = max_scroll;
@@ -3497,108 +3719,49 @@ impl ChadApp for VibenetApp {
                 self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
             }
             let bottom_anchor = (body.height - total_h).max(0.0);
+            let content_clip = Rect::new(body.x, body.y, row_w, body.height);
 
             if messages.is_empty() {
                 self.renderer.centered_label(
                     &mut layer,
                     "No messages yet. Say hello below.",
-                    body,
+                    content_clip,
                     14.0 * s,
                     color(0x7c8aa0),
                     false,
                     true,
-                    body,
+                    content_clip,
                 );
             } else {
                 let mut hovered_toolbar: Option<(String, Rect, bool)> = None;
-                let mut y = body.y + bottom_anchor + pad_y - self.scroll_y;
-                for (msg, (bubble_w, bubble_h, grouped, is_self, is_bot, has_reply)) in
-                    messages.iter().zip(layouts)
-                {
-                    let gap = if grouped { 4.0 * s } else { 12.0 * s };
-                    let bx = if is_self {
-                        body.x + body.width - pad_x - avatar_d - avatar_gap - bubble_w
-                    } else {
-                        body.x + pad_x + avatar_d + avatar_gap
-                    };
-                    let rect = Rect::new(bx, y, bubble_w, bubble_h);
+                let mut picker_anchor: Option<(String, Rect)> = None;
 
-                    if rect.y + rect.height >= body.y && rect.y <= body.y + body.height {
+                for (msg, lay) in messages.iter().zip(&layouts) {
+                    let row_y = body.y + bottom_anchor + lay.doc_y - self.scroll_y;
+                    let row_rect = Rect::new(body.x, row_y, row_w, lay.row_h);
+
+                    if row_rect.y + row_rect.height >= body.y && row_rect.y <= body.y + body.height {
+                        let is_hovered = !self.selecting_messages
+                            && (hovered_msg.as_deref() == Some(msg.id.as_str())
+                                || picker_msg.as_deref() == Some(msg.id.as_str()));
+                        if is_hovered {
+                            layer.rect(row_rect, color(0x1b222e), content_clip);
+                        }
+                        self.hit_rects.push((
+                            Hit::MessageBubble(msg.id.clone()),
+                            intersect(row_rect, content_clip),
+                        ));
+
                         let author_name = self
                             .members
                             .get(&msg.author_id)
                             .map(|m| m.handle.clone())
                             .unwrap_or_else(|| "member".into());
 
-                        // Avatar monogram circle for non-grouped messages
-                        if !grouped {
-                            let ax = if is_self {
-                                rect.x + rect.width + avatar_gap
-                            } else {
-                                body.x + pad_x
-                            };
-                            let av_rect = Rect::new(ax, rect.y + 2.0 * s, avatar_d, avatar_d);
-                            let av_bg = if is_bot {
-                                0x5c4bb0
-                            } else {
-                                avatar_color(&author_name)
-                            };
-                            layer.rounded(av_rect, [avatar_d * 0.5; 4], color(av_bg), body);
-                            let init: String = author_name
-                                .chars()
-                                .find(|c| c.is_ascii_alphanumeric())
-                                .unwrap_or('?')
-                                .to_ascii_uppercase()
-                                .to_string();
-                            self.renderer.centered_label(
-                                &mut layer,
-                                &init,
-                                av_rect,
-                                13.5 * s,
-                                color(0xf5f8fd),
-                                true,
-                                true,
-                                body,
-                            );
-                        }
+                        let mut cy = row_rect.y + if lay.grouped { 2.0 * s } else { 6.0 * s };
 
-                        // Subtle border + rounded bubble fill
-                        let border_col = if is_self {
-                            0x235470
-                        } else if is_bot {
-                            0x3a3261
-                        } else {
-                            0x283345
-                        };
-                        let bg = if is_self {
-                            0x17394d
-                        } else if is_bot {
-                            0x221d38
-                        } else {
-                            0x1c2432
-                        };
-                        let corners = if is_self {
-                            [14.0 * s, 14.0 * s, 4.0 * s, 14.0 * s]
-                        } else {
-                            [14.0 * s, 14.0 * s, 14.0 * s, 4.0 * s]
-                        };
-                        layer.rounded(rect, corners, color(border_col), body);
-                        let inner_rect = Rect::new(
-                            rect.x + 1.0,
-                            rect.y + 1.0,
-                            rect.width - 2.0,
-                            rect.height - 2.0,
-                        );
-                        layer.rounded(inner_rect, corners, color(bg), body);
-                        self.hit_rects
-                            .push((Hit::MessageBubble(msg.id.clone()), intersect(rect, body)));
-
-                        let ix = rect.x + 14.0 * s;
-                        let iw = rect.width - 28.0 * s;
-                        let mut cy = rect.y + 10.0 * s;
-
-                        // Reply quote strip
-                        if has_reply {
+                        // Reply quote strip (above avatar/header, Discord-style)
+                        if lay.has_reply {
                             let quote_text = msg
                                 .reply_to
                                 .as_deref()
@@ -3611,52 +3774,83 @@ impl ChadApp for VibenetApp {
                                         .unwrap_or("member");
                                     let flat = orig.body.replace('\n', " ");
                                     let mut chars = flat.chars();
-                                    let snip: String = chars.by_ref().take(60).collect();
+                                    let snip: String = chars.by_ref().take(72).collect();
                                     let dots = if chars.next().is_some() { "..." } else { "" };
                                     format!("@{who}: {snip}{dots}")
                                 })
                                 .unwrap_or_else(|| "Replying to earlier message".into());
-                            let qrow = Rect::new(ix, cy, iw, 18.0 * s);
+                            let qrow = Rect::new(content_x, cy, content_w, 18.0 * s);
                             layer.rounded(
-                                Rect::new(ix, qrow.y + 2.0 * s, 3.0 * s, 14.0 * s),
-                                [1.5 * s; 4],
-                                color(0x67d4ff),
-                                body,
+                                Rect::new(body.x + 34.0 * s, cy + 8.0 * s, 22.0 * s, 2.0 * s),
+                                [1.0; 4],
+                                color(0x3a4a63),
+                                content_clip,
+                            );
+                            layer.rounded(
+                                Rect::new(body.x + 34.0 * s, cy + 8.0 * s, 2.0 * s, 14.0 * s),
+                                [1.0; 4],
+                                color(0x3a4a63),
+                                content_clip,
                             );
                             self.renderer.centered_label(
                                 &mut layer,
                                 &quote_text,
-                                Rect::new(ix + 8.0 * s, qrow.y, iw - 8.0 * s, qrow.height),
+                                qrow,
                                 11.5 * s,
-                                color(0x90a8c4),
+                                color(0x8ea3bd),
                                 false,
                                 false,
-                                intersect(qrow, body),
+                                intersect(qrow, content_clip),
                             );
                             cy += 22.0 * s;
                         }
 
-                        if !grouped {
-                            let hrow = Rect::new(ix, cy, iw, 18.0 * s);
-                            let name_color = if is_self {
+                        // Left gutter: circular avatar on first message, subtle hover timestamp on grouped rows.
+                        if !lay.grouped {
+                            let av_rect = Rect::new(body.x + 16.0 * s, cy + 2.0 * s, avatar_d, avatar_d);
+                            let av_bg = if lay.is_bot {
+                                0x5c4bb0
+                            } else {
+                                avatar_color(&author_name)
+                            };
+                            layer.rounded(av_rect, [avatar_d * 0.5; 4], color(av_bg), content_clip);
+                            let init: String = author_name
+                                .chars()
+                                .find(|c| c.is_ascii_alphanumeric())
+                                .unwrap_or('?')
+                                .to_ascii_uppercase()
+                                .to_string();
+                            self.renderer.centered_label(
+                                &mut layer,
+                                &init,
+                                av_rect,
+                                15.0 * s,
+                                color(0xf5f8fd),
+                                true,
+                                true,
+                                content_clip,
+                            );
+
+                            let hrow = Rect::new(content_x, cy, content_w, 20.0 * s);
+                            let name_color = if lay.is_self {
                                 0x8fd4f8
-                            } else if is_bot {
+                            } else if lay.is_bot {
                                 0xc6b3ff
                             } else {
-                                0xdfe9f5
+                                0xedf4fc
                             };
                             let nw = self.renderer.centered_label(
                                 &mut layer,
                                 &author_name,
                                 hrow,
-                                12.5 * s,
+                                13.5 * s,
                                 color(name_color),
                                 true,
                                 false,
-                                body,
+                                content_clip,
                             );
-                            let mut mx = ix + nw + 8.0 * s;
-                            if is_bot {
+                            let mut mx = content_x + nw + 8.0 * s;
+                            if lay.is_bot {
                                 let pill_h = 16.0 * s;
                                 let pill = Rect::new(
                                     mx,
@@ -3664,7 +3858,7 @@ impl ChadApp for VibenetApp {
                                     32.0 * s,
                                     pill_h,
                                 );
-                                layer.rounded(pill, [4.0 * s; 4], color(0x52429c), body);
+                                layer.rounded(pill, [4.0 * s; 4], color(0x52429c), content_clip);
                                 self.renderer.centered_label(
                                     &mut layer,
                                     "BOT",
@@ -3673,7 +3867,7 @@ impl ChadApp for VibenetApp {
                                     color(0xf0ebff),
                                     true,
                                     true,
-                                    body,
+                                    content_clip,
                                 );
                                 mx += 38.0 * s;
                             }
@@ -3685,14 +3879,25 @@ impl ChadApp for VibenetApp {
                             self.renderer.centered_label(
                                 &mut layer,
                                 &ts,
-                                Rect::new(mx, hrow.y, (iw - (mx - ix)).max(20.0), hrow.height),
+                                Rect::new(mx, hrow.y, (content_w - (mx - content_x)).max(20.0), hrow.height),
                                 11.0 * s,
-                                color(0x7c8fa6),
+                                color(0x74859c),
                                 false,
                                 false,
-                                body,
+                                content_clip,
                             );
                             cy += 22.0 * s;
+                        } else if is_hovered {
+                            self.renderer.centered_label(
+                                &mut layer,
+                                &fmt_ts(msg.created_at),
+                                Rect::new(body.x + 10.0 * s, cy, gutter_w - 16.0 * s, 20.0 * s),
+                                10.0 * s,
+                                color(0x6b7d96),
+                                false,
+                                true,
+                                content_clip,
+                            );
                         }
 
                         if !msg.body.trim().is_empty() {
@@ -3700,107 +3905,254 @@ impl ChadApp for VibenetApp {
                                 &mut layer,
                                 &msg.id,
                                 &msg.body,
-                                Vec2::new(ix, cy),
-                                iw,
+                                Vec2::new(content_x, cy),
+                                content_w,
                                 font_px,
-                                is_self,
-                                body,
+                                false,
+                                content_clip,
                             );
-                            cy += md_h + 6.0 * s;
+                            cy += md_h + 2.0 * s;
                         }
 
                         for att in &msg.attachments {
                             if att.is_image() {
                                 if let Some((imw, imh)) = self.renderer.image_size(&att.id) {
-                                    let sc = (iw / imw as f32)
-                                        .min((240.0 * s) / imh as f32)
+                                    let max_w = content_w.min(480.0 * s);
+                                    let sc = (max_w / imw as f32)
+                                        .min((320.0 * s) / imh as f32)
                                         .min(1.0);
                                     let draw_w = imw as f32 * sc;
                                     let draw_h = imh as f32 * sc;
                                     layer.image(
                                         att.id.clone(),
-                                        Rect::new(ix, cy, draw_w, draw_h),
-                                        body,
+                                        Rect::new(content_x, cy, draw_w, draw_h),
+                                        content_clip,
                                     );
                                     cy += draw_h + 8.0 * s;
                                     continue;
                                 }
+                            } else if let Some(text) = self.text_previews.get(&att.id).cloned() {
+                                let expanded = self.expanded_previews.contains(&att.id);
+                                let (excerpt, extra_lines) =
+                                    preview_excerpt(&text, if expanded { 80 } else { 16 });
+                                let code_h = self.renderer.mono_preview_height(&excerpt, 12.0 * s);
+                                let more_h = if extra_lines > 0 { 16.0 * s } else { 0.0 };
+                                let foot_h = 30.0 * s;
+                                let card_w = content_w.min(620.0 * s);
+                                let card_h = code_h + more_h + 16.0 * s + foot_h;
+                                let card = Rect::new(content_x, cy, card_w, card_h);
+                                layer.rounded(card, [8.0 * s; 4], color(0x263244), content_clip);
+                                let inner_card = Rect::new(
+                                    card.x + 1.0,
+                                    card.y + 1.0,
+                                    card.width - 2.0,
+                                    card.height - 2.0,
+                                );
+                                layer.rounded(inner_card, [7.0 * s; 4], color(0x10151d), content_clip);
+                                let code_clip = intersect(
+                                    Rect::new(
+                                        inner_card.x + 10.0 * s,
+                                        inner_card.y + 8.0 * s,
+                                        (inner_card.width - 20.0 * s).max(16.0),
+                                        code_h + more_h,
+                                    ),
+                                    content_clip,
+                                );
+                                self.renderer.mono_preview(
+                                    &mut layer,
+                                    &excerpt,
+                                    Vec2::new(inner_card.x + 10.0 * s, inner_card.y + 8.0 * s),
+                                    12.0 * s,
+                                    color(0xd6e2f0),
+                                    code_clip,
+                                );
+                                if extra_lines > 0 {
+                                    self.renderer.label(
+                                        &mut layer,
+                                        &format!("... {extra_lines} more lines"),
+                                        Vec2::new(
+                                            inner_card.x + 10.0 * s,
+                                            inner_card.y + 8.0 * s + code_h + 2.0 * s,
+                                        ),
+                                        11.0 * s,
+                                        color(0x74859c),
+                                        false,
+                                        content_clip,
+                                    );
+                                }
+                                let foot = Rect::new(
+                                    inner_card.x,
+                                    inner_card.y + inner_card.height - foot_h,
+                                    inner_card.width,
+                                    foot_h,
+                                );
+                                layer.rect(foot, color(0x161d29), content_clip);
+                                layer.rect(
+                                    Rect::new(foot.x, foot.y, foot.width, 1.0),
+                                    color(0x263244),
+                                    content_clip,
+                                );
+                                let isz = 14.0 * s;
+                                layer.icon(
+                                    Icon::FileText,
+                                    0x88b8e0,
+                                    Rect::new(
+                                        foot.x + 10.0 * s,
+                                        foot.y + (foot.height - isz) * 0.5,
+                                        isz,
+                                        isz,
+                                    ),
+                                    intersect(foot, content_clip),
+                                );
+                                let copy_w = 54.0 * s;
+                                let copy_r = Rect::new(
+                                    foot.x + foot.width - copy_w - 6.0 * s,
+                                    foot.y + 4.0 * s,
+                                    copy_w,
+                                    foot.height - 8.0 * s,
+                                );
+                                let has_more = text.lines().count() > 16;
+                                let exp_w = if has_more { 68.0 * s } else { 0.0 };
+                                let meta_w = (copy_r.x - exp_w - (foot.x + 30.0 * s) - 10.0 * s)
+                                    .max(40.0);
+                                let meta = format!("{}  ·  {}", att.filename, fmt_size(att.size));
+                                self.renderer.centered_label(
+                                    &mut layer,
+                                    &meta,
+                                    Rect::new(foot.x + 30.0 * s, foot.y, meta_w, foot.height),
+                                    11.5 * s,
+                                    color(0xa9bdd6),
+                                    false,
+                                    false,
+                                    intersect(foot, content_clip),
+                                );
+                                if has_more {
+                                    let exp_r = Rect::new(
+                                        copy_r.x - exp_w - 6.0 * s,
+                                        copy_r.y,
+                                        exp_w,
+                                        copy_r.height,
+                                    );
+                                    self.paint_button(
+                                        &mut layer,
+                                        Hit::ToggleFilePreview(att.id.clone()),
+                                        exp_r,
+                                        if expanded { "Collapse" } else { "Expand" },
+                                        10.5 * s,
+                                        false,
+                                        intersect(foot, content_clip),
+                                    );
+                                }
+                                self.paint_button(
+                                    &mut layer,
+                                    Hit::CopyFilePreview(att.id.clone()),
+                                    copy_r,
+                                    "Copy",
+                                    10.5 * s,
+                                    false,
+                                    intersect(foot, content_clip),
+                                );
+                                cy += card_h + 8.0 * s;
+                                continue;
                             }
-                            let chip = Rect::new(ix, cy, iw.min(280.0 * s), 22.0 * s);
-                            layer.rounded(chip, [5.0 * s; 4], color(0x131922), body);
-                            let chip_text = format!("{} ({} B)", att.filename, att.size);
+                            let chip = Rect::new(content_x, cy, content_w.min(320.0 * s), 28.0 * s);
+                            layer.rounded(chip, [6.0 * s; 4], color(0x131922), content_clip);
+                            let isz = 14.0 * s;
+                            layer.icon(
+                                Icon::FileText,
+                                0x88b8e0,
+                                Rect::new(chip.x + 8.0 * s, chip.y + (chip.height - isz) * 0.5, isz, isz),
+                                intersect(chip, content_clip),
+                            );
+                            let chip_text = format!("{} ({})", att.filename, fmt_size(att.size));
                             self.renderer.centered_label(
                                 &mut layer,
                                 &chip_text,
-                                Rect::new(chip.x + 8.0 * s, chip.y, chip.width - 16.0 * s, chip.height),
+                                Rect::new(chip.x + 28.0 * s, chip.y, chip.width - 36.0 * s, chip.height),
                                 11.5 * s,
                                 color(0x9fc5e8),
                                 false,
                                 false,
-                                intersect(chip, body),
+                                intersect(chip, content_clip),
                             );
-                            cy += 28.0 * s;
+                            cy += 34.0 * s;
                         }
 
-                        // Reaction pills
+                        // Reaction pills + compact "+" button to add another emoji
                         if !msg.reactions.is_empty() {
-                            let mut rx_pos = ix;
+                            let mut rx_pos = content_x;
                             for grp in &msg.reactions {
                                 let mine = grp.member_ids.iter().any(|id| id == &self_id);
                                 let text = format!("{} {}", grp.emoji, grp.member_ids.len());
-                                let w = self.renderer.measure_text(&text, 11.0 * s, mine).x
+                                let w = self.renderer.measure_text(&text, 12.0 * s, mine).x
                                     + 16.0 * s;
-                                let pill = Rect::new(rx_pos, cy, w, 22.0 * s);
+                                let pill = Rect::new(rx_pos, cy, w, 24.0 * s);
                                 let hit = Hit::ToggleReaction {
                                     message_id: msg.id.clone(),
                                     emoji: grp.emoji.clone(),
                                 };
                                 let pill_bg = if mine {
-                                    0x214f70
+                                    0x1f4d6e
                                 } else if self.controls.is_hovered(&hit) {
                                     0x273345
                                 } else {
-                                    0x141b25
+                                    0x18202c
                                 };
-                                layer.rounded(pill, [11.0 * s; 4], color(pill_bg), body);
+                                layer.rounded(
+                                    pill,
+                                    [12.0 * s; 4],
+                                    color(if mine { 0x3b8ec2 } else { 0x2a3647 }),
+                                    content_clip,
+                                );
+                                layer.rounded(
+                                    Rect::new(pill.x + 1.0, pill.y + 1.0, pill.width - 2.0, pill.height - 2.0),
+                                    [11.0 * s; 4],
+                                    color(pill_bg),
+                                    content_clip,
+                                );
                                 self.renderer.centered_label(
                                     &mut layer,
                                     &text,
                                     pill,
-                                    11.0 * s,
-                                    color(if mine { 0xc9e9ff } else { 0x9eb0c7 }),
+                                    12.0 * s,
+                                    color(if mine { 0xd8f1ff } else { 0xa9bacf }),
                                     mine,
                                     true,
-                                    intersect(pill, body),
+                                    intersect(pill, content_clip),
                                 );
-                                self.hit_rects.push((hit, intersect(pill, body)));
+                                self.hit_rects.push((hit, intersect(pill, content_clip)));
                                 rx_pos += w + 6.0 * s;
                             }
+                            let add_r = Rect::new(rx_pos, cy, 24.0 * s, 24.0 * s);
+                            self.paint_icon_button(
+                                &mut layer,
+                                Hit::OpenReactionPicker(msg.id.clone()),
+                                add_r,
+                                Icon::Smile,
+                                13.0 * s,
+                                true,
+                                false,
+                                false,
+                                true,
+                                content_clip,
+                            );
                         }
 
-                        if !self.selecting_messages
-                            && hovered_msg.as_deref() == Some(msg.id.as_str())
-                        {
-                            hovered_toolbar = Some((msg.id.clone(), rect, is_self));
+                        if is_hovered {
+                            hovered_toolbar = Some((msg.id.clone(), row_rect, lay.is_self));
+                        }
+                        if picker_msg.as_deref() == Some(msg.id.as_str()) {
+                            picker_anchor = Some((msg.id.clone(), row_rect));
                         }
                     }
-
-                    y += bubble_h + gap;
                 }
 
-                // Floating hover action toolbar rendered in an overlay pass above message text.
-                if let Some((msg_id, rect, is_self)) = hovered_toolbar {
+                // Floating hover action toolbar rendered in an overlay pass above message rows.
+                if let Some((msg_id, row_rect, is_self)) = hovered_toolbar {
                     layer.above();
                     let mut actions: Vec<(Hit, Icon, bool)> = vec![
+                        (Hit::OpenReactionPicker(msg_id.clone()), Icon::Smile, false),
                         (Hit::ReplyMessage(msg_id.clone()), Icon::Reply, false),
-                        (
-                            Hit::ToggleReaction {
-                                message_id: msg_id.clone(),
-                                emoji: QUICK_REACTIONS[0].into(),
-                            },
-                            Icon::Smile,
-                            false,
-                        ),
                         (Hit::CopyMessage(msg_id.clone()), Icon::Copy, false),
                     ];
                     if is_self {
@@ -3810,19 +4162,19 @@ impl ChadApp for VibenetApp {
                     let btn_sz = 24.0 * s;
                     let bar_h = 30.0 * s;
                     let total_w = 5.0 * s + actions.len() as f32 * (btn_sz + 3.0 * s);
-                    let bar_x = (rect.x + rect.width - total_w - 4.0 * s)
-                        .clamp(body.x + 8.0 * s, (body.x + body.width - total_w - 8.0 * s).max(body.x + 8.0 * s));
-                    let bar_y = (rect.y - bar_h + 6.0 * s).max(body.y + 4.0 * s);
+                    let bar_x = (row_rect.x + row_rect.width - total_w - 14.0 * s)
+                        .clamp(content_clip.x + 8.0 * s, (content_clip.x + content_clip.width - total_w - 8.0 * s).max(content_clip.x + 8.0 * s));
+                    let bar_y = (row_rect.y - bar_h * 0.55).max(content_clip.y + 4.0 * s);
                     let bar = Rect::new(bar_x, bar_y, total_w, bar_h);
-                    layer.rounded(bar, [8.0 * s; 4], color(0x2a384d), body);
+                    layer.rounded(bar, [8.0 * s; 4], color(0x2a384d), content_clip);
                     layer.rounded(
                         Rect::new(bar.x + 1.0, bar.y + 1.0, bar.width - 2.0, bar.height - 2.0),
                         [7.0 * s; 4],
                         color(0x111722),
-                        body,
+                        content_clip,
                     );
                     self.hit_rects
-                        .push((Hit::MessageBubble(msg_id), intersect(bar, body)));
+                        .push((Hit::MessageBubble(msg_id), intersect(bar, content_clip)));
                     let mut ax = bar.x + 4.0 * s;
                     for (hit, icon, danger) in actions {
                         let br = Rect::new(ax, bar.y + 3.0 * s, btn_sz, btn_sz);
@@ -3836,24 +4188,229 @@ impl ChadApp for VibenetApp {
                             false,
                             danger,
                             false,
-                            body,
+                            content_clip,
                         );
                         ax += btn_sz + 3.0 * s;
                     }
                 }
 
-                // Subtle vertical scrollbar thumb
-                if max_scroll > 1.0 {
-                    let frac = (body.height / total_h).clamp(0.08, 1.0);
-                    let thumb_h = body.height * frac;
-                    let thumb_y = body.y + (self.scroll_y / max_scroll) * (body.height - thumb_h);
+                // Compact color emoji reaction picker popover.
+                if let Some((msg_id, row_rect)) = picker_anchor {
+                    layer.above();
+                    let cols = 6usize;
+                    let rows = REACTION_PALETTE.len().div_ceil(cols);
+                    let cell = 30.0 * s;
+                    let gap = 3.0 * s;
+                    let pad = 7.0 * s;
+                    let pw = pad * 2.0 + cols as f32 * cell + (cols.saturating_sub(1) as f32) * gap;
+                    let ph = pad * 2.0 + rows as f32 * cell + (rows.saturating_sub(1) as f32) * gap;
+                    let px = (row_rect.x + row_rect.width - pw - 14.0 * s).clamp(
+                        content_clip.x + 8.0 * s,
+                        (content_clip.x + content_clip.width - pw - 8.0 * s).max(content_clip.x + 8.0 * s),
+                    );
+                    let py = if row_rect.y + 28.0 * s + ph <= body.y + body.height {
+                        row_rect.y + 26.0 * s
+                    } else {
+                        (row_rect.y - ph - 4.0 * s).max(body.y + 4.0 * s)
+                    };
+                    let pop = Rect::new(px, py, pw, ph);
+                    layer.rounded(pop, [10.0 * s; 4], color(0x30425a), body);
                     layer.rounded(
-                        Rect::new(body.x + body.width - 7.0 * s, thumb_y + 2.0, 4.0 * s, (thumb_h - 4.0).max(16.0)),
-                        [2.0 * s; 4],
-                        color(0x2f3c4f),
+                        Rect::new(pop.x + 1.0, pop.y + 1.0, pop.width - 2.0, pop.height - 2.0),
+                        [9.0 * s; 4],
+                        color(0x131a26),
                         body,
                     );
+                    for (idx, emoji) in REACTION_PALETTE.iter().enumerate() {
+                        let c = idx % cols;
+                        let r = idx / cols;
+                        let cr = Rect::new(
+                            pop.x + pad + c as f32 * (cell + gap),
+                            pop.y + pad + r as f32 * (cell + gap),
+                            cell,
+                            cell,
+                        );
+                        let hit = Hit::ToggleReaction {
+                            message_id: msg_id.clone(),
+                            emoji: (*emoji).into(),
+                        };
+                        if self.controls.is_hovered(&hit) {
+                            layer.rounded(cr, [6.0 * s; 4], color(0x253449), body);
+                        }
+                        self.renderer.centered_label(
+                            &mut layer,
+                            emoji,
+                            cr,
+                            16.5 * s,
+                            color(0xffffff),
+                            false,
+                            true,
+                            body,
+                        );
+                        self.hit_rects.push((hit, intersect(cr, body)));
+                    }
                 }
+
+                // Tau-style interactive minimap on the right edge (replaces plain scrollbar).
+                if let Some(g) = MinimapGeometry::compute(body, self.scroll_y, max_scroll, s) {
+                    layer.above();
+                    let clip = intersect(body, g.track);
+                    layer.rect(g.track, color(0x0d121a), clip);
+                    let map_pad_x = 6.0 * s;
+                    let map_content_x = g.track.x + map_pad_x + 6.0 * s;
+                    let map_content_w = (g.track.width - map_pad_x * 2.0 - 6.0 * s).max(8.0);
+                    for (msg, lay) in messages.iter().zip(&layouts) {
+                        let y0 = g.track.y + lay.doc_y * g.scale_y - g.map_scroll;
+                        let h = lay.row_h * g.scale_y;
+                        if y0 + h <= clip.y || y0 >= clip.y + clip.height {
+                            continue;
+                        }
+                        let author_name = self
+                            .members
+                            .get(&msg.author_id)
+                            .map(|m| m.handle.as_str())
+                            .unwrap_or("member");
+                        let mut my = y0 + 1.0;
+                        if !lay.grouped {
+                            let dot = (3.5 * s).min(h).max(2.0);
+                            let av_col = if lay.is_bot {
+                                0x7b6be0
+                            } else {
+                                avatar_color(author_name)
+                            };
+                            layer.rounded(
+                                Rect::new(g.track.x + map_pad_x, my, dot, dot),
+                                [dot * 0.5; 4],
+                                color(av_col),
+                                clip,
+                            );
+                            let name_w = ((author_name.len() as f32 * 2.6 * s)
+                                .clamp(10.0 * s, map_content_w * 0.55))
+                            .min(map_content_w);
+                            let name_col = if lay.is_self {
+                                0x67b8e6
+                            } else if lay.is_bot {
+                                0xa996eb
+                            } else {
+                                0x8ea2ba
+                            };
+                            layer.rect(
+                                Rect::new(map_content_x, my, name_w, (1.8 * s).max(1.0)),
+                                color_alpha(name_col, 0.78),
+                                clip,
+                            );
+                            my += 3.0 * s;
+                        }
+                        let mut in_code = false;
+                        for line in msg.body.lines() {
+                            if my >= y0 + h - 1.0 {
+                                break;
+                            }
+                            let trimmed = line.trim();
+                            if trimmed.starts_with("```") {
+                                in_code = !in_code;
+                                continue;
+                            }
+                            if trimmed.is_empty() {
+                                my += 1.6 * s;
+                                continue;
+                            }
+                            let frac = (trimmed.chars().count() as f32 / 72.0).clamp(0.12, 1.0);
+                            let lw = map_content_w * frac;
+                            let bar_col = if in_code { 0x457399 } else { 0x6e8199 };
+                            layer.rect(
+                                Rect::new(map_content_x, my, lw, (1.5 * s).max(1.0)),
+                                color_alpha(bar_col, if in_code { 0.72 } else { 0.55 }),
+                                clip,
+                            );
+                            my += 2.2 * s;
+                        }
+                        for att in &msg.attachments {
+                            if my >= y0 + h - 1.0 {
+                                break;
+                            }
+                            let rem = (y0 + h - my).max(2.0);
+                            if att.is_image() && self.renderer.image_size(&att.id).is_some() {
+                                let th = rem.min(26.0 * s).max(4.0);
+                                let tw = map_content_w * 0.78;
+                                layer.image(att.id.clone(), Rect::new(map_content_x, my, tw, th), clip);
+                                my += th + 1.5 * s;
+                            } else {
+                                let bh = rem.min(10.0 * s).max(2.5);
+                                layer.rect(
+                                    Rect::new(map_content_x, my, map_content_w * 0.72, bh),
+                                    color_alpha(0x3a5f7d, 0.65),
+                                    clip,
+                                );
+                                my += bh + 1.5 * s;
+                            }
+                        }
+                    }
+
+                    // Minimap viewport slider + left hairline (Tau styling)
+                    layer.above();
+                    let dragging = self.minimap.drag.is_some();
+                    let hovered = contains(g.track, self.cursor);
+                    layer.rect(Rect::new(g.track.x, clip.y, s.max(1.0), clip.height), color(0x222c3c), clip);
+                    let slider_fill = if dragging {
+                        color_alpha(0x67d4ff, 0.24)
+                    } else if hovered {
+                        color_alpha(0x94a3b8, 0.20)
+                    } else {
+                        color_alpha(0x94a3b8, 0.12)
+                    };
+                    let edge_col = if dragging {
+                        color_alpha(0x67d4ff, 0.92)
+                    } else if hovered {
+                        color_alpha(0x67d4ff, 0.68)
+                    } else {
+                        color_alpha(0x94a3b8, 0.42)
+                    };
+                    layer.rect(g.slider, slider_fill, clip);
+                    layer.rect(
+                        Rect::new(g.slider.x, g.slider.y, (2.0 * s).max(1.0), g.slider.height),
+                        edge_col,
+                        clip,
+                    );
+                    let hairline = s.max(1.0);
+                    layer.rect(
+                        Rect::new(g.slider.x, g.slider.y, g.slider.width, hairline),
+                        color_alpha(0x94a3b8, 0.28),
+                        clip,
+                    );
+                    layer.rect(
+                        Rect::new(g.slider.x, g.slider.y + g.slider.height - hairline, g.slider.width, hairline),
+                        color_alpha(0x94a3b8, 0.28),
+                        clip,
+                    );
+                }
+            }
+
+            // Middle-button autoscroll anchor badge (Tau/Windows style)
+            if let Some(auto) = &self.autoscroll {
+                layer.above();
+                let a = auto.anchor;
+                let radius = 13.5 * s;
+                layer.rounded(
+                    Rect::new(a.x - radius, a.y - radius, radius * 2.0, radius * 2.0),
+                    [radius; 4],
+                    color(0x67d4ff),
+                    body,
+                );
+                let ir = radius - 2.0 * s;
+                layer.rounded(
+                    Rect::new(a.x - ir, a.y - ir, ir * 2.0, ir * 2.0),
+                    [ir; 4],
+                    color(0x161f2b),
+                    body,
+                );
+                let isz = 18.0 * s;
+                layer.icon(
+                    Icon::Autoscroll,
+                    0x67d4ff,
+                    Rect::new(a.x - isz * 0.5, a.y - isz * 0.5, isz, isz),
+                    body,
+                );
             }
         }
 
@@ -5408,6 +5965,56 @@ fn editor_for_hit_in<'a>(
 
 fn now_secs() -> f64 {
     Utc::now().timestamp_millis() as f64 / 1000.0
+}
+
+fn is_text_previewable(att: &Attachment) -> bool {
+    if att.is_image() || att.size == 0 || att.size > 128 * 1024 {
+        return false;
+    }
+    let mime = att.mime.to_ascii_lowercase();
+    if mime.starts_with("text/")
+        || matches!(
+            mime.as_str(),
+            "application/json"
+                | "application/toml"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-sh"
+        )
+    {
+        return true;
+    }
+    let ext = att
+        .filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "txt" | "md" | "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "json" | "toml" | "yaml"
+            | "yml" | "sh" | "bash" | "c" | "cpp" | "h" | "hpp" | "go" | "java" | "html" | "css"
+            | "sql" | "log" | "cfg" | "ini" | "conf" | "xml" | "csv" | "diff" | "patch"
+    )
+}
+
+fn preview_excerpt(text: &str, max_lines: usize) -> (String, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= max_lines {
+        return (text.trim_end_matches(['\r', '\n']).to_owned(), 0);
+    }
+    let extra = lines.len() - max_lines;
+    (lines[..max_lines].join("\n"), extra)
+}
+
+fn fmt_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 fn client_device_label() -> &'static str {

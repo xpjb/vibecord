@@ -170,6 +170,12 @@ async function boot() {
           const canvas = document.querySelector("canvas");
           if (!canvas) return;
           if (canvas.tabIndex < 0) canvas.tabIndex = 0;
+          if (!canvas.dataset.vcMiddleBound) {
+            canvas.dataset.vcMiddleBound = "1";
+            canvas.addEventListener("mousedown", (e) => {
+              if (e.button === 1) e.preventDefault();
+            });
+          }
           canvas.focus({ preventScroll: true });
         };
         focusCanvas();

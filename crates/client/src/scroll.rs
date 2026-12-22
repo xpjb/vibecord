@@ -1,6 +1,7 @@
 //! 1-pole exponential wheel smoothing and clamping touch fling physics (ported from Tau).
 //! Uses millisecond timestamps from `chrono::Utc` so it works identically on native and wasm32.
 
+use sanscale::{Rect, Vec2};
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -179,6 +180,127 @@ impl Fling {
     }
 }
 
+/// Middle-button autoscroll state (click-toggle or hold-and-drag, matching Tau/Windows).
+pub struct Autoscroll {
+    pub anchor: Vec2,
+    pub pointer: Vec2,
+    pub pressed_at: Option<f64>,
+}
+
+impl Autoscroll {
+    pub fn speed(&self, scale: f32) -> f32 {
+        let distance = self.pointer.y - self.anchor.y;
+        distance.signum() * ((distance.abs() - 6.0 * scale).max(0.0) * 30.0).min(7200.0 * scale)
+    }
+}
+
+pub const MINIMAP_MOBILE_DP: f32 = 52.0;
+pub const MINIMAP_DESKTOP_DP: f32 = 76.0;
+pub const MINIMAP_JUMP_TAU_SECS: f32 = 0.035;
+
+pub fn minimap_strip_width(viewport_width: f32, scale: f32) -> f32 {
+    let dp = if viewport_width / scale < 760.0 {
+        MINIMAP_MOBILE_DP
+    } else {
+        MINIMAP_DESKTOP_DP
+    };
+    (dp * scale).min(viewport_width * 0.20).max(32.0 * scale)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MinimapGeometry {
+    pub track: Rect,
+    pub slider: Rect,
+    pub scale_y: f32,
+    pub map_scroll: f32,
+    pub content_h: f32,
+}
+
+impl MinimapGeometry {
+    pub fn compute(
+        viewport: Rect,
+        scroll_value: f32,
+        scroll_max: f32,
+        scale: f32,
+    ) -> Option<Self> {
+        if scroll_max <= 1.0 || viewport.height <= 0.0 || viewport.width <= 0.0 {
+            return None;
+        }
+        let width = minimap_strip_width(viewport.width, scale);
+        let col_w = (viewport.width - width).max(1.0);
+        let scale_y = (width / col_w).clamp(0.06, 0.16);
+        let track = Rect::new(
+            viewport.x + viewport.width - width,
+            viewport.y,
+            width,
+            viewport.height,
+        );
+        let content_h = (viewport.height + scroll_max) * scale_y;
+        let slider_h = (viewport.height * scale_y).clamp(24.0 * scale, track.height);
+        let ratio = (scroll_value / scroll_max).clamp(0.0, 1.0);
+        let (slider_y, map_scroll) = if content_h <= track.height {
+            (track.y + ratio * (content_h - slider_h).max(0.0), 0.0)
+        } else {
+            (
+                track.y + ratio * (track.height - slider_h),
+                ratio * (content_h - track.height),
+            )
+        };
+        Some(Self {
+            track,
+            slider: Rect::new(track.x, slider_y, track.width, slider_h),
+            scale_y,
+            map_scroll,
+            content_h,
+        })
+    }
+
+    pub fn drag_travel(&self) -> f32 {
+        (self.content_h.min(self.track.height) - self.slider.height).max(1.0)
+    }
+
+    pub fn scroll_for_drag(&self, point_y: f32, grab: f32, scroll_max: f32) -> f32 {
+        ((point_y - self.track.y - grab * self.slider.height) / self.drag_travel()).clamp(0.0, 1.0)
+            * scroll_max
+    }
+
+    pub fn scroll_for_jump(&self, point_y: f32, viewport_height: f32, scroll_max: f32) -> f32 {
+        let doc_y = ((point_y - self.track.y + self.map_scroll) / self.scale_y).max(0.0);
+        (doc_y - viewport_height * 0.5).clamp(0.0, scroll_max)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum MinimapDrag {
+    Slider { grab: f32 },
+    Track,
+}
+
+#[derive(Default)]
+pub struct MinimapState {
+    pub drag: Option<MinimapDrag>,
+    pub jump_target: Option<f32>,
+}
+
+impl MinimapState {
+    pub fn cancel(&mut self) {
+        self.drag = None;
+        self.jump_target = None;
+    }
+
+    pub fn advance(&mut self, value: f32, max: f32, dt: f32, scale: f32) -> Option<f32> {
+        let target = self.jump_target?.clamp(0.0, max);
+        let diff = target - value;
+        if diff.abs() <= 0.75 * scale {
+            self.jump_target = None;
+            Some(target)
+        } else {
+            let alpha = 1.0 - (-dt.clamp(0.001, 0.05) / MINIMAP_JUMP_TAU_SECS).exp();
+            Some((value + diff * alpha).clamp(0.0, max))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +340,31 @@ mod tests {
             y = m.advance(y, 1000.0, 0.016, 1.0, 1.020 + i as f64 * 0.016);
         }
         assert!((y - (y_mid - 100.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn minimap_geometry_slides_long_transcript_and_aligns_slider() {
+        let vp = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        let g0 = MinimapGeometry::compute(vp, 0.0, 20_000.0, 1.0).unwrap();
+        assert_eq!(g0.slider.y, 0.0);
+        assert_eq!(g0.map_scroll, 0.0);
+        let g1 = MinimapGeometry::compute(vp, 20_000.0, 20_000.0, 1.0).unwrap();
+        assert!(((g1.slider.y + g1.slider.height) - vp.height).abs() < 0.01);
+        assert!(g1.map_scroll > 0.0);
+        assert!((g1.scroll_for_drag(vp.height, 1.0, 20_000.0) - 20_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn autoscroll_deadzone_and_direction() {
+        let mut a = Autoscroll {
+            anchor: Vec2::new(100.0, 200.0),
+            pointer: Vec2::new(100.0, 204.0),
+            pressed_at: None,
+        };
+        assert_eq!(a.speed(1.0), 0.0);
+        a.pointer.y = 250.0;
+        assert!(a.speed(1.0) > 0.0);
+        a.pointer.y = 150.0;
+        assert!(a.speed(1.0) < 0.0);
     }
 }

@@ -27,6 +27,8 @@ pub enum Icon {
     Menu,
     Expand,
     Close,
+    Autoscroll,
+    FileText,
 }
 
 impl Icon {
@@ -330,6 +332,39 @@ impl Icon {
                 p.move_to(18.0, 6.0);
                 p.line_to(6.0, 18.0);
                 stroke_into(&mut pixmap, p, &paint, &stroke, transform);
+            }
+            Self::Autoscroll => {
+                // Up chevron, center dot, down chevron (standard Windows/Tau autoscroll glyph)
+                p.move_to(8.5, 7.5);
+                p.line_to(12.0, 4.0);
+                p.line_to(15.5, 7.5);
+                p.move_to(8.5, 16.5);
+                p.line_to(12.0, 20.0);
+                p.line_to(15.5, 16.5);
+                stroke_into(&mut pixmap, p, &paint, &thin_stroke, transform);
+                let mut dot = PathBuilder::new();
+                dot.push_circle(12.0, 12.0, 2.2);
+                if let Some(path) = dot.finish() {
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, transform, None);
+                }
+            }
+            Self::FileText => {
+                p.move_to(6.5, 3.5);
+                p.line_to(14.0, 3.5);
+                p.line_to(18.0, 7.5);
+                p.line_to(18.0, 20.5);
+                p.line_to(6.5, 20.5);
+                p.close();
+                p.move_to(14.0, 3.5);
+                p.line_to(14.0, 7.5);
+                p.line_to(18.0, 7.5);
+                p.move_to(9.0, 11.5);
+                p.line_to(15.5, 11.5);
+                p.move_to(9.0, 14.8);
+                p.line_to(15.5, 14.8);
+                p.move_to(9.0, 18.0);
+                p.line_to(13.0, 18.0);
+                stroke_into(&mut pixmap, p, &paint, &thin_stroke, transform);
             }
         }
 
