@@ -36,6 +36,7 @@ pub enum Hit {
     SendMessage,
     RemovePendingAttachment(usize),
     ModalBackdrop,
+    ModalCard,
     ModalField(usize),
     ModalSubmit,
     ModalCancel,

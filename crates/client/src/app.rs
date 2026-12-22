@@ -1416,17 +1416,30 @@ impl VibenetApp {
                 }
             }
             Hit::OpenSettings => {
-                let cur_handle = self
-                    .self_member
-                    .as_ref()
-                    .map(|m| m.handle.clone())
-                    .unwrap_or_default();
-                self.modal = Some(Modal::Settings {
-                    handle: TextInput::single(cur_handle),
-                    handle_status: None,
-                    pair_info: None,
-                    pair_status: None,
-                });
+                if self.store.active_profile().is_none() {
+                    self.modal = Some(Modal::ConnectInvite {
+                        url: TextInput::single(
+                            initial_web_origin().unwrap_or_else(|| "http://127.0.0.1:8080".into()),
+                        ),
+                        code: TextInput::single(initial_web_invite().unwrap_or_default()),
+                        handle: TextInput::single(""),
+                        focus: 1,
+                        error: None,
+                        busy: false,
+                    });
+                } else {
+                    let cur_handle = self
+                        .self_member
+                        .as_ref()
+                        .map(|m| m.handle.clone())
+                        .unwrap_or_default();
+                    self.modal = Some(Modal::Settings {
+                        handle: TextInput::single(cur_handle),
+                        handle_status: None,
+                        pair_info: None,
+                        pair_status: None,
+                    });
+                }
             }
             Hit::SaveHandle => {
                 self.submit_modal();
@@ -1526,23 +1539,9 @@ impl VibenetApp {
                     self.pending_attachments.remove(idx);
                 }
             }
+            Hit::ModalCard => {}
             Hit::ModalBackdrop | Hit::ModalCancel => {
-                if let Some(Modal::Feedback {
-                    return_to_connect: Some((u, c, h)),
-                    ..
-                }) = self.modal.take()
-                {
-                    self.modal = Some(Modal::ConnectInvite {
-                        url: TextInput::single(u),
-                        code: TextInput::single(c),
-                        handle: TextInput::single(h),
-                        focus: 1,
-                        error: None,
-                        busy: false,
-                    });
-                } else if self.store.active_profile().is_some() {
-                    self.modal = None;
-                }
+                self.dismiss_modal();
             }
             Hit::ModalField(idx) => {
                 if let Some(Modal::ConnectInvite { focus, .. }) = &mut self.modal {
@@ -1574,6 +1573,37 @@ impl VibenetApp {
             }
         }
         ctx.request_redraw();
+    }
+
+    fn dismiss_modal(&mut self) -> bool {
+        match &self.modal {
+            None => false,
+            Some(Modal::ConnectInvite { .. }) if self.store.active_profile().is_none() => false,
+            Some(Modal::Feedback {
+                return_to_connect: Some(_),
+                ..
+            }) => {
+                if let Some(Modal::Feedback {
+                    return_to_connect: Some((u, c, h)),
+                    ..
+                }) = self.modal.take()
+                {
+                    self.modal = Some(Modal::ConnectInvite {
+                        url: TextInput::single(u),
+                        code: TextInput::single(c),
+                        handle: TextInput::single(h),
+                        focus: 1,
+                        error: None,
+                        busy: false,
+                    });
+                }
+                true
+            }
+            Some(_) => {
+                self.modal = None;
+                true
+            }
+        }
     }
 
     fn active_input_mut(&mut self) -> Option<&mut TextInput> {
@@ -2063,22 +2093,7 @@ impl ChadApp for VibenetApp {
                 let ctrl = self.modifiers.control_key() || self.modifiers.meta_key();
 
                 if event.logical_key == Key::Named(NamedKey::Escape) {
-                    if let Some(Modal::Feedback {
-                        return_to_connect: Some((u, c, h)),
-                        ..
-                    }) = self.modal.take()
-                    {
-                        self.modal = Some(Modal::ConnectInvite {
-                            url: TextInput::single(u),
-                            code: TextInput::single(c),
-                            handle: TextInput::single(h),
-                            focus: 1,
-                            error: None,
-                            busy: false,
-                        });
-                        ctx.request_redraw();
-                    } else if self.modal.is_some() && self.store.active_profile().is_some() {
-                        self.modal = None;
+                    if self.dismiss_modal() {
                         ctx.request_redraw();
                     } else if self.forum_compose_open {
                         self.forum_compose_open = false;
@@ -3950,6 +3965,7 @@ impl ChadApp for VibenetApp {
                 ch,
             );
             layer.rounded(card, [12.0 * s; 4], color(0x19202b), layout.screen);
+            self.hit_rects.push((Hit::ModalCard, card));
 
             let pad = 20.0 * s;
             let fw = card.width - pad * 2.0;
