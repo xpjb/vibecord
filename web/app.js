@@ -165,9 +165,25 @@ async function boot() {
         if (failed) return;
         ready = true;
         overlay.hidden = true;
+        const focusCanvas = () => {
+          const canvas = document.querySelector("canvas");
+          if (!canvas) return;
+          if (canvas.tabIndex < 0) canvas.tabIndex = 0;
+          canvas.focus({ preventScroll: true });
+        };
+        focusCanvas();
+        requestAnimationFrame(focusCanvas);
       },
       { once: true }
     );
+    window.addEventListener("focus", () => {
+      if (!ready) return;
+      const active = document.activeElement;
+      if (!active || active === document.body || active === document.documentElement) {
+        const canvas = document.querySelector("canvas");
+        if (canvas) canvas.focus({ preventScroll: true });
+      }
+    });
     mod.start_web(sans, bold, italic, mono);
   } catch (err) {
     fail(err);

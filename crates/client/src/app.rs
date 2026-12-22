@@ -125,6 +125,15 @@ enum Modal {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Focus {
+    None,
+    Composer,
+    ForumTitle,
+    ForumBody,
+    ModalField,
+}
+
 const QUICK_REACTIONS: [&str; 2] = ["+1", "fire"];
 
 pub struct VibenetApp {
@@ -157,7 +166,6 @@ pub struct VibenetApp {
     forum_compose_open: bool,
     forum_title: Editor,
     forum_body: Editor,
-    forum_focus: usize,
     forum_error: Option<String>,
     messages: HashMap<StreamKey, Vec<Message>>,
     unread_counts: HashMap<String, u32>,
@@ -169,7 +177,9 @@ pub struct VibenetApp {
     pending_attachments: Vec<Attachment>,
     requested_images: HashSet<String>,
     composer: Editor,
-    composer_focused: bool,
+    focus: Focus,
+    #[cfg(target_arch = "wasm32")]
+    web_ime_focused: bool,
     scroll_y: f32,
     stick_to_bottom: bool,
     sidebar_scroll: f32,
@@ -238,7 +248,6 @@ impl VibenetApp {
             forum_compose_open: false,
             forum_title: Editor::single(""),
             forum_body: Editor::multi(""),
-            forum_focus: 0,
             forum_error: None,
             messages: HashMap::new(),
             unread_counts: HashMap::new(),
@@ -250,7 +259,9 @@ impl VibenetApp {
             pending_attachments: Vec::new(),
             requested_images: HashSet::new(),
             composer: Editor::composer(""),
-            composer_focused: true,
+            focus: Focus::None,
+            #[cfg(target_arch = "wasm32")]
+            web_ime_focused: false,
             scroll_y: 0.0,
             stick_to_bottom: true,
             sidebar_scroll: 0.0,
@@ -339,6 +350,7 @@ impl VibenetApp {
                 web_origin,
                 error: None,
             }));
+            app.focus = Focus::ModalField;
         }
 
         Ok(app)
@@ -348,6 +360,7 @@ impl VibenetApp {
         self.modal = Some(Modal::ConnectInvite(JoinStep::Checking {
             server_url: server_url.clone(),
         }));
+        self.focus = Focus::None;
         self.net
             .send(NetCommand::InspectInvite { server_url, code });
     }
@@ -520,6 +533,7 @@ impl VibenetApp {
             self.sidebar_open = false;
             match ch.kind {
                 ChannelKind::Text => {
+                    self.focus = Focus::Composer;
                     self.net.send(NetCommand::Send(ClientFrame::Subscribe {
                         channel_id: ch.id,
                         thread_id: None,
@@ -528,6 +542,7 @@ impl VibenetApp {
                     }));
                 }
                 ChannelKind::Forum => {
+                    self.focus = Focus::None;
                     self.net.send(NetCommand::Send(ClientFrame::ListThreads {
                         channel_id: ch.id,
                     }));
@@ -605,6 +620,7 @@ impl VibenetApp {
         self.editing_message_id = None;
         self.scroll_y = 0.0;
         self.stick_to_bottom = true;
+        self.focus = Focus::Composer;
         self.net.send(NetCommand::Send(ClientFrame::Subscribe {
             channel_id,
             thread_id: Some(thread_id),
@@ -734,7 +750,7 @@ impl VibenetApp {
                 }
                 #[cfg(target_arch = "wasm32")]
                 LocalAction::ImeText(text) => {
-                    let in_composer = self.modal.is_none() && self.composer_focused;
+                    let in_composer = self.modal.is_none() && self.focus == Focus::Composer;
                     if let Some(inp) = self.active_input_mut() {
                         inp.replace(&text);
                         if in_composer {
@@ -750,14 +766,13 @@ impl VibenetApp {
                         .is_some_and(|c| c.kind == ChannelKind::Forum);
                     let chain = self.renderer.ui_regular;
                     if let Some(inp) = active_input_in(
+                        self.focus,
                         &mut self.modal,
                         self.forum_compose_open,
                         self.active_thread_id.is_none(),
                         is_forum,
-                        self.forum_focus,
                         &mut self.forum_title,
                         &mut self.forum_body,
-                        self.composer_focused,
                         has_stream,
                         &mut self.composer,
                     ) {
@@ -770,7 +785,7 @@ impl VibenetApp {
                 }
                 #[cfg(target_arch = "wasm32")]
                 LocalAction::PasteText(text) => {
-                    let in_composer = self.modal.is_none() && self.composer_focused;
+                    let in_composer = self.modal.is_none() && self.focus == Focus::Composer;
                     if let Some(inp) = self.active_input_mut() {
                         inp.replace(&text);
                         if in_composer {
@@ -833,6 +848,7 @@ impl VibenetApp {
                             server_name: info.server_name,
                             member_handle: info.member_handle,
                         }));
+                        self.focus = Focus::None;
                         self.net.send(NetCommand::RedeemInvite {
                             server_url,
                             code,
@@ -848,6 +864,7 @@ impl VibenetApp {
                             error: None,
                             busy: false,
                         }));
+                        self.focus = Focus::ModalField;
                     }
                 }
                 NetEvent::InviteInspectFailed { message, .. } => {
@@ -855,6 +872,7 @@ impl VibenetApp {
                         web_origin: initial_web_origin(),
                         message,
                     }));
+                    self.focus = Focus::None;
                 }
                 NetEvent::Redeemed {
                     server_url,
@@ -882,6 +900,7 @@ impl VibenetApp {
                         handle: response.member.handle.clone(),
                     });
                     self.modal = None;
+                    self.focus = Focus::Composer;
                     self.toast = Some(format!("Joined as {}", response.member.handle));
                     self.connect_active();
                 }
@@ -966,7 +985,15 @@ impl VibenetApp {
                         }
                     };
                     if let Some(step) = return_connect {
+                        self.focus = match &*step {
+                            JoinStep::EnterInvite { .. } | JoinStep::ChooseHandle { .. } => {
+                                Focus::ModalField
+                            }
+                            _ => Focus::None,
+                        };
                         self.modal = Some(Modal::ConnectInvite(*step));
+                    } else {
+                        self.focus = Focus::None;
                     }
                     self.toast = Some("Feedback sent — thanks!".into());
                 }
@@ -1343,6 +1370,7 @@ impl VibenetApp {
                             web_origin: initial_web_origin(),
                             error: Some(message),
                         }));
+                        self.focus = Focus::ModalField;
                     }
                 } else if (code == "invalid_handle" || code == "handle_taken")
                     && matches!(self.modal, Some(Modal::Settings { .. }))
@@ -1466,6 +1494,7 @@ impl VibenetApp {
                             web_origin: origin,
                             error: None,
                         };
+                        self.focus = Focus::ModalField;
                     }
                     JoinStep::Checking { .. } | JoinStep::Pairing { .. } => {}
                 },
@@ -1584,6 +1613,7 @@ impl VibenetApp {
                     web_origin: initial_web_origin(),
                     error: None,
                 }));
+                self.focus = Focus::ModalField;
             }
             Hit::SidebarToggle => {
                 self.sidebar_open = !self.sidebar_open;
@@ -1629,16 +1659,25 @@ impl VibenetApp {
             }
             Hit::ForumNewPostToggle => {
                 self.forum_compose_open = !self.forum_compose_open;
-                self.forum_focus = 0;
+                self.focus = if self.forum_compose_open {
+                    Focus::ForumTitle
+                } else {
+                    Focus::None
+                };
                 self.forum_error = None;
             }
             Hit::ForumPostField(idx) => {
                 self.forum_compose_open = true;
-                self.forum_focus = idx;
+                self.focus = if idx == 0 {
+                    Focus::ForumTitle
+                } else {
+                    Focus::ForumBody
+                };
             }
             Hit::ForumPostCancel => {
                 self.forum_compose_open = false;
                 self.forum_error = None;
+                self.focus = Focus::None;
             }
             Hit::ForumPostSubmit => {
                 let Some(ch_id) = self.active_channel_id.clone() else {
@@ -1674,6 +1713,7 @@ impl VibenetApp {
                             web_origin: initial_web_origin(),
                             error: None,
                         }));
+                        self.focus = Focus::ModalField;
                     }
                 } else {
                     let cur_handle = self
@@ -1687,6 +1727,7 @@ impl VibenetApp {
                         pair_info: None,
                         pair_status: None,
                     });
+                    self.focus = Focus::ModalField;
                 }
             }
             Hit::SaveHandle => {
@@ -1731,6 +1772,7 @@ impl VibenetApp {
                     busy: false,
                     return_to_connect,
                 });
+                self.focus = Focus::ModalField;
             }
             Hit::MessageBubble(msg_id) => {
                 if let Some(url) = self.renderer.hit_markdown_link(&msg_id, self.cursor) {
@@ -1740,14 +1782,14 @@ impl VibenetApp {
             Hit::ReplyMessage(msg_id) => {
                 self.editing_message_id = None;
                 self.replying_to = Some(msg_id);
-                self.composer_focused = true;
+                self.focus = Focus::Composer;
             }
             Hit::EditMessage(msg_id) => {
                 if let Some(msg) = self.find_message(&msg_id).cloned() {
                     self.replying_to = None;
                     self.editing_message_id = Some(msg.id);
                     self.composer.set(msg.body);
-                    self.composer_focused = true;
+                    self.focus = Focus::Composer;
                 }
             }
             Hit::DeleteMessage(msg_id) => {
@@ -1776,7 +1818,7 @@ impl VibenetApp {
                 self.replying_to = None;
             }
             Hit::Composer => {
-                self.composer_focused = true;
+                self.focus = Focus::Composer;
             }
             Hit::AttachFile => self.pick_and_upload_file(),
             Hit::SendMessage => self.send_composer_message(),
@@ -1789,7 +1831,9 @@ impl VibenetApp {
             Hit::ModalBackdrop | Hit::ModalCancel => {
                 self.dismiss_modal();
             }
-            Hit::ModalField(_) => {}
+            Hit::ModalField(_) => {
+                self.focus = Focus::ModalField;
+            }
             Hit::ModalSubmit => self.submit_modal(),
             Hit::ModalCopyUrl => {
                 if let Some(Modal::Settings {
@@ -1830,12 +1874,23 @@ impl VibenetApp {
                     ..
                 }) = self.modal.take()
                 {
+                    self.focus = match &*step {
+                        JoinStep::EnterInvite { .. } | JoinStep::ChooseHandle { .. } => {
+                            Focus::ModalField
+                        }
+                        _ => Focus::None,
+                    };
                     self.modal = Some(Modal::ConnectInvite(*step));
                 }
                 true
             }
             Some(_) => {
                 self.modal = None;
+                self.focus = if self.active_stream_key().is_some() {
+                    Focus::Composer
+                } else {
+                    Focus::None
+                };
                 true
             }
         }
@@ -1847,14 +1902,13 @@ impl VibenetApp {
             .active_channel()
             .is_some_and(|c| c.kind == ChannelKind::Forum);
         active_input_in(
+            self.focus,
             &mut self.modal,
             self.forum_compose_open,
             self.active_thread_id.is_none(),
             is_forum,
-            self.forum_focus,
             &mut self.forum_title,
             &mut self.forum_body,
-            self.composer_focused,
             has_stream,
             &mut self.composer,
         )
@@ -1863,26 +1917,26 @@ impl VibenetApp {
     fn handle_enter_key(&mut self, shift: bool, ctx: &mut Ctx) {
         if self.modal.is_some() {
             if let Some(Modal::Feedback { body, .. }) = &mut self.modal {
-                if shift {
+                if shift && self.focus == Focus::ModalField {
                     body.replace("\n");
                     return;
                 }
             }
             self.submit_modal();
         } else if self.forum_compose_open && self.active_thread_id.is_none() {
-            if self.forum_focus == 0 {
-                self.forum_focus = 1;
-            } else if shift {
+            if self.focus == Focus::ForumTitle {
+                self.focus = Focus::ForumBody;
+            } else if shift && self.focus == Focus::ForumBody {
                 self.forum_body.replace("\n");
-            } else {
+            } else if self.focus == Focus::ForumBody {
                 self.activate_hit(Hit::ForumPostSubmit, ctx);
             }
-        } else if shift {
-            if let Some(inp) = self.active_input_mut() {
-                inp.replace("\n");
+        } else if self.focus == Focus::Composer {
+            if shift {
+                self.composer.replace("\n");
+            } else {
+                self.send_composer_message();
             }
-        } else {
-            self.send_composer_message();
         }
     }
 
@@ -1895,6 +1949,9 @@ impl VibenetApp {
                 .active_channel()
                 .is_some_and(|c| c.kind == ChannelKind::Forum);
         if let Some(modal) = &self.modal {
+            if self.focus != Focus::ModalField {
+                return None;
+            }
             return match modal {
                 Modal::ConnectInvite(JoinStep::EnterInvite { .. }) => Some((10, false)),
                 Modal::ConnectInvite(JoinStep::ChooseHandle { .. }) => Some((11, false)),
@@ -1904,9 +1961,13 @@ impl VibenetApp {
             };
         }
         if in_forum_compose {
-            return Some((30 + (self.forum_focus as u8), self.forum_focus != 0));
+            return match self.focus {
+                Focus::ForumTitle => Some((30, false)),
+                Focus::ForumBody => Some((31, true)),
+                _ => None,
+            };
         }
-        if self.composer_focused && has_stream {
+        if self.focus == Focus::Composer && has_stream {
             Some((1, true))
         } else {
             None
@@ -1926,8 +1987,10 @@ impl VibenetApp {
         {
             if is_text_hit {
                 let multiline = self.focus_input_state().is_some_and(|(_, m)| m);
+                self.web_ime_focused = true;
                 crate::platform::focus_web_ime(multiline);
             } else {
+                self.web_ime_focused = false;
                 crate::platform::blur_web_ime();
             }
         }
@@ -2073,6 +2136,7 @@ impl ChadApp for VibenetApp {
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
         match event {
             WindowEvent::CloseRequested => ctx.exit(),
+            WindowEvent::Focused(_) => ctx.request_redraw(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::PointerMoved {
                 position,
@@ -2183,8 +2247,12 @@ impl ChadApp for VibenetApp {
                         self.activate_hit(activated.clone(), ctx);
                         self.request_soft_keyboard(&activated);
                     } else {
+                        self.focus = Focus::None;
                         #[cfg(target_arch = "wasm32")]
-                        crate::platform::blur_web_ime();
+                        {
+                            self.web_ime_focused = false;
+                            crate::platform::blur_web_ime();
+                        }
                         #[cfg(target_os = "android")]
                         ctx.hide_keyboard();
                         ctx.request_redraw();
@@ -2202,20 +2270,28 @@ impl ChadApp for VibenetApp {
                 ..
             } => {
                 #[cfg(target_arch = "wasm32")]
-                crate::platform::blur_web_ime();
+                {
+                    self.web_ime_focused = false;
+                    crate::platform::blur_web_ime();
+                }
                 self.cursor = Vec2::new(position.x as f32, position.y as f32);
                 let hit = hit_test(&self.hit_rects, self.cursor);
                 if let Some(ref h) = hit
                     && matches!(h, Hit::Composer | Hit::ModalField(_) | Hit::ForumPostField(_))
                 {
-                    match h {
-                        Hit::Composer => self.composer_focused = true,
-                        Hit::ForumPostField(idx) => {
+                    self.focus = match h {
+                        Hit::Composer => Focus::Composer,
+                        Hit::ForumPostField(0) => {
                             self.forum_compose_open = true;
-                            self.forum_focus = *idx;
+                            Focus::ForumTitle
                         }
-                        _ => {}
-                    }
+                        Hit::ForumPostField(_) => {
+                            self.forum_compose_open = true;
+                            Focus::ForumBody
+                        }
+                        Hit::ModalField(_) => Focus::ModalField,
+                        _ => Focus::None,
+                    };
                     let now_ms = Utc::now().timestamp_millis();
                     let scale = ctx.scale_factor() as f32;
                     let dx = self.cursor.x - self.last_click_pos.x;
@@ -2245,6 +2321,7 @@ impl ChadApp for VibenetApp {
                     ctx.request_redraw();
                     return;
                 }
+                self.focus = Focus::None;
                 self.dragging_editor = None;
                 self.controls.press(hit);
                 ctx.request_redraw();
@@ -2314,7 +2391,7 @@ impl ChadApp for VibenetApp {
                 ctx.request_redraw();
             }
             WindowEvent::Ime(ime) => {
-                let in_composer = self.modal.is_none() && self.composer_focused;
+                let in_composer = self.modal.is_none() && self.focus == Focus::Composer;
                 if let Some(ed) = self.active_input_mut() {
                     match ime {
                         Ime::Preedit(text, cursor) => {
@@ -2341,6 +2418,7 @@ impl ChadApp for VibenetApp {
                     } else if self.forum_compose_open {
                         self.forum_compose_open = false;
                         self.forum_error = None;
+                        self.focus = Focus::None;
                         ctx.request_redraw();
                     } else if self.replying_to.is_some() || self.editing_message_id.is_some() {
                         if self.editing_message_id.take().is_some() {
@@ -2354,7 +2432,11 @@ impl ChadApp for VibenetApp {
 
                 if event.logical_key == Key::Named(NamedKey::Tab) {
                     if self.modal.is_none() && self.forum_compose_open {
-                        self.forum_focus = (self.forum_focus + 1) % 2;
+                        self.focus = if self.focus == Focus::ForumTitle {
+                            Focus::ForumBody
+                        } else {
+                            Focus::ForumTitle
+                        };
                         ctx.request_redraw();
                         return;
                     }
@@ -2402,7 +2484,8 @@ impl ChadApp for VibenetApp {
                             }
                         }
                         if let Some(clip_text) = read_from_clipboard() {
-                            let in_composer = self.modal.is_none() && self.composer_focused;
+                            let in_composer =
+                                self.modal.is_none() && self.focus == Focus::Composer;
                             if let Some(ed) = self.active_input_mut() {
                                 if ed.replace(&clip_text) && in_composer {
                                     self.maybe_send_typing();
@@ -2428,14 +2511,13 @@ impl ChadApp for VibenetApp {
                             .is_some_and(|c| c.kind == ChannelKind::Forum);
                         let chain = self.renderer.ui_regular;
                         if let Some(ed) = active_input_in(
+                            self.focus,
                             &mut self.modal,
                             self.forum_compose_open,
                             self.active_thread_id.is_none(),
                             is_forum,
-                            self.forum_focus,
                             &mut self.forum_title,
                             &mut self.forum_body,
-                            self.composer_focused,
                             has_stream,
                             &mut self.composer,
                         ) {
@@ -2466,21 +2548,20 @@ impl ChadApp for VibenetApp {
                     _ => None,
                 };
                 if let Some(k) = editor_key {
-                    let in_composer = self.modal.is_none() && self.composer_focused;
+                    let in_composer = self.modal.is_none() && self.focus == Focus::Composer;
                     let has_stream = self.active_stream_key().is_some();
                     let is_forum = self
                         .active_channel()
                         .is_some_and(|c| c.kind == ChannelKind::Forum);
                     let chain = self.renderer.ui_regular;
                     let edited = active_input_in(
+                        self.focus,
                         &mut self.modal,
                         self.forum_compose_open,
                         self.active_thread_id.is_none(),
                         is_forum,
-                        self.forum_focus,
                         &mut self.forum_title,
                         &mut self.forum_body,
-                        self.composer_focused,
                         has_stream,
                         &mut self.composer,
                     )
@@ -2492,7 +2573,8 @@ impl ChadApp for VibenetApp {
                 } else if !ctrl {
                     if let Some(txt) = &event.text {
                         if !txt.is_empty() && !txt.chars().all(char::is_control) {
-                            let in_composer = self.modal.is_none() && self.composer_focused;
+                            let in_composer =
+                                self.modal.is_none() && self.focus == Focus::Composer;
                             if let Some(ed) = self.active_input_mut() {
                                 if ed.replace(txt) && in_composer {
                                     self.maybe_send_typing();
@@ -2510,6 +2592,10 @@ impl ChadApp for VibenetApp {
     fn frame(&mut self, ctx: &mut Ctx, view: &wgpu::TextureView) {
         self.process_net_events(ctx);
         self.hit_rects.clear();
+        #[cfg(target_arch = "wasm32")]
+        let app_focused = ctx.focused || self.web_ime_focused;
+        #[cfg(not(target_arch = "wasm32"))]
+        let app_focused = ctx.focused;
 
         let now = Utc::now().timestamp();
         self.typing_until.retain(|_, exp| *exp > now);
@@ -2989,7 +3075,7 @@ impl ChadApp for VibenetApp {
                     &mut layer,
                     title_rect,
                     14.0 * s,
-                    self.modal.is_none() && self.forum_focus == 0,
+                    app_focused && self.modal.is_none() && self.focus == Focus::ForumTitle,
                     "Post title",
                     f_clip,
                 );
@@ -3002,7 +3088,7 @@ impl ChadApp for VibenetApp {
                     &mut layer,
                     body_rect,
                     13.5 * s,
-                    self.modal.is_none() && self.forum_focus == 1,
+                    app_focused && self.modal.is_none() && self.focus == Focus::ForumBody,
                     "Enter a message (Markdown supported, Shift+Enter for newline)...",
                     f_clip,
                 );
@@ -3684,7 +3770,7 @@ impl ChadApp for VibenetApp {
                 &mut layer,
                 field_rect,
                 13.5 * s,
-                self.composer_focused && self.modal.is_none(),
+                app_focused && self.modal.is_none() && self.focus == Focus::Composer,
                 "Message (Markdown, Shift+Enter newline, Ctrl+V image)...",
                 layout.composer,
             );
@@ -4362,7 +4448,7 @@ impl ChadApp for VibenetApp {
                             &mut layer,
                             field_rect,
                             14.0 * s,
-                            true,
+                            app_focused && self.focus == Focus::ModalField,
                             "your_handle",
                             card,
                         );
@@ -4465,7 +4551,7 @@ impl ChadApp for VibenetApp {
                             &mut layer,
                             field_rect,
                             14.0 * s,
-                            true,
+                            app_focused && self.focus == Focus::ModalField,
                             placeholder,
                             card,
                         );
@@ -4597,7 +4683,7 @@ impl ChadApp for VibenetApp {
                         &mut layer,
                         field_rect,
                         13.5 * s,
-                        true,
+                        app_focused && self.focus == Focus::ModalField,
                         "your_handle",
                         card,
                     );
@@ -4752,7 +4838,7 @@ impl ChadApp for VibenetApp {
                         &mut layer,
                         field_rect,
                         13.5 * s,
-                        true,
+                        app_focused && self.focus == Focus::ModalField,
                         "Write your feedback (Shift+Enter for newline, Enter to send)...",
                         card,
                     );
@@ -4889,14 +4975,13 @@ impl ChadApp for VibenetApp {
                     .active_channel()
                     .is_some_and(|c| c.kind == ChannelKind::Forum);
                 if let Some(ed) = active_input_in(
+                    self.focus,
                     &mut self.modal,
                     self.forum_compose_open,
                     self.active_thread_id.is_none(),
                     is_forum,
-                    self.forum_focus,
                     &mut self.forum_title,
                     &mut self.forum_body,
-                    self.composer_focused,
                     has_stream,
                     &mut self.composer,
                 ) && let Some(r) = ed.ime_rect(&self.renderer.text)
@@ -4944,7 +5029,7 @@ impl ChadApp for VibenetApp {
                 _ => TextInputResponse::Unsupported,
             };
         }
-        let in_composer = self.modal.is_none() && self.composer_focused;
+        let in_composer = self.modal.is_none() && self.focus == Focus::Composer;
         let Some(field) = self.active_input_mut() else {
             return TextInputResponse::Unsupported;
         };
@@ -5003,18 +5088,20 @@ impl ChadApp for VibenetApp {
 }
 
 fn active_input_in<'a>(
+    focus: Focus,
     modal: &'a mut Option<Modal>,
     forum_compose_open: bool,
     no_active_thread: bool,
     is_forum_channel: bool,
-    forum_focus: usize,
     forum_title: &'a mut Editor,
     forum_body: &'a mut Editor,
-    composer_focused: bool,
     has_stream: bool,
     composer: &'a mut Editor,
 ) -> Option<&'a mut Editor> {
     if let Some(m) = modal {
+        if focus != Focus::ModalField {
+            return None;
+        }
         return match m {
             Modal::ConnectInvite(JoinStep::EnterInvite { input, .. }) => Some(input),
             Modal::ConnectInvite(JoinStep::ChooseHandle { handle, .. }) => Some(handle),
@@ -5024,13 +5111,13 @@ fn active_input_in<'a>(
         };
     }
     if forum_compose_open && no_active_thread && is_forum_channel {
-        return if forum_focus == 0 {
-            Some(forum_title)
-        } else {
-            Some(forum_body)
+        return match focus {
+            Focus::ForumTitle => Some(forum_title),
+            Focus::ForumBody => Some(forum_body),
+            _ => None,
         };
     }
-    if composer_focused && has_stream {
+    if focus == Focus::Composer && has_stream {
         Some(composer)
     } else {
         None
