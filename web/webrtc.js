@@ -511,7 +511,32 @@ class VibenetIme {
     this.onText = null;
     this.onBackspace = null;
     this.onEnter = null;
+    this.onPasteText = null;
+    this.onPasteImage = null;
     this.composing = false;
+    window.addEventListener("paste", (ev) => {
+      const dt = ev.clipboardData;
+      if (!dt) return;
+      if (dt.items && this.onPasteImage) {
+        for (const item of dt.items) {
+          if (item.kind === "file" && item.type && item.type.startsWith("image/")) {
+            const file = item.getAsFile();
+            if (file) {
+              ev.preventDefault();
+              file.arrayBuffer().then((buf) => {
+                this.onPasteImage(file.name || "paste.png", file.type, new Uint8Array(buf));
+              });
+              return;
+            }
+          }
+        }
+      }
+      const txt = dt.getData("text/plain");
+      if (txt && this.onPasteText) {
+        ev.preventDefault();
+        this.onPasteText(txt);
+      }
+    });
     if (this.el) {
       this.el.addEventListener("compositionstart", () => {
         this.composing = true;
@@ -552,10 +577,12 @@ class VibenetIme {
     }
   }
 
-  configure(onText, onBackspace, onEnter) {
+  configure(onText, onBackspace, onEnter, onPasteText, onPasteImage) {
     this.onText = onText;
     this.onBackspace = onBackspace;
     this.onEnter = onEnter;
+    this.onPasteText = onPasteText || null;
+    this.onPasteImage = onPasteImage || null;
   }
 
   focus(multiline) {

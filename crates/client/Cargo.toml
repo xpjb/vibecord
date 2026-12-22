@@ -23,6 +23,7 @@ log.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+unicode-segmentation = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 fontdb = "0.22"
@@ -48,6 +49,7 @@ js-sys = "0.3"
 web-sys = { version = "0.3", features = [
     "Window",
     "Location",
+    "History",
     "Storage",
     "WebSocket",
     "MessageEvent",

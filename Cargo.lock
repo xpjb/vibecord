@@ -3757,6 +3757,7 @@ dependencies = [
  "tiny-skia 0.11.4",
  "tokio",
  "tokio-tungstenite 0.28.0",
+ "unicode-segmentation",
  "vibenet-proto",
  "wasm-bindgen",
  "wasm-bindgen-futures",

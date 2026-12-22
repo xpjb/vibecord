@@ -1,9 +1,14 @@
 use vibenet_proto::{
-    Attachment, ClientFrame, PairDeviceResponse, RedeemInviteResponse, ServerFrame,
+    Attachment, ClientFrame, InspectInviteResponse, PairDeviceResponse, RedeemInviteResponse,
+    ServerFrame,
 };
 
 #[derive(Debug)]
 pub enum NetCommand {
+    InspectInvite {
+        server_url: String,
+        code: String,
+    },
     RedeemInvite {
         server_url: String,
         code: String,
@@ -50,6 +55,15 @@ pub enum StreamCodec {
 
 #[derive(Debug)]
 pub enum NetEvent {
+    InviteInspected {
+        server_url: String,
+        code: String,
+        info: InspectInviteResponse,
+    },
+    InviteInspectFailed {
+        server_url: String,
+        message: String,
+    },
     Redeemed {
         server_url: String,
         response: RedeemInviteResponse,
@@ -133,9 +147,9 @@ mod imp {
     use tokio::sync::mpsc as async_mpsc;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
     use vibenet_proto::{
-        ClientFrame, ErrorResponse, FeedbackEntry, PairDeviceRequest, PairDeviceResponse,
-        RedeemInviteRequest, RedeemInviteResponse, ServerFrame, SubmitFeedbackRequest,
-        UploadAttachmentResponse,
+        ClientFrame, ErrorResponse, FeedbackEntry, InspectInviteRequest, InspectInviteResponse,
+        PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest, RedeemInviteResponse,
+        ServerFrame, SubmitFeedbackRequest, UploadAttachmentResponse,
     };
 
     enum WsOut {
@@ -277,6 +291,60 @@ mod imp {
                                         ));
                                         waker_c.wake();
                                     }));
+                                }
+                                NetCommand::InspectInvite { server_url, code } => {
+                                    let http = http.clone();
+                                    let ev_tx = ev_tx.clone();
+                                    let waker = waker.clone();
+                                    tokio::spawn(async move {
+                                        let url = http_url_for(&server_url, "/api/invites/inspect");
+                                        let res = http
+                                            .post(&url)
+                                            .json(&InspectInviteRequest { code: code.clone() })
+                                            .send()
+                                            .await;
+                                        match res {
+                                            Ok(resp) if resp.status().is_success() => {
+                                                match resp.json::<InspectInviteResponse>().await {
+                                                    Ok(info) => {
+                                                        let _ = ev_tx.send(
+                                                            NetEvent::InviteInspected {
+                                                                server_url,
+                                                                code,
+                                                                info,
+                                                            },
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        let _ = ev_tx.send(
+                                                            NetEvent::InviteInspectFailed {
+                                                                server_url,
+                                                                message: err.to_string(),
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            Ok(resp) => {
+                                                let message = resp
+                                                    .json::<ErrorResponse>()
+                                                    .await
+                                                    .map(|e| e.message)
+                                                    .unwrap_or_else(|_| "invite rejected".into());
+                                                let _ = ev_tx.send(NetEvent::InviteInspectFailed {
+                                                    server_url,
+                                                    message,
+                                                });
+                                            }
+                                            Err(err) => {
+                                                let _ = ev_tx.send(NetEvent::InviteInspectFailed {
+                                                    server_url,
+                                                    message: err.to_string(),
+                                                });
+                                            }
+                                        }
+                                        waker.wake();
+                                    });
                                 }
                                 NetCommand::RedeemInvite {
                                     server_url,
@@ -518,9 +586,9 @@ mod imp {
     use chad::Waker;
     use std::{cell::RefCell, rc::Rc};
     use vibenet_proto::{
-        ClientFrame, ErrorResponse, FeedbackEntry, PairDeviceRequest, PairDeviceResponse,
-        RedeemInviteRequest, RedeemInviteResponse, ServerFrame, SubmitFeedbackRequest,
-        UploadAttachmentResponse,
+        ClientFrame, ErrorResponse, FeedbackEntry, InspectInviteRequest, InspectInviteResponse,
+        PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest, RedeemInviteResponse,
+        ServerFrame, SubmitFeedbackRequest, UploadAttachmentResponse,
     };
     use wasm_bindgen::{JsCast, JsValue, closure::Closure};
     use wasm_bindgen_futures::JsFuture;
@@ -628,6 +696,35 @@ mod imp {
                     self._closures.push(onmessage.into_js_value());
                     self._closures.push(onclose.into_js_value());
                     self.socket = Some(ws);
+                }
+                NetCommand::InspectInvite { server_url, code } => {
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let url = http_url_for(&server_url, "/api/invites/inspect");
+                        let body = serde_json::to_string(&InspectInviteRequest {
+                            code: code.clone(),
+                        })
+                        .unwrap();
+                        match fetch_json::<InspectInviteResponse>(&url, "POST", None, Some(body))
+                            .await
+                        {
+                            Ok(info) => {
+                                events.borrow_mut().push(NetEvent::InviteInspected {
+                                    server_url,
+                                    code,
+                                    info,
+                                });
+                            }
+                            Err(message) => {
+                                events.borrow_mut().push(NetEvent::InviteInspectFailed {
+                                    server_url,
+                                    message,
+                                });
+                            }
+                        }
+                        waker.wake();
+                    });
                 }
                 NetCommand::RedeemInvite {
                     server_url,

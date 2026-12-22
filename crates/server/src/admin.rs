@@ -345,18 +345,20 @@ function fallbackCopy(text, done) {
   ta.remove();
 }
 
-function showInviteBox(inv) {
+function showInviteBox(inv, heading = '') {
   const host = document.getElementById('inv-output');
-  host.innerHTML = `<div style="display:flex;gap:6px;margin-top:8px;align-items:center">
+  const headHtml = heading ? `<div class="muted" style="margin-top:6px">${esc(heading)}</div>` : '';
+  host.innerHTML = `${headHtml}<div style="display:flex;gap:6px;margin-top:6px;align-items:center">
     <input id="inv-url-out" readonly value="${esc(inv.invite_url)}" style="flex:1" onclick="this.select()">
     <button type="button" id="inv-copy-btn">Copy</button>
   </div>`;
   const btn = document.getElementById('inv-copy-btn');
   btn.onclick = () => copyText(inv.invite_url, btn);
   copyText(inv.invite_url, btn);
+  host.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
-async function createInvite(targetMemberId = null, labelOverride = null) {
+async function createInvite(targetMemberId = null, labelOverride = null, heading = '') {
   const kind = targetMemberId ? 'user' : document.getElementById('inv-kind').value;
   const label = labelOverride ?? document.getElementById('inv-label').value;
   const ttl_hours = targetMemberId ? 1 : (parseInt(document.getElementById('inv-ttl').value, 10) || 24);
@@ -365,7 +367,7 @@ async function createInvite(targetMemberId = null, labelOverride = null) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ kind, label, target_member_id: targetMemberId, ttl_hours })
   });
-  showInviteBox(inv);
+  showInviteBox(inv, heading);
   document.getElementById('inv-label').value = '';
   refreshAll();
 }
@@ -476,7 +478,7 @@ async function refreshAll() {
       <td>${stText}</td>
       <td>${devs || '<span class="muted">none</span>'}</td>
       <td style="white-space:nowrap">${m.revoked_at ? '' : `
-        <button type="button" onclick="createInvite('${m.member.id}', 'pair:${esc(m.member.handle)}')">Pair</button>
+        <button type="button" onclick="createInvite('${m.member.id}', 'recovery:${esc(m.member.handle)}', 'Recovery link for @${esc(m.member.handle)} (single-use, 1h):')">Recovery Link</button>
         <button type="button" onclick="revokeMember('${m.member.id}')">Revoke</button>`}
       </td>
     </tr>`;

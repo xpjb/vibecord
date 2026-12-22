@@ -140,6 +140,18 @@ pub struct VoiceParticipant {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InspectInviteRequest {
+    pub code: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InspectInviteResponse {
+    pub server_name: String,
+    pub is_pair: bool,
+    pub member_handle: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RedeemInviteRequest {
     pub code: String,
     pub handle: Option<String>,

@@ -14,9 +14,9 @@ use futures_util::{SinkExt, StreamExt};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::fs;
 use vibenet_proto::{
-    ClientFrame, ErrorResponse, Member, MemberKind, PairDeviceRequest, PairDeviceResponse,
-    RedeemInviteRequest, RedeemInviteResponse, ServerFrame, ServerInfo, SubmitFeedbackRequest,
-    UploadAttachmentResponse,
+    ClientFrame, ErrorResponse, InspectInviteRequest, InspectInviteResponse, Member, MemberKind,
+    PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest, RedeemInviteResponse, ServerFrame,
+    ServerInfo, SubmitFeedbackRequest, UploadAttachmentResponse,
 };
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -24,6 +24,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/api/info", get(server_info))
         .route("/api/feedback", post(submit_feedback))
+        .route("/api/invites/inspect", post(inspect_invite))
         .route("/api/invites/redeem", post(redeem_invite))
         .route("/api/devices/pair", post(pair_device))
         .route(
@@ -81,6 +82,24 @@ fn bearer_auth(state: &AppState, headers: &HeaderMap) -> Result<(Member, String)
             ))
         })?;
     state.store.authenticate_token(raw).map_err(error_response)
+}
+
+async fn inspect_invite(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<InspectInviteRequest>,
+) -> Response {
+    match state.store.inspect_invite(&req.code) {
+        Ok((is_pair, member_handle)) => (
+            StatusCode::OK,
+            Json(InspectInviteResponse {
+                server_name: state.server_name.clone(),
+                is_pair,
+                member_handle,
+            }),
+        )
+            .into_response(),
+        Err(err) => error_response(err),
+    }
 }
 
 async fn redeem_invite(

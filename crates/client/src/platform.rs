@@ -523,6 +523,8 @@ mod imp {
             on_text: &js_sys::Function,
             on_backspace: &js_sys::Function,
             on_enter: &js_sys::Function,
+            on_paste_text: &js_sys::Function,
+            on_paste_image: &js_sys::Function,
         );
         #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = focus)]
         fn ime_focus(multiline: bool);
@@ -555,6 +557,8 @@ mod imp {
         on_text: impl Fn(String) + 'static,
         on_backspace: impl Fn() + 'static,
         on_enter: impl Fn(bool) + 'static,
+        on_paste_text: impl Fn(String) + 'static,
+        on_paste_image: impl Fn(String, String, Vec<u8>) + 'static,
     ) {
         let text_cb = Closure::wrap(Box::new(move |text: String| {
             on_text(text);
@@ -565,14 +569,26 @@ mod imp {
         let enter_cb = Closure::wrap(Box::new(move |shift: bool| {
             on_enter(shift);
         }) as Box<dyn FnMut(bool)>);
+        let paste_text_cb = Closure::wrap(Box::new(move |text: String| {
+            on_paste_text(text);
+        }) as Box<dyn FnMut(String)>);
+        let paste_img_cb = Closure::wrap(Box::new(
+            move |name: String, mime: String, data: js_sys::Uint8Array| {
+                on_paste_image(name, mime, data.to_vec());
+            },
+        ) as Box<dyn FnMut(String, String, js_sys::Uint8Array)>);
         ime_configure(
             text_cb.as_ref().unchecked_ref(),
             bs_cb.as_ref().unchecked_ref(),
             enter_cb.as_ref().unchecked_ref(),
+            paste_text_cb.as_ref().unchecked_ref(),
+            paste_img_cb.as_ref().unchecked_ref(),
         );
         text_cb.forget();
         bs_cb.forget();
         enter_cb.forget();
+        paste_text_cb.forget();
+        paste_img_cb.forget();
     }
 
     pub fn focus_web_ime(multiline: bool) {

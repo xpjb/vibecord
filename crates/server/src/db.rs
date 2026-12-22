@@ -272,6 +272,47 @@ impl Store {
         Ok(())
     }
 
+    pub fn inspect_invite(&self, code: &str) -> Result<(bool, Option<String>), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        let code_hash = hash_secret(code.trim());
+        let invite: Option<(Option<String>, i64, Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT target_member_id, expires_at, redeemed_at, revoked_at FROM invites WHERE code_hash = ?1",
+                params![code_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (target_member_id, expires_at, redeemed_at, revoked_at) = invite
+            .ok_or_else(|| StoreError::Unauthorized("invalid_invite", "invite code is invalid".into()))?;
+        if revoked_at.is_some() {
+            return Err(StoreError::Unauthorized("invite_revoked", "invite has been revoked".into()));
+        }
+        if redeemed_at.is_some() {
+            return Err(StoreError::Unauthorized("invite_used", "invite has already been redeemed".into()));
+        }
+        if expires_at < now {
+            return Err(StoreError::Unauthorized("invite_expired", "invite has expired".into()));
+        }
+        if let Some(member_id) = target_member_id {
+            let row: Option<(String, Option<i64>)> = conn
+                .query_row(
+                    "SELECT handle, revoked_at FROM members WHERE id = ?1",
+                    params![member_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (handle, m_revoked) =
+                row.ok_or_else(|| StoreError::NotFound("member_not_found", "target member missing".into()))?;
+            if m_revoked.is_some() {
+                return Err(StoreError::Forbidden("member_revoked", "member is revoked".into()));
+            }
+            Ok((true, Some(handle)))
+        } else {
+            Ok((false, None))
+        }
+    }
+
     pub fn redeem_invite(
         &self,
         code: &str,

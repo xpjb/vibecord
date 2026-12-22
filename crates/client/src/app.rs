@@ -1,19 +1,21 @@
 use crate::{
+    editor::Editor,
     icons::Icon,
     net::{NetClient, NetCommand, NetEvent, StreamCodec},
     platform::{VoiceBridge, open_url, read_clipboard_png},
     render::{FontPack, Layer, Renderer, avatar_color, color, color_alpha, contains, intersect},
     storage::{
-        ClientStore, ServerProfile, copy_to_clipboard, initial_web_invite, initial_web_origin,
-        read_from_clipboard,
+        ClientStore, ServerProfile, clear_web_invite_hash, copy_to_clipboard, initial_web_invite,
+        initial_web_origin, read_from_clipboard,
     },
-    ui::{Controls, Hit, Layout, TextInput, hit_test},
+    ui::{Controls, Hit, Layout, hit_test},
 };
 use chad::{
     ChadApp, Ctx, Waker, wgpu,
     winit::{
         event::{
-            ButtonSource, ElementState, MouseButton, MouseScrollDelta, PointerSource, WindowEvent,
+            ButtonSource, ElementState, Ime, MouseButton, MouseScrollDelta, PointerSource,
+            WindowEvent,
         },
         keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     },
@@ -34,7 +36,7 @@ use std::{
 };
 use vibenet_proto::{
     Attachment, Channel, ChannelKind, ClientFrame, IceServer, Member, MemberKind, Message,
-    PairDeviceResponse, ServerFrame, Thread, VoiceParticipant,
+    PairDeviceResponse, ServerFrame, Thread, VoiceParticipant, normalize_handle,
 };
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -57,6 +59,14 @@ enum LocalAction {
     #[cfg(target_arch = "wasm32")]
     ImeEnter(bool),
     #[cfg(target_arch = "wasm32")]
+    PasteText(String),
+    #[cfg(target_arch = "wasm32")]
+    PasteImage {
+        filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
+    #[cfg(target_arch = "wasm32")]
     UploadPickedFile {
         filename: String,
         mime: String,
@@ -72,26 +82,46 @@ struct TouchDrag {
     in_sidebar: bool,
 }
 
-enum Modal {
-    ConnectInvite {
-        url: TextInput,
-        code: TextInput,
-        handle: TextInput,
-        focus: usize,
+enum JoinStep {
+    EnterInvite {
+        input: Editor,
+        web_origin: Option<String>,
+        error: Option<String>,
+    },
+    Checking {
+        server_url: String,
+    },
+    Pairing {
+        server_name: String,
+        member_handle: Option<String>,
+    },
+    ChooseHandle {
+        server_url: String,
+        server_name: String,
+        code: String,
+        handle: Editor,
         error: Option<String>,
         busy: bool,
     },
+    Rejected {
+        web_origin: Option<String>,
+        message: String,
+    },
+}
+
+enum Modal {
+    ConnectInvite(JoinStep),
     Settings {
-        handle: TextInput,
+        handle: Editor,
         handle_status: Option<String>,
         pair_info: Option<PairDeviceResponse>,
         pair_status: Option<String>,
     },
     Feedback {
-        body: TextInput,
+        body: Editor,
         error: Option<String>,
         busy: bool,
-        return_to_connect: Option<(String, String, String)>,
+        return_to_connect: Option<Box<JoinStep>>,
     },
 }
 
@@ -125,8 +155,8 @@ pub struct VibenetApp {
     active_thread_id: Option<String>,
     threads: HashMap<String, Vec<Thread>>,
     forum_compose_open: bool,
-    forum_title: TextInput,
-    forum_body: TextInput,
+    forum_title: Editor,
+    forum_body: Editor,
     forum_focus: usize,
     forum_error: Option<String>,
     messages: HashMap<StreamKey, Vec<Message>>,
@@ -138,7 +168,7 @@ pub struct VibenetApp {
     editing_message_id: Option<String>,
     pending_attachments: Vec<Attachment>,
     requested_images: HashSet<String>,
-    composer: TextInput,
+    composer: Editor,
     composer_focused: bool,
     scroll_y: f32,
     stick_to_bottom: bool,
@@ -148,6 +178,11 @@ pub struct VibenetApp {
     controls: Controls,
     hit_rects: Vec<(Hit, Rect)>,
     cursor: Vec2,
+    dragging_editor: Option<Hit>,
+    last_click_ms: i64,
+    last_click_pos: Vec2,
+    click_count: u8,
+    pending_web_invite: Option<(String, String)>,
     touch: Option<TouchDrag>,
     modifiers: ModifiersState,
     toast: Option<String>,
@@ -201,8 +236,8 @@ impl VibenetApp {
             active_thread_id: None,
             threads: HashMap::new(),
             forum_compose_open: false,
-            forum_title: TextInput::single(""),
-            forum_body: TextInput::multi(),
+            forum_title: Editor::single(""),
+            forum_body: Editor::multi(""),
             forum_focus: 0,
             forum_error: None,
             messages: HashMap::new(),
@@ -214,7 +249,7 @@ impl VibenetApp {
             editing_message_id: None,
             pending_attachments: Vec::new(),
             requested_images: HashSet::new(),
-            composer: TextInput::multi(),
+            composer: Editor::composer(""),
             composer_focused: true,
             scroll_y: 0.0,
             stick_to_bottom: true,
@@ -224,6 +259,11 @@ impl VibenetApp {
             controls: Controls::default(),
             hit_rects: Vec::new(),
             cursor: Vec2::default(),
+            dragging_editor: None,
+            last_click_ms: 0,
+            last_click_pos: Vec2::default(),
+            click_count: 0,
+            pending_web_invite: None,
             touch: None,
             modifiers: ModifiersState::empty(),
             toast: None,
@@ -247,6 +287,10 @@ impl VibenetApp {
             let wk_b = app.waker.clone();
             let act_e = app.local_actions.clone();
             let wk_e = app.waker.clone();
+            let act_pt = app.local_actions.clone();
+            let wk_pt = app.waker.clone();
+            let act_pi = app.local_actions.clone();
+            let wk_pi = app.waker.clone();
             crate::platform::configure_web_ime(
                 move |text| {
                     act_t.lock().unwrap().push(LocalAction::ImeText(text));
@@ -260,32 +304,52 @@ impl VibenetApp {
                     act_e.lock().unwrap().push(LocalAction::ImeEnter(shift));
                     wk_e.wake();
                 },
+                move |text| {
+                    act_pt.lock().unwrap().push(LocalAction::PasteText(text));
+                    wk_pt.wake();
+                },
+                move |filename, mime, bytes| {
+                    act_pi.lock().unwrap().push(LocalAction::PasteImage {
+                        filename,
+                        mime,
+                        bytes,
+                    });
+                    wk_pi.wake();
+                },
             );
         }
 
-        if let Some(code) = web_invite {
-            app.modal = Some(Modal::ConnectInvite {
-                url: TextInput::single(web_origin.unwrap_or_else(|| "http://127.0.0.1:8080".into())),
-                code: TextInput::single(code),
-                handle: TextInput::single(""),
-                focus: 2,
-                error: None,
-                busy: false,
-            });
+        if let Some(origin) = web_origin.as_deref()
+            && let Some(idx) = app.store.profile_index_for_url(origin)
+        {
+            app.store.active = idx;
+            app.store.save();
+            if let Some(code) = web_invite {
+                app.pending_web_invite = Some((origin.to_owned(), code));
+            }
+            app.connect_active();
+        } else if let Some(code) = web_invite {
+            let server_url = web_origin.unwrap_or_else(|| "http://127.0.0.1:8080".into());
+            app.start_invite_check(server_url, code);
         } else if app.store.active_profile().is_some() {
             app.connect_active();
         } else {
-            app.modal = Some(Modal::ConnectInvite {
-                url: TextInput::single(web_origin.unwrap_or_else(|| "http://127.0.0.1:8080".into())),
-                code: TextInput::single(""),
-                handle: TextInput::single(""),
-                focus: 1,
+            app.modal = Some(Modal::ConnectInvite(JoinStep::EnterInvite {
+                input: Editor::single(""),
+                web_origin,
                 error: None,
-                busy: false,
-            });
+            }));
         }
 
         Ok(app)
+    }
+
+    fn start_invite_check(&mut self, server_url: String, code: String) {
+        self.modal = Some(Modal::ConnectInvite(JoinStep::Checking {
+            server_url: server_url.clone(),
+        }));
+        self.net
+            .send(NetCommand::InspectInvite { server_url, code });
     }
 
     #[cfg(target_os = "android")]
@@ -564,7 +628,7 @@ impl VibenetApp {
     }
 
     fn send_composer_message(&mut self) {
-        let body = self.composer.text.trim().to_owned();
+        let body = self.composer.value.trim().to_owned();
         if let Some(edit_id) = self.editing_message_id.take() {
             if !body.is_empty() {
                 self.composer.clear();
@@ -672,7 +736,7 @@ impl VibenetApp {
                 LocalAction::ImeText(text) => {
                     let in_composer = self.modal.is_none() && self.composer_focused;
                     if let Some(inp) = self.active_input_mut() {
-                        inp.insert(&text);
+                        inp.replace(&text);
                         if in_composer {
                             self.maybe_send_typing();
                         }
@@ -680,13 +744,58 @@ impl VibenetApp {
                 }
                 #[cfg(target_arch = "wasm32")]
                 LocalAction::ImeBackspace => {
-                    if let Some(inp) = self.active_input_mut() {
-                        inp.backspace();
+                    let has_stream = self.active_stream_key().is_some();
+                    let is_forum = self
+                        .active_channel()
+                        .is_some_and(|c| c.kind == ChannelKind::Forum);
+                    let chain = self.renderer.ui_regular;
+                    if let Some(inp) = active_input_in(
+                        &mut self.modal,
+                        self.forum_compose_open,
+                        self.active_thread_id.is_none(),
+                        is_forum,
+                        self.forum_focus,
+                        &mut self.forum_title,
+                        &mut self.forum_body,
+                        self.composer_focused,
+                        has_stream,
+                        &mut self.composer,
+                    ) {
+                        inp.key(&mut self.renderer.text, chain, "Backspace", false, false);
                     }
                 }
                 #[cfg(target_arch = "wasm32")]
                 LocalAction::ImeEnter(shift) => {
                     self.handle_enter_key(shift, ctx);
+                }
+                #[cfg(target_arch = "wasm32")]
+                LocalAction::PasteText(text) => {
+                    let in_composer = self.modal.is_none() && self.composer_focused;
+                    if let Some(inp) = self.active_input_mut() {
+                        inp.replace(&text);
+                        if in_composer {
+                            self.maybe_send_typing();
+                        }
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                LocalAction::PasteImage {
+                    filename,
+                    mime,
+                    bytes,
+                } => {
+                    if self.modal.is_none() && self.active_stream_key().is_some() {
+                        if let Some(profile) = self.store.active_profile().cloned() {
+                            self.net.send(NetCommand::UploadAttachment {
+                                server_url: profile.url,
+                                token: profile.access_token,
+                                filename,
+                                mime,
+                                bytes,
+                            });
+                            self.toast = Some("Uploading pasted image...".into());
+                        }
+                    }
                 }
                 #[cfg(target_arch = "wasm32")]
                 LocalAction::UploadPickedFile {
@@ -714,15 +823,57 @@ impl VibenetApp {
         }
         for ev in events {
             match ev {
+                NetEvent::InviteInspected {
+                    server_url,
+                    code,
+                    info,
+                } => {
+                    if info.is_pair {
+                        self.modal = Some(Modal::ConnectInvite(JoinStep::Pairing {
+                            server_name: info.server_name,
+                            member_handle: info.member_handle,
+                        }));
+                        self.net.send(NetCommand::RedeemInvite {
+                            server_url,
+                            code,
+                            handle: None,
+                            device_label: client_device_label().into(),
+                        });
+                    } else {
+                        self.modal = Some(Modal::ConnectInvite(JoinStep::ChooseHandle {
+                            server_url,
+                            server_name: info.server_name,
+                            code,
+                            handle: Editor::single(""),
+                            error: None,
+                            busy: false,
+                        }));
+                    }
+                }
+                NetEvent::InviteInspectFailed { message, .. } => {
+                    self.modal = Some(Modal::ConnectInvite(JoinStep::Rejected {
+                        web_origin: initial_web_origin(),
+                        message,
+                    }));
+                }
                 NetEvent::Redeemed {
                     server_url,
                     response,
                 } => {
-                    let name = server_url
-                        .trim_start_matches("https://")
-                        .trim_start_matches("http://")
-                        .trim_end_matches('/')
-                        .to_owned();
+                    clear_web_invite_hash();
+                    let name = match &self.modal {
+                        Some(Modal::ConnectInvite(JoinStep::ChooseHandle { server_name, .. }))
+                        | Some(Modal::ConnectInvite(JoinStep::Pairing { server_name, .. }))
+                            if !server_name.trim().is_empty() =>
+                        {
+                            server_name.clone()
+                        }
+                        _ => server_url
+                            .trim_start_matches("https://")
+                            .trim_start_matches("http://")
+                            .trim_end_matches('/')
+                            .to_owned(),
+                    };
                     self.store.upsert_profile(ServerProfile {
                         name,
                         url: server_url,
@@ -748,7 +899,7 @@ impl VibenetApp {
                 }
                 NetEvent::Paired(info) => {
                     let cur_handle = match &self.modal {
-                        Some(Modal::Settings { handle, .. }) => handle.text.clone(),
+                        Some(Modal::Settings { handle, .. }) => handle.value.clone(),
                         _ => self
                             .self_member
                             .as_ref()
@@ -756,7 +907,7 @@ impl VibenetApp {
                             .unwrap_or_default(),
                     };
                     self.modal = Some(Modal::Settings {
-                        handle: TextInput::single(cur_handle),
+                        handle: Editor::single(cur_handle),
                         handle_status: None,
                         pair_info: Some(info),
                         pair_status: Some("Single-use pair link ready (expires in 10 min)".into()),
@@ -814,22 +965,31 @@ impl VibenetApp {
                             None
                         }
                     };
-                    if let Some((u, c, h)) = return_connect {
-                        self.modal = Some(Modal::ConnectInvite {
-                            url: TextInput::single(u),
-                            code: TextInput::single(c),
-                            handle: TextInput::single(h),
-                            focus: 1,
-                            error: None,
-                            busy: false,
-                        });
+                    if let Some(step) = return_connect {
+                        self.modal = Some(Modal::ConnectInvite(*step));
                     }
                     self.toast = Some("Feedback sent — thanks!".into());
                 }
                 NetEvent::Error(msg) => {
-                    if let Some(Modal::ConnectInvite { error, busy, .. }) = &mut self.modal {
-                        *error = Some(msg);
-                        *busy = false;
+                    if let Some(Modal::ConnectInvite(step)) = &mut self.modal {
+                        match step {
+                            JoinStep::ChooseHandle { error, busy, .. } => {
+                                *error = Some(msg);
+                                *busy = false;
+                            }
+                            JoinStep::EnterInvite { error, .. } => {
+                                *error = Some(msg);
+                            }
+                            JoinStep::Checking { .. } | JoinStep::Pairing { .. } => {
+                                *step = JoinStep::Rejected {
+                                    web_origin: initial_web_origin(),
+                                    message: msg,
+                                };
+                            }
+                            JoinStep::Rejected { message, .. } => {
+                                *message = msg;
+                            }
+                        }
                     } else if let Some(Modal::Feedback { error, busy, .. }) = &mut self.modal {
                         *error = Some(msg);
                         *busy = false;
@@ -860,6 +1020,9 @@ impl VibenetApp {
                 ice_servers,
             } => {
                 self.connected = true;
+                if self.pending_web_invite.take().is_some() {
+                    clear_web_invite_hash();
+                }
                 if !server_name.trim().is_empty() {
                     self.server_name = server_name.clone();
                     if let Some(prof) = self.store.profiles.get_mut(self.store.active) {
@@ -1163,7 +1326,25 @@ impl VibenetApp {
                 self.voice.handle_signal(&from_device_id, &payload);
             }
             ServerFrame::Error { code, message } => {
-                if (code == "invalid_handle" || code == "handle_taken")
+                if !self.connected
+                    && matches!(
+                        code.as_str(),
+                        "invalid_token" | "device_revoked" | "member_revoked"
+                    )
+                {
+                    self.store.remove_active();
+                    if let Some((server_url, code)) = self.pending_web_invite.take() {
+                        self.start_invite_check(server_url, code);
+                    } else if self.store.active_profile().is_some() {
+                        self.connect_active();
+                    } else {
+                        self.modal = Some(Modal::ConnectInvite(JoinStep::EnterInvite {
+                            input: Editor::single(""),
+                            web_origin: initial_web_origin(),
+                            error: Some(message),
+                        }));
+                    }
+                } else if (code == "invalid_handle" || code == "handle_taken")
                     && matches!(self.modal, Some(Modal::Settings { .. }))
                 {
                     if let Some(Modal::Settings { handle_status, .. }) = &mut self.modal {
@@ -1219,101 +1400,170 @@ impl VibenetApp {
             .active_channel()
             .map(|c| format!("#{}", c.name))
             .unwrap_or_else(|| "join".into());
-        let Some(modal) = &mut self.modal else {
-            return;
-        };
-        match modal {
-            Modal::ConnectInvite {
-                url,
+        enum Action {
+            None,
+            Inspect { server_url: String, code: String },
+            Redeem {
+                server_url: String,
+                code: String,
+                handle: String,
+            },
+            UpdateHandle(String),
+            SubmitFeedback {
+                server_url: String,
+                token: Option<String>,
+                body: String,
+                context: String,
+            },
+        }
+        let mut action = Action::None;
+        if let Some(modal) = &mut self.modal {
+            match modal {
+                Modal::ConnectInvite(step) => match step {
+                    JoinStep::EnterInvite {
+                        input,
+                        web_origin,
+                        error,
+                    } => match parse_invite_input(&input.value, web_origin.as_deref()) {
+                        Ok((server_url, code)) => {
+                            *error = None;
+                            action = Action::Inspect { server_url, code };
+                        }
+                        Err(msg) => {
+                            *error = Some(msg.into());
+                        }
+                    },
+                    JoinStep::ChooseHandle {
+                        server_url,
+                        code,
+                        handle,
+                        error,
+                        busy,
+                        ..
+                    } => {
+                        if *busy {
+                            return;
+                        }
+                        match normalize_handle(&handle.value) {
+                            Ok(normalized) => {
+                                *error = None;
+                                *busy = true;
+                                action = Action::Redeem {
+                                    server_url: server_url.clone(),
+                                    code: code.clone(),
+                                    handle: normalized,
+                                };
+                            }
+                            Err(msg) => {
+                                *error = Some(msg.into());
+                            }
+                        }
+                    }
+                    JoinStep::Rejected { web_origin, .. } => {
+                        let origin = web_origin.clone();
+                        *step = JoinStep::EnterInvite {
+                            input: Editor::single(""),
+                            web_origin: origin,
+                            error: None,
+                        };
+                    }
+                    JoinStep::Checking { .. } | JoinStep::Pairing { .. } => {}
+                },
+                Modal::Settings {
+                    handle,
+                    handle_status,
+                    ..
+                } => {
+                    match normalize_handle(&handle.value) {
+                        Ok(next) => {
+                            *handle_status = Some("Saving...".into());
+                            action = Action::UpdateHandle(next);
+                        }
+                        Err(msg) => {
+                            *handle_status = Some(msg.into());
+                        }
+                    }
+                }
+                Modal::Feedback {
+                    body,
+                    error,
+                    busy,
+                    return_to_connect,
+                } => {
+                    if *busy {
+                        return;
+                    }
+                    let text = body.value.trim().to_owned();
+                    if text.is_empty() {
+                        *error = Some("Please write a note first".into());
+                        return;
+                    }
+                    let return_url = return_to_connect.as_deref().and_then(|s| match s {
+                        JoinStep::Checking { server_url }
+                        | JoinStep::ChooseHandle { server_url, .. } => Some(server_url.clone()),
+                        JoinStep::EnterInvite { web_origin, .. }
+                        | JoinStep::Rejected { web_origin, .. } => web_origin.clone(),
+                        JoinStep::Pairing { .. } => None,
+                    });
+                    let server_url = self
+                        .store
+                        .active_profile()
+                        .map(|p| p.url.clone())
+                        .or(return_url)
+                        .or_else(initial_web_origin)
+                        .unwrap_or_else(|| "http://127.0.0.1:8080".into());
+                    let token = self
+                        .store
+                        .active_profile()
+                        .map(|p| p.access_token.clone());
+                    let target = if cfg!(target_arch = "wasm32") {
+                        "web"
+                    } else if cfg!(target_os = "android") {
+                        "android"
+                    } else {
+                        "desktop"
+                    };
+                    *error = None;
+                    *busy = true;
+                    action = Action::SubmitFeedback {
+                        server_url,
+                        token,
+                        body: text,
+                        context: format!("{target} · {ch_ctx}"),
+                    };
+                }
+            }
+        }
+        match action {
+            Action::None => {}
+            Action::Inspect { server_url, code } => self.start_invite_check(server_url, code),
+            Action::Redeem {
+                server_url,
                 code,
                 handle,
-                error,
-                busy,
-                ..
             } => {
-                if *busy {
-                    return;
-                }
-                let server_url = url.text.trim().to_owned();
-                let invite_code = code.text.trim().to_owned();
-                let handle_str = handle.text.trim().to_owned();
-                if server_url.is_empty() || invite_code.is_empty() {
-                    *error = Some("Server URL and invite code are required".into());
-                    return;
-                }
-                *error = None;
-                *busy = true;
-                let device_label = if cfg!(target_arch = "wasm32") {
-                    "web-client".into()
-                } else if cfg!(target_os = "android") {
-                    "android-client".into()
-                } else {
-                    "desktop-client".into()
-                };
                 self.net.send(NetCommand::RedeemInvite {
                     server_url,
-                    code: invite_code,
-                    handle: if handle_str.is_empty() {
-                        None
-                    } else {
-                        Some(handle_str)
-                    },
-                    device_label,
+                    code,
+                    handle: Some(handle),
+                    device_label: client_device_label().into(),
                 });
             }
-            Modal::Settings {
-                handle,
-                handle_status,
-                ..
-            } => {
-                let next = handle.text.trim().to_owned();
-                if next.is_empty() {
-                    *handle_status = Some("Handle cannot be empty".into());
-                    return;
-                }
-                *handle_status = Some("Saving...".into());
+            Action::UpdateHandle(next) => {
                 self.net
                     .send(NetCommand::Send(ClientFrame::UpdateHandle { handle: next }));
             }
-            Modal::Feedback {
+            Action::SubmitFeedback {
+                server_url,
+                token,
                 body,
-                error,
-                busy,
-                return_to_connect,
+                context,
             } => {
-                if *busy {
-                    return;
-                }
-                let text = body.text.trim().to_owned();
-                if text.is_empty() {
-                    *error = Some("Please write a note first".into());
-                    return;
-                }
-                let server_url = self
-                    .store
-                    .active_profile()
-                    .map(|p| p.url.clone())
-                    .or_else(|| return_to_connect.as_ref().map(|(u, _, _)| u.clone()))
-                    .or_else(initial_web_origin)
-                    .unwrap_or_else(|| "http://127.0.0.1:8080".into());
-                let token = self
-                    .store
-                    .active_profile()
-                    .map(|p| p.access_token.clone());
-                let target = if cfg!(target_arch = "wasm32") {
-                    "web"
-                } else if cfg!(target_os = "android") {
-                    "android"
-                } else {
-                    "desktop"
-                };
-                *error = None;
-                *busy = true;
                 self.net.send(NetCommand::SubmitFeedback {
                     server_url,
                     token,
-                    body: text,
-                    context: format!("{target} · {ch_ctx}"),
+                    body,
+                    context,
                 });
             }
         }
@@ -1329,14 +1579,11 @@ impl VibenetApp {
                 }
             }
             Hit::AddServer => {
-                self.modal = Some(Modal::ConnectInvite {
-                    url: TextInput::single("https://"),
-                    code: TextInput::single(""),
-                    handle: TextInput::single(""),
-                    focus: 0,
+                self.modal = Some(Modal::ConnectInvite(JoinStep::EnterInvite {
+                    input: Editor::single(""),
+                    web_origin: initial_web_origin(),
                     error: None,
-                    busy: false,
-                });
+                }));
             }
             Hit::SidebarToggle => {
                 self.sidebar_open = !self.sidebar_open;
@@ -1397,8 +1644,8 @@ impl VibenetApp {
                 let Some(ch_id) = self.active_channel_id.clone() else {
                     return;
                 };
-                let t = self.forum_title.text.trim().to_owned();
-                let b = self.forum_body.text.trim().to_owned();
+                let t = self.forum_title.value.trim().to_owned();
+                let b = self.forum_body.value.trim().to_owned();
                 if t.is_empty() || b.is_empty() {
                     self.forum_error = Some("Title and post body are required".into());
                 } else {
@@ -1417,16 +1664,17 @@ impl VibenetApp {
             }
             Hit::OpenSettings => {
                 if self.store.active_profile().is_none() {
-                    self.modal = Some(Modal::ConnectInvite {
-                        url: TextInput::single(
-                            initial_web_origin().unwrap_or_else(|| "http://127.0.0.1:8080".into()),
-                        ),
-                        code: TextInput::single(initial_web_invite().unwrap_or_default()),
-                        handle: TextInput::single(""),
-                        focus: 1,
-                        error: None,
-                        busy: false,
-                    });
+                    if let Some(code) = initial_web_invite() {
+                        let server_url = initial_web_origin()
+                            .unwrap_or_else(|| "http://127.0.0.1:8080".into());
+                        self.start_invite_check(server_url, code);
+                    } else {
+                        self.modal = Some(Modal::ConnectInvite(JoinStep::EnterInvite {
+                            input: Editor::single(""),
+                            web_origin: initial_web_origin(),
+                            error: None,
+                        }));
+                    }
                 } else {
                     let cur_handle = self
                         .self_member
@@ -1434,7 +1682,7 @@ impl VibenetApp {
                         .map(|m| m.handle.clone())
                         .unwrap_or_default();
                     self.modal = Some(Modal::Settings {
-                        handle: TextInput::single(cur_handle),
+                        handle: Editor::single(cur_handle),
                         handle_status: None,
                         pair_info: None,
                         pair_status: None,
@@ -1447,11 +1695,11 @@ impl VibenetApp {
             Hit::PairDevice => {
                 if let Some(profile) = self.store.active_profile().cloned() {
                     let cur_handle = match &self.modal {
-                        Some(Modal::Settings { handle, .. }) => handle.text.clone(),
+                        Some(Modal::Settings { handle, .. }) => handle.value.clone(),
                         _ => profile.handle.clone(),
                     };
                     self.modal = Some(Modal::Settings {
-                        handle: TextInput::single(cur_handle),
+                        handle: Editor::single(cur_handle),
                         handle_status: None,
                         pair_info: None,
                         pair_status: Some("Generating single-use pair link...".into()),
@@ -1474,13 +1722,11 @@ impl VibenetApp {
             }
             Hit::FeedbackButton => {
                 let return_to_connect = match self.modal.take() {
-                    Some(Modal::ConnectInvite {
-                        url, code, handle, ..
-                    }) => Some((url.text, code.text, handle.text)),
+                    Some(Modal::ConnectInvite(step)) => Some(Box::new(step)),
                     _ => None,
                 };
                 self.modal = Some(Modal::Feedback {
-                    body: TextInput::multi(),
+                    body: Editor::multi(""),
                     error: None,
                     busy: false,
                     return_to_connect,
@@ -1543,11 +1789,7 @@ impl VibenetApp {
             Hit::ModalBackdrop | Hit::ModalCancel => {
                 self.dismiss_modal();
             }
-            Hit::ModalField(idx) => {
-                if let Some(Modal::ConnectInvite { focus, .. }) = &mut self.modal {
-                    *focus = idx;
-                }
-            }
+            Hit::ModalField(_) => {}
             Hit::ModalSubmit => self.submit_modal(),
             Hit::ModalCopyUrl => {
                 if let Some(Modal::Settings {
@@ -1578,24 +1820,17 @@ impl VibenetApp {
     fn dismiss_modal(&mut self) -> bool {
         match &self.modal {
             None => false,
-            Some(Modal::ConnectInvite { .. }) if self.store.active_profile().is_none() => false,
+            Some(Modal::ConnectInvite(_)) if self.store.active_profile().is_none() => false,
             Some(Modal::Feedback {
                 return_to_connect: Some(_),
                 ..
             }) => {
                 if let Some(Modal::Feedback {
-                    return_to_connect: Some((u, c, h)),
+                    return_to_connect: Some(step),
                     ..
                 }) = self.modal.take()
                 {
-                    self.modal = Some(Modal::ConnectInvite {
-                        url: TextInput::single(u),
-                        code: TextInput::single(c),
-                        handle: TextInput::single(h),
-                        focus: 1,
-                        error: None,
-                        busy: false,
-                    });
+                    self.modal = Some(Modal::ConnectInvite(*step));
                 }
                 true
             }
@@ -1606,49 +1841,30 @@ impl VibenetApp {
         }
     }
 
-    fn active_input_mut(&mut self) -> Option<&mut TextInput> {
+    fn active_input_mut(&mut self) -> Option<&mut Editor> {
         let has_stream = self.active_stream_key().is_some();
-        let in_forum_compose = self.forum_compose_open
-            && self.active_thread_id.is_none()
-            && self
-                .active_channel()
-                .is_some_and(|c| c.kind == ChannelKind::Forum);
-        if let Some(modal) = &mut self.modal {
-            return match modal {
-                Modal::ConnectInvite {
-                    url,
-                    code,
-                    handle,
-                    focus,
-                    ..
-                } => match *focus {
-                    0 => Some(url),
-                    1 => Some(code),
-                    _ => Some(handle),
-                },
-                Modal::Feedback { body, .. } => Some(body),
-                Modal::Settings { handle, .. } => Some(handle),
-            };
-        }
-        if in_forum_compose {
-            return if self.forum_focus == 0 {
-                Some(&mut self.forum_title)
-            } else {
-                Some(&mut self.forum_body)
-            };
-        }
-        if self.composer_focused && has_stream {
-            Some(&mut self.composer)
-        } else {
-            None
-        }
+        let is_forum = self
+            .active_channel()
+            .is_some_and(|c| c.kind == ChannelKind::Forum);
+        active_input_in(
+            &mut self.modal,
+            self.forum_compose_open,
+            self.active_thread_id.is_none(),
+            is_forum,
+            self.forum_focus,
+            &mut self.forum_title,
+            &mut self.forum_body,
+            self.composer_focused,
+            has_stream,
+            &mut self.composer,
+        )
     }
 
     fn handle_enter_key(&mut self, shift: bool, ctx: &mut Ctx) {
         if self.modal.is_some() {
             if let Some(Modal::Feedback { body, .. }) = &mut self.modal {
                 if shift {
-                    body.insert("\n");
+                    body.replace("\n");
                     return;
                 }
             }
@@ -1657,13 +1873,13 @@ impl VibenetApp {
             if self.forum_focus == 0 {
                 self.forum_focus = 1;
             } else if shift {
-                self.forum_body.insert("\n");
+                self.forum_body.replace("\n");
             } else {
                 self.activate_hit(Hit::ForumPostSubmit, ctx);
             }
         } else if shift {
             if let Some(inp) = self.active_input_mut() {
-                inp.insert("\n");
+                inp.replace("\n");
             }
         } else {
             self.send_composer_message();
@@ -1680,7 +1896,9 @@ impl VibenetApp {
                 .is_some_and(|c| c.kind == ChannelKind::Forum);
         if let Some(modal) = &self.modal {
             return match modal {
-                Modal::ConnectInvite { focus, .. } => Some((10 + (*focus as u8), false)),
+                Modal::ConnectInvite(JoinStep::EnterInvite { .. }) => Some((10, false)),
+                Modal::ConnectInvite(JoinStep::ChooseHandle { .. }) => Some((11, false)),
+                Modal::ConnectInvite(_) => None,
                 Modal::Feedback { .. } => Some((20, true)),
                 Modal::Settings { .. } => Some((25, false)),
             };
@@ -1845,80 +2063,6 @@ impl VibenetApp {
             self.hit_rects.push((hit, intersect(rect, clip)));
         }
     }
-
-    fn paint_field(
-        &mut self,
-        layer: &mut Layer,
-        hit: Hit,
-        rect: Rect,
-        value: &str,
-        placeholder: &str,
-        focused: bool,
-        size: f32,
-        clip: Rect,
-    ) {
-        let s = (size / 13.5).max(0.8);
-        layer.rounded(
-            rect,
-            [8.0 * s; 4],
-            color(if focused { 0x4ca6d6 } else { 0x293446 }),
-            clip,
-        );
-        let inner = Rect::new(rect.x + 1.0, rect.y + 1.0, rect.width - 2.0, rect.height - 2.0);
-        layer.rounded(inner, [7.0 * s; 4], color(0x0e131b), clip);
-        let pad = 12.0 * s;
-        let text_rect = Rect::new(
-            inner.x + pad,
-            inner.y,
-            (inner.width - pad * 2.0).max(16.0),
-            inner.height,
-        );
-        let text_clip = intersect(text_rect, clip);
-        let display = if value.is_empty() { placeholder } else { value };
-        let fg = if value.is_empty() { 0x627288 } else { 0xe6eef8 };
-        let multiline = value.contains('\n') || inner.height > size * 3.1;
-        if multiline {
-            self.renderer.wrapped_text(
-                layer,
-                display,
-                Vec2::new(text_rect.x, inner.y + 9.0 * s),
-                text_rect.width,
-                size,
-                color(fg),
-                false,
-                intersect(
-                    Rect::new(text_rect.x, inner.y + 4.0, text_rect.width, inner.height - 8.0),
-                    clip,
-                ),
-            );
-        } else {
-            let w = self.renderer.centered_label(
-                layer,
-                display,
-                text_rect,
-                size,
-                color(fg),
-                false,
-                false,
-                text_clip,
-            );
-            if focused {
-                let cx = text_rect.x + if value.is_empty() { 0.0 } else { w } + 1.5;
-                let caret_h = size * 1.15;
-                let caret = Rect::new(cx, inner.y + (inner.height - caret_h) * 0.5, 1.5 * s, caret_h);
-                layer.rect(caret, color(0x67d4ff), text_clip);
-                #[cfg(target_os = "android")]
-                {
-                    self.android_caret_rect = caret;
-                }
-            }
-        }
-        #[cfg(target_os = "android")]
-        if focused && multiline {
-            self.android_caret_rect = Rect::new(text_rect.x, inner.y + 9.0 * s, 2.0 * s, size * 1.25);
-        }
-        self.hit_rects.push((hit, intersect(rect, clip)));
-    }
 }
 
 impl ChadApp for VibenetApp {
@@ -1965,6 +2109,21 @@ impl ChadApp for VibenetApp {
             }
             WindowEvent::PointerMoved { position, .. } => {
                 self.cursor = Vec2::new(position.x as f32, position.y as f32);
+                if let Some(drag_hit) = self.dragging_editor.clone() {
+                    let pos = self.cursor;
+                    let chain = self.renderer.ui_regular;
+                    if let Some(ed) = editor_for_hit_in(
+                        &drag_hit,
+                        &mut self.modal,
+                        &mut self.forum_title,
+                        &mut self.forum_body,
+                        &mut self.composer,
+                    ) {
+                        ed.mouse_drag(&mut self.renderer.text, chain, pos);
+                    }
+                    ctx.request_redraw();
+                    return;
+                }
                 let hit = hit_test(&self.hit_rects, self.cursor);
                 if hit != self.controls.hovered {
                     self.controls.move_pointer(hit);
@@ -2046,6 +2205,47 @@ impl ChadApp for VibenetApp {
                 crate::platform::blur_web_ime();
                 self.cursor = Vec2::new(position.x as f32, position.y as f32);
                 let hit = hit_test(&self.hit_rects, self.cursor);
+                if let Some(ref h) = hit
+                    && matches!(h, Hit::Composer | Hit::ModalField(_) | Hit::ForumPostField(_))
+                {
+                    match h {
+                        Hit::Composer => self.composer_focused = true,
+                        Hit::ForumPostField(idx) => {
+                            self.forum_compose_open = true;
+                            self.forum_focus = *idx;
+                        }
+                        _ => {}
+                    }
+                    let now_ms = Utc::now().timestamp_millis();
+                    let scale = ctx.scale_factor() as f32;
+                    let dx = self.cursor.x - self.last_click_pos.x;
+                    let dy = self.cursor.y - self.last_click_pos.y;
+                    if now_ms - self.last_click_ms <= 420 && (dx * dx + dy * dy).sqrt() <= 8.0 * scale {
+                        self.click_count = (self.click_count % 3) + 1;
+                    } else {
+                        self.click_count = 1;
+                    }
+                    self.last_click_ms = now_ms;
+                    self.last_click_pos = self.cursor;
+                    let clicks = self.click_count;
+                    let shift = self.modifiers.shift_key();
+                    let pos = self.cursor;
+                    let chain = self.renderer.ui_regular;
+                    if let Some(ed) = editor_for_hit_in(
+                        h,
+                        &mut self.modal,
+                        &mut self.forum_title,
+                        &mut self.forum_body,
+                        &mut self.composer,
+                    ) {
+                        ed.mouse_down(&mut self.renderer.text, chain, pos, clicks, shift);
+                    }
+                    self.dragging_editor = hit;
+                    self.controls.press(None);
+                    ctx.request_redraw();
+                    return;
+                }
+                self.dragging_editor = None;
                 self.controls.press(hit);
                 ctx.request_redraw();
             }
@@ -2056,6 +2256,10 @@ impl ChadApp for VibenetApp {
                 ..
             } => {
                 self.cursor = Vec2::new(position.x as f32, position.y as f32);
+                if self.dragging_editor.take().is_some() {
+                    ctx.request_redraw();
+                    return;
+                }
                 let hit = hit_test(&self.hit_rects, self.cursor);
                 if let Some(activated) = self.controls.release(hit) {
                     self.activate_hit(activated, ctx);
@@ -2064,11 +2268,32 @@ impl ChadApp for VibenetApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y * 48.0,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
-                    _ => 0.0,
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x * 48.0, y * 48.0),
+                    MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
+                    _ => (0.0, 0.0),
                 };
+                if let Some(hit) = hit_test(&self.hit_rects, self.cursor)
+                    && matches!(hit, Hit::Composer | Hit::ModalField(_) | Hit::ForumPostField(_))
+                {
+                    let chain = self.renderer.ui_regular;
+                    let scrolled = editor_for_hit_in(
+                        &hit,
+                        &mut self.modal,
+                        &mut self.forum_title,
+                        &mut self.forum_body,
+                        &mut self.composer,
+                    )
+                    .is_some_and(|ed| {
+                        let horiz = ed.single_line || dx.abs() > dy.abs();
+                        let amount = if horiz { -if dx != 0.0 { dx } else { dy } } else { -dy };
+                        ed.wheel(&mut self.renderer.text, chain, amount, horiz)
+                    });
+                    if scrolled {
+                        ctx.request_redraw();
+                        return;
+                    }
+                }
                 let scale = ctx.scale_factor() as f32;
                 let show_rail = !cfg!(any(target_arch = "wasm32", target_os = "android"));
                 let layout = Layout::compute(
@@ -2087,6 +2312,24 @@ impl ChadApp for VibenetApp {
                     }
                 }
                 ctx.request_redraw();
+            }
+            WindowEvent::Ime(ime) => {
+                let in_composer = self.modal.is_none() && self.composer_focused;
+                if let Some(ed) = self.active_input_mut() {
+                    match ime {
+                        Ime::Preedit(text, cursor) => {
+                            ed.preedit(text.clone(), *cursor);
+                            ctx.request_redraw();
+                        }
+                        Ime::Commit(text) => {
+                            if ed.replace(text) && in_composer {
+                                self.maybe_send_typing();
+                            }
+                            ctx.request_redraw();
+                        }
+                        _ => {}
+                    }
+                }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 let shift = self.modifiers.shift_key();
@@ -2110,24 +2353,38 @@ impl ChadApp for VibenetApp {
                 }
 
                 if event.logical_key == Key::Named(NamedKey::Tab) {
-                    if let Some(Modal::ConnectInvite { focus, .. }) = &mut self.modal {
-                        *focus = (*focus + 1) % 3;
-                        ctx.request_redraw();
-                        return;
-                    }
                     if self.modal.is_none() && self.forum_compose_open {
                         self.forum_focus = (self.forum_focus + 1) % 2;
                         ctx.request_redraw();
                         return;
                     }
+                    return;
                 }
 
                 if ctrl {
-                    let is_v = matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
-                        || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV));
-                    let is_a = matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("a"))
-                        || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyA));
-                    if is_v {
+                    let is_key = |ch: &str, code: KeyCode| {
+                        matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case(ch))
+                            || matches!(event.physical_key, PhysicalKey::Code(k) if k == code)
+                    };
+                    if is_key("c", KeyCode::KeyC) {
+                        if let Some(ed) = self.active_input_mut() {
+                            let sel = ed.selected();
+                            if !sel.is_empty() {
+                                copy_to_clipboard(sel);
+                            }
+                        }
+                        return;
+                    }
+                    if is_key("x", KeyCode::KeyX) {
+                        if let Some(ed) = self.active_input_mut() {
+                            if let Some(cut) = ed.cut() {
+                                copy_to_clipboard(&cut);
+                                ctx.request_redraw();
+                            }
+                        }
+                        return;
+                    }
+                    if is_key("v", KeyCode::KeyV) {
                         if self.modal.is_none() && self.active_stream_key().is_some() {
                             if let Some(png_bytes) = read_clipboard_png() {
                                 if let Some(profile) = self.store.active_profile().cloned() {
@@ -2145,74 +2402,102 @@ impl ChadApp for VibenetApp {
                             }
                         }
                         if let Some(clip_text) = read_from_clipboard() {
-                            if let Some(inp) = self.active_input_mut() {
-                                inp.insert(&clip_text);
+                            let in_composer = self.modal.is_none() && self.composer_focused;
+                            if let Some(ed) = self.active_input_mut() {
+                                if ed.replace(&clip_text) && in_composer {
+                                    self.maybe_send_typing();
+                                }
                                 ctx.request_redraw();
                             }
                         }
                         return;
                     }
-                    if is_a {
-                        if let Some(inp) = self.active_input_mut() {
-                            inp.clear();
-                            ctx.request_redraw();
+                    let shortcut_key = if is_key("a", KeyCode::KeyA) {
+                        Some("a")
+                    } else if is_key("z", KeyCode::KeyZ) {
+                        Some("z")
+                    } else if is_key("y", KeyCode::KeyY) {
+                        Some("y")
+                    } else {
+                        None
+                    };
+                    if let Some(k) = shortcut_key {
+                        let has_stream = self.active_stream_key().is_some();
+                        let is_forum = self
+                            .active_channel()
+                            .is_some_and(|c| c.kind == ChannelKind::Forum);
+                        let chain = self.renderer.ui_regular;
+                        if let Some(ed) = active_input_in(
+                            &mut self.modal,
+                            self.forum_compose_open,
+                            self.active_thread_id.is_none(),
+                            is_forum,
+                            self.forum_focus,
+                            &mut self.forum_title,
+                            &mut self.forum_body,
+                            self.composer_focused,
+                            has_stream,
+                            &mut self.composer,
+                        ) {
+                            ed.key(&mut self.renderer.text, chain, k, true, shift);
                         }
+                        ctx.request_redraw();
                         return;
                     }
                 }
 
-                match &event.logical_key {
-                    Key::Named(NamedKey::Enter) => {
-                        self.handle_enter_key(shift, ctx);
-                        ctx.request_redraw();
+                if event.logical_key == Key::Named(NamedKey::Enter) {
+                    self.handle_enter_key(shift, ctx);
+                    ctx.request_redraw();
+                    return;
+                }
+
+                let editor_key = match &event.logical_key {
+                    Key::Named(NamedKey::Backspace) => Some("Backspace"),
+                    Key::Named(NamedKey::Delete) => Some("Delete"),
+                    Key::Named(NamedKey::ArrowLeft) => Some("ArrowLeft"),
+                    Key::Named(NamedKey::ArrowRight) => Some("ArrowRight"),
+                    Key::Named(NamedKey::ArrowUp) => Some("ArrowUp"),
+                    Key::Named(NamedKey::ArrowDown) => Some("ArrowDown"),
+                    Key::Named(NamedKey::Home) => Some("Home"),
+                    Key::Named(NamedKey::End) => Some("End"),
+                    Key::Named(NamedKey::PageUp) => Some("PageUp"),
+                    Key::Named(NamedKey::PageDown) => Some("PageDown"),
+                    _ => None,
+                };
+                if let Some(k) = editor_key {
+                    let in_composer = self.modal.is_none() && self.composer_focused;
+                    let has_stream = self.active_stream_key().is_some();
+                    let is_forum = self
+                        .active_channel()
+                        .is_some_and(|c| c.kind == ChannelKind::Forum);
+                    let chain = self.renderer.ui_regular;
+                    let edited = active_input_in(
+                        &mut self.modal,
+                        self.forum_compose_open,
+                        self.active_thread_id.is_none(),
+                        is_forum,
+                        self.forum_focus,
+                        &mut self.forum_title,
+                        &mut self.forum_body,
+                        self.composer_focused,
+                        has_stream,
+                        &mut self.composer,
+                    )
+                    .is_some_and(|ed| ed.key(&mut self.renderer.text, chain, k, ctrl, shift));
+                    if edited && in_composer {
+                        self.maybe_send_typing();
                     }
-                    Key::Named(NamedKey::Backspace) => {
-                        if let Some(inp) = self.active_input_mut() {
-                            inp.backspace();
-                            ctx.request_redraw();
-                        }
-                    }
-                    Key::Named(NamedKey::Delete) => {
-                        if let Some(inp) = self.active_input_mut() {
-                            inp.delete();
-                            ctx.request_redraw();
-                        }
-                    }
-                    Key::Named(NamedKey::ArrowLeft) => {
-                        if let Some(inp) = self.active_input_mut() {
-                            inp.move_left();
-                            ctx.request_redraw();
-                        }
-                    }
-                    Key::Named(NamedKey::ArrowRight) => {
-                        if let Some(inp) = self.active_input_mut() {
-                            inp.move_right();
-                            ctx.request_redraw();
-                        }
-                    }
-                    Key::Named(NamedKey::Home) => {
-                        if let Some(inp) = self.active_input_mut() {
-                            inp.move_home();
-                            ctx.request_redraw();
-                        }
-                    }
-                    Key::Named(NamedKey::End) => {
-                        if let Some(inp) = self.active_input_mut() {
-                            inp.move_end();
-                            ctx.request_redraw();
-                        }
-                    }
-                    _ => {
-                        if !ctrl {
-                            if let Some(txt) = &event.text {
-                                let in_composer = self.modal.is_none() && self.composer_focused;
-                                if let Some(inp) = self.active_input_mut() {
-                                    inp.insert(txt);
-                                    if in_composer {
-                                        self.maybe_send_typing();
-                                    }
-                                    ctx.request_redraw();
+                    ctx.request_redraw();
+                } else if !ctrl {
+                    if let Some(txt) = &event.text {
+                        if !txt.is_empty() && !txt.chars().all(char::is_control) {
+                            let in_composer = self.modal.is_none() && self.composer_focused;
+                            if let Some(ed) = self.active_input_mut() {
+                                if ed.replace(txt) && in_composer {
+                                    self.maybe_send_typing();
                                 }
+                                ctx.request_redraw();
                             }
                         }
                     }
@@ -2231,7 +2516,7 @@ impl ChadApp for VibenetApp {
 
         let scale = ctx.scale_factor() as f32;
         let show_rail = !cfg!(any(target_arch = "wasm32", target_os = "android"));
-        let lines = self.composer.text.lines().count().max(1).min(5) as f32;
+        let viewport = self.viewport_rect(ctx);
         let pending_h = if self.pending_attachments.is_empty() {
             0.0
         } else {
@@ -2254,17 +2539,21 @@ impl ChadApp for VibenetApp {
         let typing_h = if active_typers.is_empty() { 0.0 } else { 18.0 * scale };
         let has_stream = self.active_stream_key().is_some();
         let composer_h = if has_stream {
-            let field_h = if lines <= 1.0 {
-                38.0 * scale
-            } else {
-                (20.0 + lines * 18.0) * scale
-            };
+            let probe = Layout::compute(viewport, scale, show_rail, self.sidebar_open, 60.0 * scale);
+            let field_w = (probe.composer.width - 128.0 * scale).max(60.0);
+            let field_h = self.composer.height(
+                &mut self.renderer,
+                field_w,
+                13.5 * scale,
+                38.0 * scale,
+                130.0 * scale,
+            );
             field_h + 22.0 * scale + pending_h + banner_h + typing_h
         } else {
             0.0
         };
         let layout = Layout::compute(
-            self.viewport_rect(ctx),
+            viewport,
             scale,
             show_rail,
             self.sidebar_open,
@@ -2693,29 +2982,34 @@ impl ChadApp for VibenetApp {
             } else {
                 let ip = 14.0 * s;
                 let fw = (comp_rect.width - ip * 2.0).max(80.0);
-                let title_val = self.forum_title.text.clone();
-                let body_val = self.forum_body.text.clone();
                 let f_clip = intersect(comp_rect, body);
-                self.paint_field(
+                let title_rect = Rect::new(comp_rect.x + ip, comp_rect.y + ip, fw, 36.0 * s);
+                self.forum_title.draw(
+                    &mut self.renderer,
                     &mut layer,
-                    Hit::ForumPostField(0),
-                    Rect::new(comp_rect.x + ip, comp_rect.y + ip, fw, 36.0 * s),
-                    &title_val,
-                    "Post title",
-                    self.forum_focus == 0,
+                    title_rect,
                     14.0 * s,
+                    self.modal.is_none() && self.forum_focus == 0,
+                    "Post title",
                     f_clip,
                 );
-                self.paint_field(
+                self.hit_rects
+                    .push((Hit::ForumPostField(0), intersect(title_rect, f_clip)));
+                let body_rect =
+                    Rect::new(comp_rect.x + ip, comp_rect.y + ip + 44.0 * s, fw, 102.0 * s);
+                self.forum_body.draw(
+                    &mut self.renderer,
                     &mut layer,
-                    Hit::ForumPostField(1),
-                    Rect::new(comp_rect.x + ip, comp_rect.y + ip + 44.0 * s, fw, 102.0 * s),
-                    &body_val,
-                    "Enter a message (Markdown supported, Shift+Enter for newline)...",
-                    self.forum_focus == 1,
+                    body_rect,
                     13.5 * s,
+                    self.modal.is_none() && self.forum_focus == 1,
+                    "Enter a message (Markdown supported, Shift+Enter for newline)...",
                     f_clip,
                 );
+                self.hit_rects
+                    .push((Hit::ForumPostField(1), intersect(body_rect, f_clip)));
+                let can_post =
+                    !self.forum_title.value.trim().is_empty() && !self.forum_body.value.trim().is_empty();
                 let foot_y = comp_rect.y + comp_rect.height - ip - 32.0 * s;
                 if let Some(err) = self.forum_error.clone() {
                     self.renderer.centered_label(
@@ -2746,7 +3040,7 @@ impl ChadApp for VibenetApp {
                     Rect::new(comp_rect.x + comp_rect.width - ip - post_w, foot_y, post_w, 32.0 * s),
                     "Post",
                     12.5 * s,
-                    !title_val.trim().is_empty() && !body_val.trim().is_empty(),
+                    can_post,
                     true,
                     f_clip,
                 );
@@ -3383,18 +3677,19 @@ impl ChadApp for VibenetApp {
             let field_x = attach_rect.x + attach_rect.width + 10.0 * s;
             let field_w = (send_rect.x - field_x - 10.0 * s).max(60.0);
             let field_rect = Rect::new(field_x, cy, field_w, row_h);
-            let text_snapshot = self.composer.text.clone();
-            let can_send = !text_snapshot.trim().is_empty() || !self.pending_attachments.is_empty();
-            self.paint_field(
+            let can_send =
+                !self.composer.value.trim().is_empty() || !self.pending_attachments.is_empty();
+            self.composer.draw(
+                &mut self.renderer,
                 &mut layer,
-                Hit::Composer,
                 field_rect,
-                &text_snapshot,
-                "Message (Markdown, Shift+Enter newline, Ctrl+V image)...",
-                self.composer_focused && self.modal.is_none(),
                 13.5 * s,
+                self.composer_focused && self.modal.is_none(),
+                "Message (Markdown, Shift+Enter newline, Ctrl+V image)...",
                 layout.composer,
             );
+            self.hit_rects
+                .push((Hit::Composer, intersect(field_rect, layout.composer)));
             self.paint_icon_button(
                 &mut layer,
                 Hit::SendMessage,
@@ -3941,22 +4236,28 @@ impl ChadApp for VibenetApp {
         }
 
         // 6. Active modal overlay
-        if self.modal.is_some() {
+        if let Some(mut modal) = self.modal.take() {
             layer.above();
             layer.rect(layout.screen, color_alpha(0x07090d, 0.72), layout.screen);
             self.hit_rects.push((Hit::ModalBackdrop, layout.screen));
 
-            let cw = (440.0 * s).min(layout.screen.width - 32.0 * s);
-            let ch = match &self.modal {
-                Some(Modal::Settings { pair_info, .. }) => {
+            let cw = (420.0 * s).min(layout.screen.width - 32.0 * s);
+            let ch = match &modal {
+                Modal::ConnectInvite(JoinStep::Checking { .. } | JoinStep::Pairing { .. }) => {
+                    120.0 * s
+                }
+                Modal::ConnectInvite(JoinStep::Rejected { .. }) => 184.0 * s,
+                Modal::ConnectInvite(JoinStep::ChooseHandle { .. } | JoinStep::EnterInvite { .. }) => {
+                    216.0 * s
+                }
+                Modal::Settings { pair_info, .. } => {
                     if pair_info.is_some() {
                         390.0 * s
                     } else {
                         310.0 * s
                     }
                 }
-                Some(Modal::Feedback { .. }) => 280.0 * s,
-                _ => 320.0 * s,
+                Modal::Feedback { .. } => 280.0 * s,
             };
             let card = Rect::new(
                 layout.screen.x + (layout.screen.width - cw) * 0.5,
@@ -3969,61 +4270,14 @@ impl ChadApp for VibenetApp {
 
             let pad = 20.0 * s;
             let fw = card.width - pad * 2.0;
+            let has_profile = self.store.active_profile().is_some();
 
-            let modal_snapshot = match &self.modal {
-                Some(Modal::ConnectInvite {
-                    url,
-                    code,
-                    handle,
-                    focus,
-                    error,
-                    busy,
-                }) => Some((
-                    0u8,
-                    url.text.clone(),
-                    code.text.clone(),
-                    handle.text.clone(),
-                    *focus,
-                    error.clone(),
-                    *busy,
-                    None,
-                )),
-                Some(Modal::Settings {
-                    handle,
-                    handle_status,
-                    pair_info,
-                    pair_status,
-                }) => Some((
-                    1u8,
-                    pair_status.clone().unwrap_or_default(),
-                    handle.text.clone(),
-                    handle_status.clone().unwrap_or_default(),
-                    0,
-                    None,
-                    false,
-                    pair_info.clone(),
-                )),
-                Some(Modal::Feedback {
-                    body, error, busy, ..
-                }) => Some((
-                    2u8,
-                    body.text.clone(),
-                    String::new(),
-                    String::new(),
-                    0,
-                    error.clone(),
-                    *busy,
-                    None,
-                )),
-                None => None,
-            };
-
-            if let Some((kind, a, b, c, focus, err, busy, pair_info)) = modal_snapshot {
-                match kind {
-                    0 => {
+            match &mut modal {
+                Modal::ConnectInvite(step) => match step {
+                    JoinStep::Checking { .. } => {
                         self.renderer.label(
                             &mut layer,
-                            "Join Vibecord Server",
+                            "Checking invite...",
                             Vec2::new(card.x + pad, card.y + pad),
                             17.0 * s,
                             color(0xeff5fc),
@@ -4032,92 +4286,130 @@ impl ChadApp for VibenetApp {
                         );
                         self.renderer.label(
                             &mut layer,
-                            "Server URL",
-                            Vec2::new(card.x + pad, card.y + 52.0 * s),
-                            12.0 * s,
+                            "Connecting to server.",
+                            Vec2::new(card.x + pad, card.y + 56.0 * s),
+                            13.0 * s,
                             color(0x8c9cb3),
                             false,
                             card,
                         );
-                        self.paint_field(
+                    }
+                    JoinStep::Pairing {
+                        server_name,
+                        member_handle,
+                    } => {
+                        let title = if server_name.trim().is_empty() {
+                            "Signing in...".to_owned()
+                        } else {
+                            format!("Joining {server_name}...")
+                        };
+                        self.renderer.label(
                             &mut layer,
-                            Hit::ModalField(0),
-                            Rect::new(card.x + pad, card.y + 70.0 * s, fw, 34.0 * s),
-                            &a,
-                            "https://chat.example.com",
-                            focus == 0,
-                            13.5 * s,
+                            &title,
+                            Vec2::new(card.x + pad, card.y + pad),
+                            17.0 * s,
+                            color(0xeff5fc),
+                            true,
+                            card,
+                        );
+                        let sub = member_handle
+                            .as_deref()
+                            .map(|h| format!("Restoring session for @{h}"))
+                            .unwrap_or_else(|| "Redeeming single-use link...".into());
+                        self.renderer.label(
+                            &mut layer,
+                            &sub,
+                            Vec2::new(card.x + pad, card.y + 56.0 * s),
+                            13.0 * s,
+                            color(0x8c9cb3),
+                            false,
+                            card,
+                        );
+                    }
+                    JoinStep::ChooseHandle {
+                        server_name,
+                        handle,
+                        error,
+                        busy,
+                        ..
+                    } => {
+                        let title = if server_name.trim().is_empty() {
+                            "Join Server".to_owned()
+                        } else {
+                            format!("Join {server_name}")
+                        };
+                        self.renderer.label(
+                            &mut layer,
+                            &title,
+                            Vec2::new(card.x + pad, card.y + pad),
+                            17.0 * s,
+                            color(0xeff5fc),
+                            true,
                             card,
                         );
                         self.renderer.label(
                             &mut layer,
-                            "One-time Invite Code",
-                            Vec2::new(card.x + pad, card.y + 114.0 * s),
-                            12.0 * s,
-                            color(0x8c9cb3),
+                            "Choose a handle",
+                            Vec2::new(card.x + pad, card.y + 54.0 * s),
+                            12.5 * s,
+                            color(0x9fb0c7),
                             false,
                             card,
                         );
-                        self.paint_field(
+                        let field_rect = Rect::new(card.x + pad, card.y + 76.0 * s, fw, 38.0 * s);
+                        handle.draw(
+                            &mut self.renderer,
                             &mut layer,
-                            Hit::ModalField(1),
-                            Rect::new(card.x + pad, card.y + 132.0 * s, fw, 34.0 * s),
-                            &b,
-                            "Paste invite code from admin",
-                            focus == 1,
-                            13.5 * s,
-                            card,
-                        );
-                        self.renderer.label(
-                            &mut layer,
-                            "Handle (leave blank when pairing an existing account)",
-                            Vec2::new(card.x + pad, card.y + 176.0 * s),
-                            12.0 * s,
-                            color(0x8c9cb3),
-                            false,
-                            card,
-                        );
-                        self.paint_field(
-                            &mut layer,
-                            Hit::ModalField(2),
-                            Rect::new(card.x + pad, card.y + 194.0 * s, fw, 34.0 * s),
-                            &c,
+                            field_rect,
+                            14.0 * s,
+                            true,
                             "your_handle",
-                            focus == 2,
-                            13.5 * s,
                             card,
                         );
-                        if let Some(err) = err {
+                        self.hit_rects.push((Hit::ModalField(0), field_rect));
+                        if let Some(err) = error.as_deref() {
                             self.renderer.label(
                                 &mut layer,
-                                &err,
-                                Vec2::new(card.x + pad, card.y + 236.0 * s),
+                                err,
+                                Vec2::new(card.x + pad, card.y + 124.0 * s),
                                 12.0 * s,
                                 color(0xeb7882),
                                 false,
                                 card,
                             );
+                        } else {
+                            self.renderer.label(
+                                &mut layer,
+                                "You can change this anytime in Settings.",
+                                Vec2::new(card.x + pad, card.y + 124.0 * s),
+                                11.5 * s,
+                                color(0x7c8ca3),
+                                false,
+                                card,
+                            );
                         }
-                        let submit_label = if busy {
+                        let submit_label = if *busy {
                             "Redeeming..."
                         } else {
                             "Redeem & Join"
                         };
-                        self.paint_button(
+                        let can_submit = !*busy && !handle.value.trim().is_empty();
+                        self.paint_button_styled(
                             &mut layer,
                             Hit::ModalSubmit,
                             Rect::new(
-                                card.x + card.width - pad - 130.0 * s,
+                                card.x + card.width - pad - 134.0 * s,
                                 card.y + card.height - pad - 34.0 * s,
-                                130.0 * s,
+                                134.0 * s,
                                 34.0 * s,
                             ),
                             submit_label,
                             13.5 * s,
+                            can_submit,
                             true,
                             card,
                         );
-                        if self.store.active_profile().is_some() {
+                        if has_profile {
                             self.paint_button(
                                 &mut layer,
                                 Hit::ModalCancel,
@@ -4134,204 +4426,61 @@ impl ChadApp for VibenetApp {
                             );
                         }
                     }
-                    1 => {
+                    JoinStep::EnterInvite {
+                        input,
+                        web_origin,
+                        error,
+                    } => {
                         self.renderer.label(
                             &mut layer,
-                            "Settings",
+                            "Join Vibecord",
                             Vec2::new(card.x + pad, card.y + pad),
                             17.0 * s,
                             color(0xeff5fc),
                             true,
                             card,
                         );
-                        self.renderer.label(
-                            &mut layer,
-                            "HANDLE",
-                            Vec2::new(card.x + pad, card.y + 52.0 * s),
-                            10.5 * s,
-                            color(0x6d7d94),
-                            true,
-                            card,
-                        );
-                        let save_w = 78.0 * s;
-                        let field_w = (fw - save_w - 8.0 * s).max(100.0 * s);
-                        self.paint_field(
-                            &mut layer,
-                            Hit::ModalField(0),
-                            Rect::new(card.x + pad, card.y + 70.0 * s, field_w, 34.0 * s),
-                            &b,
-                            "your_handle",
-                            true,
-                            13.5 * s,
-                            card,
-                        );
-                        self.paint_button(
-                            &mut layer,
-                            Hit::SaveHandle,
-                            Rect::new(card.x + pad + field_w + 8.0 * s, card.y + 70.0 * s, save_w, 34.0 * s),
-                            "Save",
-                            13.0 * s,
-                            true,
-                            card,
-                        );
-                        if !c.is_empty() {
-                            let ok = c == "Saved" || c == "Saving...";
-                            self.renderer.label(
-                                &mut layer,
-                                &c,
-                                Vec2::new(card.x + pad, card.y + 110.0 * s),
-                                11.5 * s,
-                                color(if ok { 0x7be8a8 } else { 0xeb7882 }),
-                                false,
-                                card,
-                            );
-                        }
-                        self.renderer.label(
-                            &mut layer,
-                            "DEVICES",
-                            Vec2::new(card.x + pad, card.y + 140.0 * s),
-                            10.5 * s,
-                            color(0x6d7d94),
-                            true,
-                            card,
-                        );
-                        if let Some(info) = pair_info {
-                            if !a.is_empty() {
-                                self.renderer.label(
-                                    &mut layer,
-                                    &a,
-                                    Vec2::new(card.x + pad, card.y + 160.0 * s),
-                                    12.0 * s,
-                                    color(0x7be8a8),
-                                    false,
-                                    card,
-                                );
-                            }
-                            self.renderer.wrapped_text(
-                                &mut layer,
-                                &info.invite_url,
-                                Vec2::new(card.x + pad, card.y + 186.0 * s),
-                                fw,
-                                12.0 * s,
-                                color(0x88c8f5),
-                                true,
-                                card,
-                            );
-                            self.paint_button(
-                                &mut layer,
-                                Hit::ModalCopyUrl,
-                                Rect::new(card.x + pad, card.y + 242.0 * s, 114.0 * s, 32.0 * s),
-                                "Copy Link",
-                                12.5 * s,
-                                true,
-                                card,
-                            );
-                            self.paint_button(
-                                &mut layer,
-                                Hit::ModalCopyCode,
-                                Rect::new(
-                                    card.x + pad + 124.0 * s,
-                                    card.y + 242.0 * s,
-                                    114.0 * s,
-                                    32.0 * s,
-                                ),
-                                "Copy Code",
-                                12.5 * s,
-                                false,
-                                card,
-                            );
+                        let label = if web_origin.is_some() {
+                            "Invite link or code"
                         } else {
-                            self.paint_button(
-                                &mut layer,
-                                Hit::PairDevice,
-                                Rect::new(card.x + pad, card.y + 164.0 * s, 180.0 * s, 34.0 * s),
-                                "Pair Another Device",
-                                12.5 * s,
-                                true,
-                                card,
-                            );
-                            if !a.is_empty() {
-                                self.renderer.label(
-                                    &mut layer,
-                                    &a,
-                                    Vec2::new(card.x + pad, card.y + 206.0 * s),
-                                    12.0 * s,
-                                    color(0x9fb0c7),
-                                    false,
-                                    card,
-                                );
-                            }
-                        }
-                        self.paint_button(
+                            "Invite link"
+                        };
+                        let placeholder = if web_origin.is_some() {
+                            "Paste invite link or code"
+                        } else {
+                            "https://server.example/#invite=..."
+                        };
+                        self.renderer.label(
                             &mut layer,
-                            Hit::ModalCancel,
-                            Rect::new(
-                                card.x + card.width - pad - 88.0 * s,
-                                card.y + card.height - pad - 34.0 * s,
-                                88.0 * s,
-                                34.0 * s,
-                            ),
-                            "Close",
-                            13.0 * s,
+                            label,
+                            Vec2::new(card.x + pad, card.y + 54.0 * s),
+                            12.5 * s,
+                            color(0x9fb0c7),
                             false,
                             card,
                         );
-                    }
-                    _ => {
-                        self.renderer.label(
+                        let field_rect = Rect::new(card.x + pad, card.y + 76.0 * s, fw, 38.0 * s);
+                        input.draw(
+                            &mut self.renderer,
                             &mut layer,
-                            "Send Feedback",
-                            Vec2::new(card.x + pad, card.y + pad),
-                            17.0 * s,
-                            color(0xeff5fc),
+                            field_rect,
+                            14.0 * s,
                             true,
+                            placeholder,
                             card,
                         );
-                        self.renderer.label(
-                            &mut layer,
-                            "Bugs, alignment issues, or feature ideas go straight to the server log.",
-                            Vec2::new(card.x + pad, card.y + 46.0 * s),
-                            11.5 * s,
-                            color(0x8c9cb3),
-                            false,
-                            card,
-                        );
-                        self.paint_field(
-                            &mut layer,
-                            Hit::ModalField(0),
-                            Rect::new(card.x + pad, card.y + 72.0 * s, fw, 126.0 * s),
-                            &a,
-                            "Write your feedback (Shift+Enter for newline, Enter to send)...",
-                            true,
-                            13.5 * s,
-                            card,
-                        );
-                        if let Some(err) = err {
+                        self.hit_rects.push((Hit::ModalField(0), field_rect));
+                        if let Some(err) = error.as_deref() {
                             self.renderer.label(
                                 &mut layer,
-                                &err,
-                                Vec2::new(card.x + pad, card.y + 204.0 * s),
+                                err,
+                                Vec2::new(card.x + pad, card.y + 124.0 * s),
                                 12.0 * s,
                                 color(0xeb7882),
                                 false,
                                 card,
                             );
                         }
-                        self.paint_button(
-                            &mut layer,
-                            Hit::ModalCancel,
-                            Rect::new(
-                                card.x + pad,
-                                card.y + card.height - pad - 34.0 * s,
-                                88.0 * s,
-                                34.0 * s,
-                            ),
-                            "Cancel",
-                            13.0 * s,
-                            false,
-                            card,
-                        );
-                        let submit_label = if busy { "Sending..." } else { "Send" };
                         self.paint_button_styled(
                             &mut layer,
                             Hit::ModalSubmit,
@@ -4341,15 +4490,318 @@ impl ChadApp for VibenetApp {
                                 110.0 * s,
                                 34.0 * s,
                             ),
-                            submit_label,
+                            "Continue",
                             13.5 * s,
-                            !busy && !a.trim().is_empty(),
+                            !input.value.trim().is_empty(),
                             true,
                             card,
                         );
+                        if has_profile {
+                            self.paint_button(
+                                &mut layer,
+                                Hit::ModalCancel,
+                                Rect::new(
+                                    card.x + pad,
+                                    card.y + card.height - pad - 34.0 * s,
+                                    88.0 * s,
+                                    34.0 * s,
+                                ),
+                                "Cancel",
+                                13.0 * s,
+                                false,
+                                card,
+                            );
+                        }
                     }
+                    JoinStep::Rejected { message, .. } => {
+                        self.renderer.label(
+                            &mut layer,
+                            "Invite unavailable",
+                            Vec2::new(card.x + pad, card.y + pad),
+                            17.0 * s,
+                            color(0xeff5fc),
+                            true,
+                            card,
+                        );
+                        self.renderer.wrapped_text(
+                            &mut layer,
+                            message,
+                            Vec2::new(card.x + pad, card.y + 56.0 * s),
+                            fw,
+                            13.0 * s,
+                            color(0xeb7882),
+                            false,
+                            card,
+                        );
+                        self.paint_button(
+                            &mut layer,
+                            Hit::ModalSubmit,
+                            Rect::new(
+                                card.x + card.width - pad - 166.0 * s,
+                                card.y + card.height - pad - 34.0 * s,
+                                166.0 * s,
+                                34.0 * s,
+                            ),
+                            "Use another invite",
+                            13.0 * s,
+                            true,
+                            card,
+                        );
+                        if has_profile {
+                            self.paint_button(
+                                &mut layer,
+                                Hit::ModalCancel,
+                                Rect::new(
+                                    card.x + pad,
+                                    card.y + card.height - pad - 34.0 * s,
+                                    88.0 * s,
+                                    34.0 * s,
+                                ),
+                                "Cancel",
+                                13.0 * s,
+                                false,
+                                card,
+                            );
+                        }
+                    }
+                },
+                Modal::Settings {
+                    handle,
+                    handle_status,
+                    pair_info,
+                    pair_status,
+                } => {
+                    self.renderer.label(
+                        &mut layer,
+                        "Settings",
+                        Vec2::new(card.x + pad, card.y + pad),
+                        17.0 * s,
+                        color(0xeff5fc),
+                        true,
+                        card,
+                    );
+                    self.renderer.label(
+                        &mut layer,
+                        "HANDLE",
+                        Vec2::new(card.x + pad, card.y + 52.0 * s),
+                        10.5 * s,
+                        color(0x6d7d94),
+                        true,
+                        card,
+                    );
+                    let save_w = 78.0 * s;
+                    let field_w = (fw - save_w - 8.0 * s).max(100.0 * s);
+                    let field_rect = Rect::new(card.x + pad, card.y + 70.0 * s, field_w, 36.0 * s);
+                    handle.draw(
+                        &mut self.renderer,
+                        &mut layer,
+                        field_rect,
+                        13.5 * s,
+                        true,
+                        "your_handle",
+                        card,
+                    );
+                    self.hit_rects.push((Hit::ModalField(0), field_rect));
+                    self.paint_button(
+                        &mut layer,
+                        Hit::SaveHandle,
+                        Rect::new(
+                            card.x + pad + field_w + 8.0 * s,
+                            card.y + 70.0 * s,
+                            save_w,
+                            36.0 * s,
+                        ),
+                        "Save",
+                        13.0 * s,
+                        true,
+                        card,
+                    );
+                    if let Some(st) = handle_status.as_deref()
+                        && !st.is_empty()
+                    {
+                        let ok = st == "Saved" || st == "Saving...";
+                        self.renderer.label(
+                            &mut layer,
+                            st,
+                            Vec2::new(card.x + pad, card.y + 112.0 * s),
+                            11.5 * s,
+                            color(if ok { 0x7be8a8 } else { 0xeb7882 }),
+                            false,
+                            card,
+                        );
+                    }
+                    self.renderer.label(
+                        &mut layer,
+                        "DEVICES",
+                        Vec2::new(card.x + pad, card.y + 142.0 * s),
+                        10.5 * s,
+                        color(0x6d7d94),
+                        true,
+                        card,
+                    );
+                    if let Some(info) = pair_info.as_ref() {
+                        if let Some(ps) = pair_status.as_deref()
+                            && !ps.is_empty()
+                        {
+                            self.renderer.label(
+                                &mut layer,
+                                ps,
+                                Vec2::new(card.x + pad, card.y + 162.0 * s),
+                                12.0 * s,
+                                color(0x7be8a8),
+                                false,
+                                card,
+                            );
+                        }
+                        self.renderer.wrapped_text(
+                            &mut layer,
+                            &info.invite_url,
+                            Vec2::new(card.x + pad, card.y + 188.0 * s),
+                            fw,
+                            12.0 * s,
+                            color(0x88c8f5),
+                            true,
+                            card,
+                        );
+                        self.paint_button(
+                            &mut layer,
+                            Hit::ModalCopyUrl,
+                            Rect::new(card.x + pad, card.y + 244.0 * s, 114.0 * s, 32.0 * s),
+                            "Copy Link",
+                            12.5 * s,
+                            true,
+                            card,
+                        );
+                        self.paint_button(
+                            &mut layer,
+                            Hit::ModalCopyCode,
+                            Rect::new(
+                                card.x + pad + 124.0 * s,
+                                card.y + 244.0 * s,
+                                114.0 * s,
+                                32.0 * s,
+                            ),
+                            "Copy Code",
+                            12.5 * s,
+                            false,
+                            card,
+                        );
+                    } else {
+                        self.paint_button(
+                            &mut layer,
+                            Hit::PairDevice,
+                            Rect::new(card.x + pad, card.y + 166.0 * s, 180.0 * s, 34.0 * s),
+                            "Pair Another Device",
+                            12.5 * s,
+                            true,
+                            card,
+                        );
+                        if let Some(ps) = pair_status.as_deref()
+                            && !ps.is_empty()
+                        {
+                            self.renderer.label(
+                                &mut layer,
+                                ps,
+                                Vec2::new(card.x + pad, card.y + 208.0 * s),
+                                12.0 * s,
+                                color(0x9fb0c7),
+                                false,
+                                card,
+                            );
+                        }
+                    }
+                    self.paint_button(
+                        &mut layer,
+                        Hit::ModalCancel,
+                        Rect::new(
+                            card.x + card.width - pad - 88.0 * s,
+                            card.y + card.height - pad - 34.0 * s,
+                            88.0 * s,
+                            34.0 * s,
+                        ),
+                        "Close",
+                        13.0 * s,
+                        false,
+                        card,
+                    );
+                }
+                Modal::Feedback {
+                    body, error, busy, ..
+                } => {
+                    self.renderer.label(
+                        &mut layer,
+                        "Send Feedback",
+                        Vec2::new(card.x + pad, card.y + pad),
+                        17.0 * s,
+                        color(0xeff5fc),
+                        true,
+                        card,
+                    );
+                    self.renderer.label(
+                        &mut layer,
+                        "Bugs, alignment issues, or feature ideas go straight to the server log.",
+                        Vec2::new(card.x + pad, card.y + 46.0 * s),
+                        11.5 * s,
+                        color(0x8c9cb3),
+                        false,
+                        card,
+                    );
+                    let field_rect = Rect::new(card.x + pad, card.y + 72.0 * s, fw, 126.0 * s);
+                    body.draw(
+                        &mut self.renderer,
+                        &mut layer,
+                        field_rect,
+                        13.5 * s,
+                        true,
+                        "Write your feedback (Shift+Enter for newline, Enter to send)...",
+                        card,
+                    );
+                    self.hit_rects.push((Hit::ModalField(0), field_rect));
+                    if let Some(err) = error.as_deref() {
+                        self.renderer.label(
+                            &mut layer,
+                            err,
+                            Vec2::new(card.x + pad, card.y + 204.0 * s),
+                            12.0 * s,
+                            color(0xeb7882),
+                            false,
+                            card,
+                        );
+                    }
+                    self.paint_button(
+                        &mut layer,
+                        Hit::ModalCancel,
+                        Rect::new(
+                            card.x + pad,
+                            card.y + card.height - pad - 34.0 * s,
+                            88.0 * s,
+                            34.0 * s,
+                        ),
+                        "Cancel",
+                        13.0 * s,
+                        false,
+                        card,
+                    );
+                    let submit_label = if *busy { "Sending..." } else { "Send" };
+                    let can_send = !*busy && !body.value.trim().is_empty();
+                    self.paint_button_styled(
+                        &mut layer,
+                        Hit::ModalSubmit,
+                        Rect::new(
+                            card.x + card.width - pad - 110.0 * s,
+                            card.y + card.height - pad - 34.0 * s,
+                            110.0 * s,
+                            34.0 * s,
+                        ),
+                        submit_label,
+                        13.5 * s,
+                        can_send,
+                        true,
+                        card,
+                    );
                 }
             }
+            self.modal = Some(modal);
         }
 
         // 7. Subtle toast notification pill (top-center of body)
@@ -4432,6 +4884,25 @@ impl ChadApp for VibenetApp {
                     self.android_input_id = self.android_input_id.wrapping_add(1).max(1);
                     self.android_input_revision = self.android_input_revision.wrapping_add(1).max(1);
                 }
+                let has_stream = self.active_stream_key().is_some();
+                let is_forum = self
+                    .active_channel()
+                    .is_some_and(|c| c.kind == ChannelKind::Forum);
+                if let Some(ed) = active_input_in(
+                    &mut self.modal,
+                    self.forum_compose_open,
+                    self.active_thread_id.is_none(),
+                    is_forum,
+                    self.forum_focus,
+                    &mut self.forum_title,
+                    &mut self.forum_body,
+                    self.composer_focused,
+                    has_stream,
+                    &mut self.composer,
+                ) && let Some(r) = ed.ime_rect(&self.renderer.text)
+                {
+                    self.android_caret_rect = r;
+                }
                 let caret = self.android_caret_rect;
                 let _ = ctx.set_text_input(TextInputConfig {
                     id: self.android_input_id,
@@ -4477,12 +4948,14 @@ impl ChadApp for VibenetApp {
         let Some(field) = self.active_input_mut() else {
             return TextInputResponse::Unsupported;
         };
-        let Some(current) = android_string_state(&field.text, field.cursor) else {
+        let Some(current) =
+            android_string_state(&field.value, field.anchor_byte(), field.caret_byte())
+        else {
             return TextInputResponse::Unsupported;
         };
         match request {
             TextInputRequest::State => TextInputResponse::State(current),
-            TextInputRequest::Read { range } => android_string_read(&field.text, range, current)
+            TextInputRequest::Read { range } => android_string_read(&field.value, range, current)
                 .map(TextInputResponse::Text)
                 .unwrap_or(TextInputResponse::Unsupported),
             TextInputRequest::Apply(TextInputEdit {
@@ -4490,28 +4963,31 @@ impl ChadApp for VibenetApp {
                 selection,
                 ..
             }) => {
-                let mut next = field.text.clone();
-                if let Some(rep) = replacement {
-                    let Some(start) = android_utf16_to_byte(&next, rep.range.start) else {
+                let mut rep_bytes = None;
+                if let Some(rep) = &replacement {
+                    let Some(start) = android_utf16_to_byte(&field.value, rep.range.start) else {
                         return TextInputResponse::Applied(TextInputApplyResult::Rejected(current));
                     };
-                    let Some(end) = android_utf16_to_byte(&next, rep.range.end) else {
+                    let Some(end) = android_utf16_to_byte(&field.value, rep.range.end) else {
                         return TextInputResponse::Applied(TextInputApplyResult::Rejected(current));
                     };
-                    let filtered: String = if field.multiline {
-                        rep.text
-                            .chars()
-                            .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-                            .collect()
-                    } else {
-                        rep.text.chars().filter(|c| !c.is_control()).collect()
-                    };
-                    next.replace_range(start..end, &filtered);
+                    rep_bytes = Some((start..end, rep.text.as_str()));
                 }
-                let next_focus = android_utf16_to_byte(&next, selection.focus).unwrap_or(next.len());
-                field.text = next;
-                field.cursor = next_focus;
-                let state = android_string_state(&field.text, field.cursor).unwrap_or(current);
+                let anchor = android_utf16_to_byte(&field.value, selection.anchor);
+                let focus = android_utf16_to_byte(&field.value, selection.focus);
+                field.apply_platform_edit(
+                    rep_bytes,
+                    anchor.unwrap_or(field.value.len()),
+                    focus.unwrap_or(field.value.len()),
+                );
+                let next_anchor =
+                    android_utf16_to_byte(&field.value, selection.anchor).unwrap_or(field.value.len());
+                let next_focus =
+                    android_utf16_to_byte(&field.value, selection.focus).unwrap_or(field.value.len());
+                field.apply_platform_edit(None, next_anchor, next_focus);
+                let state =
+                    android_string_state(&field.value, field.anchor_byte(), field.caret_byte())
+                        .unwrap_or(current);
                 self.android_input_revision = self.android_input_revision.wrapping_add(1).max(1);
                 if in_composer {
                     self.maybe_send_typing();
@@ -4524,6 +5000,106 @@ impl ChadApp for VibenetApp {
             _ => TextInputResponse::Unsupported,
         }
     }
+}
+
+fn active_input_in<'a>(
+    modal: &'a mut Option<Modal>,
+    forum_compose_open: bool,
+    no_active_thread: bool,
+    is_forum_channel: bool,
+    forum_focus: usize,
+    forum_title: &'a mut Editor,
+    forum_body: &'a mut Editor,
+    composer_focused: bool,
+    has_stream: bool,
+    composer: &'a mut Editor,
+) -> Option<&'a mut Editor> {
+    if let Some(m) = modal {
+        return match m {
+            Modal::ConnectInvite(JoinStep::EnterInvite { input, .. }) => Some(input),
+            Modal::ConnectInvite(JoinStep::ChooseHandle { handle, .. }) => Some(handle),
+            Modal::ConnectInvite(_) => None,
+            Modal::Feedback { body, .. } => Some(body),
+            Modal::Settings { handle, .. } => Some(handle),
+        };
+    }
+    if forum_compose_open && no_active_thread && is_forum_channel {
+        return if forum_focus == 0 {
+            Some(forum_title)
+        } else {
+            Some(forum_body)
+        };
+    }
+    if composer_focused && has_stream {
+        Some(composer)
+    } else {
+        None
+    }
+}
+
+fn editor_for_hit_in<'a>(
+    hit: &Hit,
+    modal: &'a mut Option<Modal>,
+    forum_title: &'a mut Editor,
+    forum_body: &'a mut Editor,
+    composer: &'a mut Editor,
+) -> Option<&'a mut Editor> {
+    match hit {
+        Hit::Composer => Some(composer),
+        Hit::ForumPostField(0) => Some(forum_title),
+        Hit::ForumPostField(1) => Some(forum_body),
+        Hit::ModalField(_) => match modal.as_mut()? {
+            Modal::ConnectInvite(JoinStep::EnterInvite { input, .. }) => Some(input),
+            Modal::ConnectInvite(JoinStep::ChooseHandle { handle, .. }) => Some(handle),
+            Modal::Settings { handle, .. } => Some(handle),
+            Modal::Feedback { body, .. } => Some(body),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn client_device_label() -> &'static str {
+    if cfg!(target_arch = "wasm32") {
+        "web-client"
+    } else if cfg!(target_os = "android") {
+        "android-client"
+    } else {
+        "desktop-client"
+    }
+}
+
+fn parse_invite_input(raw: &str, default_origin: Option<&str>) -> Result<(String, String), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Paste an invite link or code");
+    }
+    if let Some((base, rest)) = trimmed.split_once("#invite=") {
+        let code = rest
+            .split(['&', '?', ' ', '\t', '\r', '\n'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let url = base.trim().trim_end_matches('/');
+        if code.is_empty() {
+            return Err("Invite link is missing a code");
+        }
+        let server_url = if !url.is_empty() {
+            url.to_owned()
+        } else if let Some(origin) = default_origin {
+            origin.trim_end_matches('/').to_owned()
+        } else {
+            return Err("Invite link is missing the server URL");
+        };
+        return Ok((server_url, code.to_owned()));
+    }
+    if let Some(origin) = default_origin {
+        if trimmed.contains("://") {
+            return Err("Invite link must include #invite=<code>");
+        }
+        return Ok((origin.trim_end_matches('/').to_owned(), trimmed.to_owned()));
+    }
+    Err("Paste the full invite link (https://.../#invite=...)")
 }
 
 #[cfg(target_os = "android")]
@@ -4550,11 +5126,12 @@ fn android_utf16_to_byte(text: &str, index: usize) -> Option<usize> {
 }
 
 #[cfg(target_os = "android")]
-fn android_string_state(text: &str, cursor: usize) -> Option<PlatformTextInputState> {
-    let pos = android_byte_to_utf16(text, cursor.min(text.len()))?;
+fn android_string_state(text: &str, anchor: usize, focus: usize) -> Option<PlatformTextInputState> {
+    let a = android_byte_to_utf16(text, anchor.min(text.len()))?;
+    let f = android_byte_to_utf16(text, focus.min(text.len()))?;
     Some(PlatformTextInputState {
         text_len: text.encode_utf16().count(),
-        selection: TextSelection::new(pos, pos),
+        selection: TextSelection::new(a, f),
         composition: None,
     })
 }

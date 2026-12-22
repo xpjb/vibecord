@@ -20,8 +20,20 @@ impl ClientStore {
         self.profiles.get(self.active)
     }
 
+    pub fn profile_index_for_url(&self, url: &str) -> Option<usize> {
+        let needle = url.trim().trim_end_matches('/');
+        self.profiles
+            .iter()
+            .position(|p| p.url.trim().trim_end_matches('/') == needle)
+    }
+
     pub fn upsert_profile(&mut self, profile: ServerProfile) {
-        if let Some(idx) = self.profiles.iter().position(|p| p.url == profile.url) {
+        let key = profile.url.trim().trim_end_matches('/').to_owned();
+        if let Some(idx) = self
+            .profiles
+            .iter()
+            .position(|p| p.url.trim().trim_end_matches('/') == key)
+        {
             self.profiles[idx] = profile;
             self.active = idx;
         } else {
@@ -101,6 +113,8 @@ mod imp {
         None
     }
 
+    pub fn clear_web_invite_hash() {}
+
     pub fn copy_to_clipboard(text: &str) {
         #[cfg(not(target_os = "android"))]
         if let Ok(mut cb) = arboard::Clipboard::new() {
@@ -178,6 +192,25 @@ mod imp {
         }
     }
 
+    pub fn clear_web_invite_hash() {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let loc = window.location();
+        let Ok(hash) = loc.hash() else {
+            return;
+        };
+        if !hash.starts_with("#invite=") {
+            return;
+        }
+        let path = loc.pathname().unwrap_or_else(|_| "/".into());
+        let search = loc.search().unwrap_or_default();
+        let next = format!("{path}{search}");
+        if let Ok(history) = window.history() {
+            let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&next));
+        }
+    }
+
     pub fn copy_to_clipboard(text: &str) {
         if let Some(window) = web_sys::window() {
             let clipboard = window.navigator().clipboard();
@@ -190,6 +223,9 @@ mod imp {
     }
 }
 
-pub use imp::{copy_to_clipboard, initial_web_invite, initial_web_origin, read_from_clipboard};
+pub use imp::{
+    clear_web_invite_hash, copy_to_clipboard, initial_web_invite, initial_web_origin,
+    read_from_clipboard,
+};
 #[cfg(target_os = "android")]
 pub use imp::set_android_files_dir;
