@@ -22,7 +22,6 @@ pub enum Hit {
     OpenSettings,
     SaveHandle,
     PairDevice,
-    OpenReleases,
     FeedbackButton,
     MessageBubble(String),
     ReplyMessage(String),

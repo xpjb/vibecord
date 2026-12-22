@@ -1833,15 +1833,6 @@ impl VibenetApp {
                     });
                 }
             }
-            Hit::OpenReleases => {
-                if let Some(profile) = self.store.active_profile() {
-                    let url = format!("{}/releases", profile.url.trim_end_matches('/'));
-                    open_url(&url);
-                } else if let Some(origin) = initial_web_origin() {
-                    let url = format!("{}/releases", origin.trim_end_matches('/'));
-                    open_url(&url);
-                }
-            }
             Hit::FeedbackButton => {
                 let return_to_connect = match self.modal.take() {
                     Some(Modal::ConnectInvite(step)) => Some(Box::new(step)),
@@ -3201,8 +3192,7 @@ impl ChadApp for VibenetApp {
             _ => self.server_name.clone(),
         };
         let fb_d = 30.0 * s;
-        let show_web_download = cfg!(target_arch = "wasm32");
-        let right_reserve = fb_d + 24.0 * s + if show_web_download { 108.0 * s } else { 0.0 };
+        let right_reserve = fb_d + 24.0 * s + if cfg!(target_arch = "wasm32") { 108.0 * s } else { 0.0 };
         let title_rect = Rect::new(
             hx,
             layout.header.y,
@@ -3238,41 +3228,7 @@ impl ChadApp for VibenetApp {
             }
         }
 
-        // Top-right bar: web-only "Download" button (left of the round Feedback icon button).
-        if show_web_download {
-            let dl_h = 28.0 * s;
-            let dl_w = 96.0 * s;
-            let dl_x = layout.screen.x + layout.screen.width - fb_d - 22.0 * s - dl_w;
-            let dl_rect = Rect::new(
-                dl_x,
-                layout.header.y + (layout.header.height - dl_h) * 0.5,
-                dl_w,
-                dl_h,
-            );
-            let hovered = self.controls.is_hovered(&Hit::OpenReleases);
-            let bg = if hovered { 0x243245 } else { 0x1a2331 };
-            layer.rounded(dl_rect, [7.0 * s; 4], color(bg), layout.header);
-            let isz = 14.0 * s;
-            layer.icon(
-                Icon::Download,
-                if hovered { 0x67d4ff } else { 0xb5c6db },
-                Rect::new(dl_rect.x + 9.0 * s, dl_rect.y + (dl_rect.height - isz) * 0.5, isz, isz),
-                layout.header,
-            );
-            self.renderer.centered_label(
-                &mut layer,
-                "Download",
-                Rect::new(dl_rect.x + 27.0 * s, dl_rect.y, dl_rect.width - 32.0 * s, dl_rect.height),
-                11.5 * s,
-                color(if hovered { 0xeff6ff } else { 0xc5d4e8 }),
-                false,
-                false,
-                layout.header,
-            );
-            self.hit_rects.push((Hit::OpenReleases, dl_rect));
-        }
-
-        // 3. Body: Optional GPU Live Stream Stage (works on Web, Desktop, Android) + Forum feed OR Chat bubbles
+        // 3. Body: Optional GPU Live Stream Stage (works on Web, Desktop, Android) + Forum feed OR Chat rows
         let mut body = layout.body;
         if self.active_voice_channel_id.is_some()
             && !self.active_streams.is_empty()
