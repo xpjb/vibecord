@@ -3455,6 +3455,16 @@ impl ChadApp for VibenetApp {
                 );
                 let in_sidebar = layout.sidebar.width > 0.0 && contains(layout.sidebar, pos);
 
+                // Any touch outside the open compact channels drawer collapses it immediately.
+                if self.modal.is_none() && layout.compact && self.sidebar_open && !in_sidebar {
+                    self.sidebar_open = false;
+                    self.controls.press(None);
+                    self.controls.move_pointer(None);
+                    self.touch = None;
+                    ctx.request_redraw();
+                    return;
+                }
+
                 // 1. Touch on minimap track (defers tap jump until release; cancels on back-swipe).
                 if self.modal.is_none()
                     && !in_sidebar
@@ -3731,6 +3741,23 @@ impl ChadApp for VibenetApp {
                     ctx.request_redraw();
                     return;
                 }
+                if self.modal.is_none() && self.sidebar_open {
+                    let scale = ctx.scale_factor() as f32;
+                    let show_rail = !cfg!(any(target_arch = "wasm32", target_os = "android"));
+                    let layout = Layout::compute(
+                        self.viewport_rect(ctx),
+                        scale,
+                        show_rail,
+                        self.sidebar_open,
+                        68.0 * scale,
+                    );
+                    if layout.compact && !contains(layout.sidebar, self.cursor) {
+                        self.sidebar_open = false;
+                        self.controls.press(None);
+                        ctx.request_redraw();
+                        return;
+                    }
+                }
                 if self.modal.is_none() {
                     let scale = ctx.scale_factor() as f32;
                     if let Some(g) = MinimapGeometry::compute(
@@ -4002,6 +4029,9 @@ impl ChadApp for VibenetApp {
                     } else if self.mobile_action_msg.take().is_some() {
                         self.touch_selection_active = false;
                         self.renderer.clear_selection();
+                        ctx.request_redraw();
+                    } else if self.sidebar_open {
+                        self.sidebar_open = false;
                         ctx.request_redraw();
                     } else if self.dismiss_modal() {
                         ctx.request_redraw();
@@ -5624,6 +5654,7 @@ impl ChadApp for VibenetApp {
         if layout.sidebar.width > 0.0 {
             if layout.compact {
                 layer.above();
+                layer.rect(layout.screen, color_alpha(0x060a10, 0.52), layout.screen);
             }
             let sb = layout.sidebar;
             layer.rect(sb, color(0x131821), layout.screen);
