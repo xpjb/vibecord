@@ -23,6 +23,8 @@ pub enum Hit {
     SaveHandle,
     PairDevice,
     FeedbackButton,
+    Reconnect,
+    CopySelection,
     MessageBubble(String),
     ReplyMessage(String),
     EditMessage(String),

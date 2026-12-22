@@ -508,12 +508,16 @@ window.__vibenetPickFile = (onPicked) => {
 class VibenetIme {
   constructor() {
     this.el = document.getElementById("mobile-ime");
-    this.onText = null;
-    this.onBackspace = null;
+    this.onSync = null;
     this.onEnter = null;
     this.onPasteText = null;
     this.onPasteImage = null;
     this.composing = false;
+    this.compStart = -1;
+    this.multiline = false;
+    this.lastText = "";
+    this.lastAnchor = 0;
+    this.lastFocus = 0;
     window.addEventListener("paste", (ev) => {
       const dt = ev.clipboardData;
       if (!dt) return;
@@ -540,60 +544,114 @@ class VibenetIme {
     if (this.el) {
       this.el.addEventListener("compositionstart", () => {
         this.composing = true;
+        this.compStart = this.el.selectionStart ?? 0;
+      });
+      this.el.addEventListener("compositionupdate", (ev) => {
+        this.composing = true;
+        const dataLen = typeof ev.data === "string" ? ev.data.length : 0;
+        const end = this.el.selectionEnd ?? this.el.value.length;
+        const start = this.compStart >= 0 ? Math.min(this.compStart, end) : Math.max(0, end - dataLen);
+        this._emit(start, end);
       });
       this.el.addEventListener("compositionend", () => {
         this.composing = false;
-        this._flush();
+        this.compStart = -1;
+        this._emit(-1, -1);
       });
       this.el.addEventListener("input", (ev) => {
-        if (this.composing) return;
-        if (ev.inputType === "deleteContentBackward" && !this.el.value) {
-          if (this.onBackspace) this.onBackspace();
-          return;
+        if (!this.composing && ev.inputType === "insertLineBreak" && this.onEnter) {
+          const val = this.el.value;
+          const pos = this.el.selectionStart ?? val.length;
+          if (pos > 0 && val[pos - 1] === "\n") {
+            const cleaned = val.slice(0, pos - 1) + val.slice(pos);
+            this.el.value = cleaned;
+            this.el.setSelectionRange(pos - 1, pos - 1);
+            this._emit(-1, -1);
+            this.onEnter(false);
+            return;
+          }
         }
-        this._flush();
+        if (this.composing) {
+          const end = this.el.selectionEnd ?? this.el.value.length;
+          const start = this.compStart >= 0 ? Math.min(this.compStart, end) : -1;
+          this._emit(start, start >= 0 ? end : -1);
+        } else {
+          this._emit(-1, -1);
+        }
       });
       this.el.addEventListener("keydown", (ev) => {
         if (this.composing) return;
-        if (ev.key === "Backspace" && !this.el.value) {
-          ev.preventDefault();
-          if (this.onBackspace) this.onBackspace();
-        } else if (ev.key === "Enter") {
+        if (ev.key === "Enter" && (!this.multiline || !ev.shiftKey)) {
           ev.preventDefault();
           if (this.onEnter) this.onEnter(!!ev.shiftKey);
         }
       });
+      document.addEventListener("selectionchange", () => {
+        if (document.activeElement !== this.el || this.composing) return;
+        const start = this.el.selectionStart ?? 0;
+        const end = this.el.selectionEnd ?? start;
+        if (this.el.value === this.lastText && start === this.lastAnchor && end === this.lastFocus) return;
+        this._emit(-1, -1);
+      });
     }
   }
 
-  _flush() {
-    if (!this.el || !this.el.value) return;
-    const val = this.el.value;
-    this.el.value = "";
-    if (val === "\n" && this.onEnter) {
-      this.onEnter(false);
-    } else if (this.onText) {
-      this.onText(val);
-    }
+  _emit(compStart, compEnd) {
+    if (!this.el || !this.onSync) return;
+    const text = this.el.value;
+    const start = this.el.selectionStart ?? text.length;
+    const end = this.el.selectionEnd ?? start;
+    const anchor = this.el.selectionDirection === "backward" ? end : start;
+    const focus = this.el.selectionDirection === "backward" ? start : end;
+    this.lastText = text;
+    this.lastAnchor = anchor;
+    this.lastFocus = focus;
+    this.onSync(text, anchor, focus, compStart, compEnd);
   }
 
-  configure(onText, onBackspace, onEnter, onPasteText, onPasteImage) {
-    this.onText = onText;
-    this.onBackspace = onBackspace;
+  configure(onSync, onEnter, onPasteText, onPasteImage) {
+    this.onSync = onSync;
     this.onEnter = onEnter;
     this.onPasteText = onPasteText || null;
     this.onPasteImage = onPasteImage || null;
   }
 
-  focus(multiline) {
+  focus(multiline, text, anchorU16, focusU16) {
     if (!this.el) return;
+    this.multiline = !!multiline;
+    this.composing = false;
+    this.compStart = -1;
     this.el.enterKeyHint = multiline ? "send" : "done";
-    this.el.value = "";
+    this.sync(text ?? "", anchorU16 ?? 0, focusU16 ?? 0);
     this.el.focus({ preventScroll: true });
+  }
+
+  sync(text, anchorU16, focusU16) {
+    if (!this.el || this.composing) return;
+    const next = text ?? "";
+    const len = next.length;
+    const a = Math.max(0, Math.min(len, anchorU16 ?? len));
+    const f = Math.max(0, Math.min(len, focusU16 ?? len));
+    const lo = Math.min(a, f);
+    const hi = Math.max(a, f);
+    const dir = f < a ? "backward" : "forward";
+    if (this.el.value !== next) {
+      this.el.value = next;
+    }
+    if (this.el.selectionStart !== lo || this.el.selectionEnd !== hi) {
+      try {
+        this.el.setSelectionRange(lo, hi, dir);
+      } catch {}
+    }
+    this.lastText = next;
+    this.lastAnchor = a;
+    this.lastFocus = f;
   }
 
   blur() {
     if (!this.el) return;
+    this.composing = false;
+    this.compStart = -1;
     this.el.blur();
   }
 }

@@ -272,20 +272,165 @@ impl MinimapGeometry {
 
 #[derive(Clone, Copy, Debug)]
 pub enum MinimapDrag {
-    Slider { grab: f32 },
-    Track,
+    Slider {
+        grab: f32,
+        start: Vec2,
+        moved: bool,
+        pending_jump: Option<f32>,
+        touch: bool,
+    },
+    Track {
+        start: Vec2,
+        moved: bool,
+        pending_jump: Option<f32>,
+        touch: bool,
+    },
 }
 
 #[derive(Default)]
 pub struct MinimapState {
     pub drag: Option<MinimapDrag>,
+    pub touch_finger: Option<usize>,
     pub jump_target: Option<f32>,
 }
 
 impl MinimapState {
+    pub fn active(&self) -> bool {
+        self.drag.is_some() || self.jump_target.is_some()
+    }
+
     pub fn cancel(&mut self) {
         self.drag = None;
+        self.touch_finger = None;
         self.jump_target = None;
+    }
+
+    pub fn press(
+        &mut self,
+        g: MinimapGeometry,
+        point: Vec2,
+        viewport_h: f32,
+        scroll_max: f32,
+        touch: Option<usize>,
+    ) {
+        let is_touch = touch.is_some();
+        self.touch_finger = touch;
+        let target = g.scroll_for_jump(point.y, viewport_h, scroll_max);
+        let in_slider = point.x >= g.slider.x
+            && point.x <= g.slider.x + g.slider.width
+            && point.y >= g.slider.y
+            && point.y <= g.slider.y + g.slider.height;
+        if in_slider {
+            if !is_touch {
+                self.jump_target = None;
+            }
+            let grab = ((point.y - g.slider.y) / g.slider.height).clamp(0.0, 1.0);
+            self.drag = Some(MinimapDrag::Slider {
+                grab,
+                start: point,
+                moved: false,
+                pending_jump: Some(target),
+                touch: is_touch,
+            });
+        } else {
+            let pending_jump = if is_touch {
+                Some(target)
+            } else {
+                self.jump_target = Some(target);
+                None
+            };
+            self.drag = Some(MinimapDrag::Track {
+                start: point,
+                moved: false,
+                pending_jump,
+                touch: is_touch,
+            });
+        }
+    }
+
+    /// Returns `Ok(Some(new_scroll_y))` if dragging scrubbed scroll,
+    /// `Ok(None)` if still waiting for gesture threshold,
+    /// `Err(())` if cancelled by a mobile right-edge horizontal back swipe.
+    pub fn move_pointer(
+        &mut self,
+        g: MinimapGeometry,
+        point: Vec2,
+        scroll_max: f32,
+        scale: f32,
+    ) -> Result<Option<f32>, ()> {
+        let Some(drag) = self.drag.as_mut() else {
+            return Ok(None);
+        };
+        match drag {
+            MinimapDrag::Slider {
+                grab,
+                start,
+                moved,
+                pending_jump,
+                touch,
+            } => {
+                let threshold = if *touch { 8.0 * scale } else { 4.0 * scale };
+                let dx = (point.x - start.x).abs();
+                let dy = (point.y - start.y).abs();
+                if !*moved && *touch && dx > 7.0 * scale && dx > dy {
+                    self.drag = None;
+                    self.touch_finger = None;
+                    return Err(());
+                }
+                if *moved || (dy > threshold && (!*touch || dy >= dx)) {
+                    *moved = true;
+                    *pending_jump = None;
+                    self.jump_target = None;
+                    return Ok(Some(g.scroll_for_drag(point.y, *grab, scroll_max)));
+                }
+                Ok(None)
+            }
+            MinimapDrag::Track {
+                start,
+                moved,
+                pending_jump,
+                touch,
+            } => {
+                let threshold = if *touch { 8.0 * scale } else { 4.0 * scale };
+                let dx = (point.x - start.x).abs();
+                let dy = (point.y - start.y).abs();
+                if !*moved && *touch && dx > 7.0 * scale && dx > dy {
+                    self.drag = None;
+                    self.touch_finger = None;
+                    return Err(());
+                }
+                if *moved || (dy > threshold && (!*touch || dy >= dx)) {
+                    *moved = true;
+                    *pending_jump = None;
+                    self.jump_target = None;
+                    return Ok(Some(g.scroll_for_drag(point.y, 0.5, scroll_max)));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Commits any deferred touch tap jump on release; returns `true` if a jump was started.
+    pub fn release(&mut self) -> bool {
+        self.touch_finger = None;
+        match self.drag.take() {
+            Some(
+                MinimapDrag::Slider {
+                    moved: false,
+                    pending_jump: Some(target),
+                    ..
+                }
+                | MinimapDrag::Track {
+                    moved: false,
+                    pending_jump: Some(target),
+                    ..
+                },
+            ) => {
+                self.jump_target = Some(target);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn advance(&mut self, value: f32, max: f32, dt: f32, scale: f32) -> Option<f32> {
@@ -366,5 +511,34 @@ mod tests {
         assert!(a.speed(1.0) > 0.0);
         a.pointer.y = 150.0;
         assert!(a.speed(1.0) < 0.0);
+    }
+
+    #[test]
+    fn minimap_touch_tap_jumps_and_horizontal_back_swipe_cancels() {
+        let vp = Rect::new(0.0, 0.0, 390.0, 760.0);
+        let g = MinimapGeometry::compute(vp, 4000.0, 4000.0, 1.0).unwrap();
+        let edge = Vec2::new(g.track.x + g.track.width * 0.5, 120.0);
+        let mut st = MinimapState::default();
+
+        // Horizontal swipe left (mobile back gesture) cancels without jumping or scrubbing.
+        st.press(g, edge, vp.height, 4000.0, Some(1));
+        assert!(st.jump_target.is_none());
+        assert_eq!(st.move_pointer(g, Vec2::new(edge.x - 16.0, edge.y + 2.0), 4000.0, 1.0), Err(()));
+        assert!(!st.release());
+        assert!(st.jump_target.is_none());
+
+        // Clean tap (press -> release) commits smooth jump target.
+        st.press(g, edge, vp.height, 4000.0, Some(2));
+        assert!(st.jump_target.is_none());
+        assert!(st.release());
+        let target = st.jump_target.expect("tap must commit jump target");
+        assert!(target < 3500.0);
+
+        // Vertical touch drag scrubs directly and suppresses release jump.
+        st.cancel();
+        st.press(g, edge, vp.height, 4000.0, Some(3));
+        let scrubbed = st.move_pointer(g, Vec2::new(edge.x, edge.y + 40.0), 4000.0, 1.0).unwrap();
+        assert!(scrubbed.is_some());
+        assert!(!st.release());
     }
 }

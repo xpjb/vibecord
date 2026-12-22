@@ -77,6 +77,7 @@ pub struct Editor {
     mouse_selection: Option<(Range<usize>, SelectionUnit)>,
     after_edit: bool,
     composition: Option<Composition>,
+    native_composition: Option<Range<usize>>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     layout: Option<CachedLayout>,
@@ -102,6 +103,7 @@ impl Editor {
             mouse_selection: None,
             after_edit: true,
             composition: None,
+            native_composition: None,
             undo: Vec::new(),
             redo: Vec::new(),
             layout: None,
@@ -142,6 +144,7 @@ impl Editor {
         self.mouse_selection = None;
         self.after_edit = true;
         self.composition = None;
+        self.native_composition = None;
         self.undo.clear();
         self.redo.clear();
         self.layout = None;
@@ -167,6 +170,7 @@ impl Editor {
 
     pub fn select_all(&mut self) {
         self.mouse_selection = None;
+        self.native_composition = None;
         self.anchor = 0;
         self.caret.byte_index = self.value.len();
         self.after_edit = true;
@@ -190,6 +194,7 @@ impl Editor {
 
     pub fn preedit(&mut self, text: String, cursor: Option<(usize, usize)>) {
         self.mouse_selection = None;
+        self.native_composition = None;
         if text.is_empty() {
             self.composition = None;
         } else {
@@ -252,6 +257,7 @@ impl Editor {
             .unwrap_or(self.value.len());
         self.anchor = self.caret.byte_index;
         self.composition = None;
+        self.native_composition = None;
         self.layout = None;
         self.after_edit = true;
         self.goal = None;
@@ -259,34 +265,118 @@ impl Editor {
         changed
     }
 
-    #[cfg(target_os = "android")]
-    pub fn apply_platform_edit(
+    pub fn utf16_offsets(&self) -> (usize, usize) {
+        (
+            byte_to_utf16(&self.value, self.anchor),
+            byte_to_utf16(&self.value, self.caret.byte_index),
+        )
+    }
+
+    pub fn utf16_state(&self) -> (usize, usize, usize, Option<Range<usize>>) {
+        let len = self.value.encode_utf16().count();
+        let anchor = byte_to_utf16(&self.value, self.anchor);
+        let focus = byte_to_utf16(&self.value, self.caret.byte_index);
+        let comp = self.native_composition.as_ref().and_then(|r| {
+            let s = byte_to_utf16(&self.value, r.start);
+            let e = byte_to_utf16(&self.value, r.end);
+            (s < e).then_some(s..e)
+        });
+        (len, anchor, focus, comp)
+    }
+
+    pub fn read_utf16(&self, range: Range<usize>) -> Option<String> {
+        let start = utf16_to_byte(&self.value, range.start)?;
+        let end = utf16_to_byte(&self.value, range.end)?;
+        (start <= end).then(|| self.value[start..end].to_owned())
+    }
+
+    pub fn apply_utf16_edit(
         &mut self,
         replace: Option<(Range<usize>, &str)>,
-        anchor: usize,
-        focus: usize,
-    ) {
+        anchor_u16: usize,
+        focus_u16: usize,
+        composition_u16: Option<Range<usize>>,
+    ) -> bool {
         self.mouse_selection = None;
-        if let Some((range, text)) = replace {
+        if let Some((range_u16, text)) = replace {
+            let Some(start) = utf16_to_byte(&self.value, range_u16.start) else {
+                return false;
+            };
+            let Some(end) = utf16_to_byte(&self.value, range_u16.end) else {
+                return false;
+            };
+            if start > end {
+                return false;
+            }
             let clean = normalize(text, self.single_line);
-            if self.value.len() - range.len() + clean.len() <= MAX_TEXT_BYTES {
-                if self.value[range.clone()] != clean {
-                    self.undo.push(self.snapshot());
-                    if self.undo.len() > MAX_UNDO {
-                        self.undo.remove(0);
-                    }
-                    self.redo.clear();
-                    self.value.replace_range(range, &clean);
+            if self.value.len() - (end - start) + clean.len() > MAX_TEXT_BYTES {
+                return false;
+            }
+            if self.value[start..end] != clean {
+                self.undo.push(self.snapshot());
+                if self.undo.len() > MAX_UNDO {
+                    self.undo.remove(0);
                 }
+                self.redo.clear();
+                self.value.replace_range(start..end, &clean);
             }
         }
-        self.anchor = char_boundary(&self.value, anchor);
-        self.caret.byte_index = char_boundary(&self.value, focus);
+        let next_anchor = utf16_to_byte(&self.value, anchor_u16)
+            .unwrap_or_else(|| char_boundary(&self.value, self.value.len()));
+        let next_focus = utf16_to_byte(&self.value, focus_u16)
+            .unwrap_or_else(|| char_boundary(&self.value, self.value.len()));
+        self.anchor = next_anchor;
+        self.caret.byte_index = next_focus;
         self.composition = None;
+        self.native_composition = composition_u16.and_then(|r| {
+            let s = utf16_to_byte(&self.value, r.start)?;
+            let e = utf16_to_byte(&self.value, r.end)?;
+            (s < e).then_some(s..e)
+        });
         self.layout = None;
         self.after_edit = true;
         self.goal = None;
         self.follow_caret = true;
+        true
+    }
+
+    pub fn sync_from_web_ime(
+        &mut self,
+        text: &str,
+        anchor_u16: usize,
+        focus_u16: usize,
+        comp_start_u16: Option<usize>,
+        comp_end_u16: Option<usize>,
+    ) -> bool {
+        self.mouse_selection = None;
+        let clean = normalize(text, self.single_line);
+        if clean.len() > MAX_TEXT_BYTES {
+            return false;
+        }
+        let changed = self.value != clean;
+        if changed {
+            if comp_start_u16.is_none() {
+                self.undo.push(self.snapshot());
+                if self.undo.len() > MAX_UNDO {
+                    self.undo.remove(0);
+                }
+                self.redo.clear();
+            }
+            self.value = clean;
+        }
+        self.anchor = utf16_to_byte(&self.value, anchor_u16).unwrap_or(self.value.len());
+        self.caret.byte_index = utf16_to_byte(&self.value, focus_u16).unwrap_or(self.value.len());
+        self.composition = None;
+        self.native_composition = comp_start_u16.zip(comp_end_u16).and_then(|(s, e)| {
+            let sb = utf16_to_byte(&self.value, s)?;
+            let eb = utf16_to_byte(&self.value, e)?;
+            (sb < eb).then_some(sb..eb)
+        });
+        self.layout = None;
+        self.after_edit = true;
+        self.goal = None;
+        self.follow_caret = true;
+        changed
     }
 
     pub fn undo(&mut self, redo: bool) -> bool {
@@ -308,6 +398,7 @@ impl Editor {
         self.caret = previous.caret;
         self.anchor = previous.anchor;
         self.composition = None;
+        self.native_composition = None;
         self.layout = None;
         self.after_edit = false;
         self.goal = None;
@@ -450,6 +541,7 @@ impl Editor {
             return false;
         }
         self.mouse_selection = None;
+        self.native_composition = None;
         match key {
             "a" | "A" if ctrl => {
                 self.select_all();
@@ -601,6 +693,7 @@ impl Editor {
 
     pub fn hit(&mut self, text: &mut TextService, chain: FontChainHandle, point: Vec2, extend: bool) {
         self.mouse_selection = None;
+        self.native_composition = None;
         if self.composing() {
             self.preedit(String::new(), None);
         }
@@ -845,8 +938,13 @@ impl Editor {
                 }
             }
 
-            if let Some(c) = &self.composition {
-                for span in layout.selection(c.replace.start..c.replace.start + c.text.len()) {
+            let comp_underline = self
+                .composition
+                .as_ref()
+                .map(|c| c.replace.start..c.replace.start + c.text.len())
+                .or_else(|| self.native_composition.clone());
+            if let Some(comp_range) = comp_underline {
+                for span in layout.selection(comp_range) {
                     layer.rect(
                         Rect::new(
                             origin.x + span.x_em * size,
@@ -885,6 +983,89 @@ impl Editor {
             }
         }
     }
+
+    pub fn selection_handles(&self, text: &TextService) -> Vec<(bool, Rect, Rect)> {
+        if self.range().is_empty() || self.composing() {
+            return Vec::new();
+        }
+        let Some(view) = self.view else {
+            return Vec::new();
+        };
+        let Some(cached) = &self.layout else {
+            return Vec::new();
+        };
+        let layout = text.measure(cached.block);
+        let origin = self.origin(layout, view);
+        let inner = view.inner();
+        let range = self.range();
+        [(true, range.start), (false, range.end)]
+            .into_iter()
+            .filter_map(|(is_start, byte)| {
+                let c = layout.caret_rect(layout.caret_after_edit(byte));
+                let caret = Rect::new(
+                    origin.x + c.x_em * view.size,
+                    origin.y + c.y_em * view.size,
+                    1.5,
+                    c.height_em * view.size,
+                );
+                if caret.x < inner.x - 1.0
+                    || caret.x > inner.x + inner.width + 1.0
+                    || caret.y + caret.height <= inner.y
+                    || caret.y >= inner.y + inner.height
+                {
+                    return None;
+                }
+                let diameter = (view.size * 0.95).clamp(12.0, 22.0);
+                let x = caret.x - if is_start { diameter } else { 0.0 };
+                let y = caret.y + caret.height;
+                Some((is_start, caret, Rect::new(x, y, diameter, diameter)))
+            })
+            .collect()
+    }
+
+    pub fn grab_selection_handle(&mut self, text: &TextService, point: Vec2) -> Option<Vec2> {
+        let radius = self.view?.size * 2.0;
+        let (is_start, caret, _knob) = self
+            .selection_handles(text)
+            .into_iter()
+            .filter_map(|h| {
+                let cx = h.2.x + h.2.width * 0.5;
+                let cy = h.2.y + h.2.height * 0.5;
+                let d2 = (cx - point.x).powi(2) + (cy - point.y).powi(2);
+                (d2 <= radius * radius).then_some((h, d2))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))?
+            .0;
+        let range = self.range();
+        self.native_composition = None;
+        self.anchor = if is_start { range.end } else { range.start };
+        self.caret.byte_index = if is_start { range.start } else { range.end };
+        self.after_edit = true;
+        self.follow_caret = false;
+        self.goal = None;
+        Some(Vec2::new(
+            point.x - caret.x,
+            point.y - caret.y - caret.height * 0.5,
+        ))
+    }
+}
+
+fn byte_to_utf16(value: &str, byte: usize) -> usize {
+    value[..char_boundary(value, byte)].encode_utf16().count()
+}
+
+fn utf16_to_byte(value: &str, target: usize) -> Option<usize> {
+    let mut units = 0usize;
+    for (byte, ch) in value.char_indices() {
+        if units == target {
+            return Some(byte);
+        }
+        units += ch.len_utf16();
+        if units > target {
+            return None;
+        }
+    }
+    (units == target).then_some(value.len())
 }
 
 fn normalize(value: &str, single_line: bool) -> String {
@@ -1110,5 +1291,44 @@ mod tests {
         f.key(&mut e, "Home", false, false);
         f.view(&mut e, 120.0, 36.0);
         assert_eq!(e.scroll.x, 0.0, "Home should scroll viewport back to start");
+    }
+
+    #[test]
+    fn android_utf16_composing_autocorrect_replaces_without_doubling() {
+        let mut e = Editor::composer("");
+        // Gboard composes "Theres" with composing span 0..6.
+        assert!(e.apply_utf16_edit(Some((0..0, "Theres")), 6, 6, Some(0..6)));
+        assert_eq!(e.value, "Theres");
+        assert_eq!(e.utf16_state(), (6, 6, 6, Some(0..6)));
+
+        // Gboard autocorrects composing span 0..6 to "There's " and clears composition.
+        assert!(e.apply_utf16_edit(Some((0..6, "There's ")), 8, 8, None));
+        assert_eq!(e.value, "There's ");
+        assert_eq!(e.utf16_state(), (8, 8, 8, None));
+
+        // Emoji surrogate pair (2 UTF-16 code units, 4 UTF-8 bytes) round-trips cleanly.
+        assert!(e.apply_utf16_edit(Some((8..8, "😀")), 10, 10, None));
+        assert_eq!(e.value, "There's 😀");
+        assert_eq!(e.read_utf16(8..10).as_deref(), Some("😀"));
+    }
+
+    #[test]
+    fn web_ime_mirror_autocorrect_is_idempotent_and_never_doubles() {
+        let mut e = Editor::composer("");
+        // Composing "Theres"
+        assert!(e.sync_from_web_ime("Theres", 6, 6, Some(0), Some(6)));
+        assert_eq!(e.value, "Theres");
+        assert_eq!(e.native_composition, Some(0..6));
+
+        // Browser fires compositionend with autocorrected text, then fires input with same text.
+        assert!(e.sync_from_web_ime("There's ", 8, 8, None, None));
+        assert!(!e.sync_from_web_ime("There's ", 8, 8, None, None));
+        assert_eq!(e.value, "There's ");
+        assert_eq!(e.caret_byte(), 8);
+        assert_eq!(e.native_composition, None);
+
+        // Surrogate pair offsets map to exact UTF-8 byte boundary.
+        assert!(e.sync_from_web_ime("hi 😀 ok", 5, 5, None, None));
+        assert_eq!(e.caret_byte(), "hi 😀".len());
     }
 }

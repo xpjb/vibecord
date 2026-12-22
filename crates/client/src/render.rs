@@ -211,6 +211,14 @@ struct CachedImage {
     pub size: (u32, u32),
 }
 
+struct CachedMinimapImage {
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+    used: u64,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct CachedYuvStream {
     y_tex: wgpu::Texture,
@@ -254,6 +262,9 @@ pub struct Renderer {
     pub ui_bold: FontChainHandle,
     pub mono: FontChainHandle,
     images: HashMap<String, CachedImage>,
+    minimap: HashMap<String, CachedMinimapImage>,
+    minimap_bytes: usize,
+    minimap_clock: u64,
     #[cfg(not(target_arch = "wasm32"))]
     yuv_streams: HashMap<String, CachedYuvStream>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -572,6 +583,9 @@ impl Renderer {
             ui_bold,
             mono,
             images: HashMap::new(),
+            minimap: HashMap::new(),
+            minimap_bytes: 0,
+            minimap_clock: 0,
             #[cfg(not(target_arch = "wasm32"))]
             yuv_streams: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1291,6 +1305,96 @@ impl Renderer {
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
+    pub fn selection_endpoints(&self) -> Option<(Rect, Rect)> {
+        if !self.has_non_empty_selection() {
+            return None;
+        }
+        let mut first: Option<Rect> = None;
+        let mut last: Option<Rect> = None;
+        for key in &self.message_order {
+            let Some(range) = self.selection_range(key) else {
+                continue;
+            };
+            let Some((scene, clip)) = self.scenes.get(key) else {
+                continue;
+            };
+            let Some(m) = self.markdown.get(key) else {
+                continue;
+            };
+            for d in m.preview.selection(scene, &self.text, &m.doc, range) {
+                let r = intersect(d.rect, *clip);
+                if r.width <= 0.0 || r.height <= 0.0 {
+                    continue;
+                }
+                if first.is_none() {
+                    first = Some(Rect::new(r.x, r.y, 1.5, r.height));
+                }
+                last = Some(Rect::new(r.x + r.width, r.y, 1.5, r.height));
+            }
+        }
+        Some((first?, last?))
+    }
+
+    pub fn selection_bounds(&self) -> Option<Rect> {
+        if !self.has_non_empty_selection() {
+            return None;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for key in &self.message_order {
+            let Some(range) = self.selection_range(key) else {
+                continue;
+            };
+            let Some((scene, clip)) = self.scenes.get(key) else {
+                continue;
+            };
+            let Some(m) = self.markdown.get(key) else {
+                continue;
+            };
+            for d in m.preview.selection(scene, &self.text, &m.doc, range) {
+                let r = intersect(d.rect, *clip);
+                if r.width <= 0.0 || r.height <= 0.0 {
+                    continue;
+                }
+                min_x = min_x.min(r.x);
+                min_y = min_y.min(r.y);
+                max_x = max_x.max(r.x + r.width);
+                max_y = max_y.max(r.y + r.height);
+            }
+        }
+        (min_x < max_x && min_y < max_y).then(|| Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+    }
+
+    pub fn grab_selection_endpoint(&mut self, drag_start: bool) {
+        let Some(s) = &self.selection else {
+            return;
+        };
+        let Some(a) = self.message_order.iter().position(|k| k == &s.anchor.key) else {
+            return;
+        };
+        let Some(b) = self.message_order.iter().position(|k| k == &s.focus.key) else {
+            return;
+        };
+        let (start, end) = if (a, s.anchor.byte) <= (b, s.focus.byte) {
+            (s.anchor.clone(), s.focus.clone())
+        } else {
+            (s.focus.clone(), s.anchor.clone())
+        };
+        self.selection = Some(if drag_start {
+            Selection {
+                anchor: end,
+                focus: start,
+            }
+        } else {
+            Selection {
+                anchor: start,
+                focus: end,
+            }
+        });
+    }
+
     pub fn paint_markdown(
         &mut self,
         layer: &mut Layer,
@@ -1301,9 +1405,14 @@ impl Renderer {
         size: f32,
         alternate_theme: bool,
         clip: Rect,
+        offscreen: bool,
     ) -> f32 {
         let height = self.markdown_height(key, body, width, size, alternate_theme);
-        let sel_range = self.selection_range(key);
+        let sel_range = if offscreen {
+            None
+        } else {
+            self.selection_range(key)
+        };
         let entry = self.markdown.get_mut(key).unwrap();
         let viewport = Rect::new(at.x, at.y, width.max(32.0), height + 8.0);
         let scene = entry
@@ -1331,7 +1440,9 @@ impl Renderer {
         for d in &scene.over {
             layer.rect(d.rect, d.color, clip);
         }
-        self.scenes.insert(key.to_owned(), (scene, clip));
+        if !offscreen {
+            self.scenes.insert(key.to_owned(), (scene, clip));
+        }
         height
     }
 
@@ -1356,14 +1467,143 @@ impl Renderer {
         None
     }
 
+    pub fn touch_minimap(&mut self, key: &str) -> bool {
+        let Some(img) = self.minimap.get_mut(key) else {
+            return false;
+        };
+        self.minimap_clock += 1;
+        img.used = self.minimap_clock;
+        true
+    }
+
+    pub fn render_to_minimap(
+        &mut self,
+        ctx: &Ctx,
+        key: String,
+        logical_w: f32,
+        logical_h: f32,
+        tex_w: u32,
+        tex_h: u32,
+        layer: &Layer,
+    ) {
+        let (tex_w, tex_h) = (tex_w.max(1), tex_h.max(1));
+        let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vibenet-minimap"),
+            size: wgpu::Extent3d {
+                width: tex_w,
+                height: tex_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: ctx.surface_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let lw = logical_w.max(1.0);
+        let lh = logical_h.max(1.0);
+        let sx = tex_w as f32 / lw;
+        let sy = tex_h as f32 / lh;
+        self.encode_layer(
+            ctx,
+            &view,
+            (tex_w, tex_h),
+            (lw, lh),
+            sx.min(sy).clamp(0.08, 2.0),
+            Color([0.0, 0.0, 0.0, 0.0]),
+            layer,
+        );
+        let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vibenet-minimap-bg"),
+            layout: &self.image_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                },
+            ],
+        });
+        self.minimap_clock += 1;
+        let bytes = (tex_w as usize) * (tex_h as usize) * 4;
+        if let Some(old) = self.minimap.remove(&key) {
+            self.minimap_bytes = self
+                .minimap_bytes
+                .saturating_sub((old.width as usize) * (old.height as usize) * 4);
+        }
+        const MINIMAP_VRAM_LIMIT: usize = 24 * 1024 * 1024;
+        while self.minimap_bytes + bytes > MINIMAP_VRAM_LIMIT && !self.minimap.is_empty() {
+            let Some(oldest) = self
+                .minimap
+                .iter()
+                .min_by_key(|(_, img)| img.used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(old) = self.minimap.remove(&oldest) {
+                self.minimap_bytes = self
+                    .minimap_bytes
+                    .saturating_sub((old.width as usize) * (old.height as usize) * 4);
+            }
+        }
+        self.minimap_bytes += bytes;
+        self.minimap.insert(
+            key,
+            CachedMinimapImage {
+                _texture: texture,
+                bind_group,
+                width: tex_w,
+                height: tex_h,
+                used: self.minimap_clock,
+            },
+        );
+    }
+
     pub fn submit(&mut self, ctx: &Ctx, view: &wgpu::TextureView, clear: Color, layer: &Layer) {
         let (sw, sh) = ctx.size();
         let sw_f = sw.max(1) as f32;
         let sh_f = sh.max(1) as f32;
+        self.encode_layer(
+            ctx,
+            view,
+            (sw, sh),
+            (sw_f, sh_f),
+            ctx.scale_factor() as f32,
+            clear,
+            layer,
+        );
+    }
+
+    fn encode_layer(
+        &mut self,
+        ctx: &Ctx,
+        view: &wgpu::TextureView,
+        (sw, sh): (u32, u32),
+        (lw, lh): (f32, f32),
+        pixel_scale: f32,
+        clear: Color,
+        layer: &Layer,
+    ) {
+        let sw_f = lw.max(1.0);
+        let sh_f = lh.max(1.0);
+        let sx = sw.max(1) as f32 / sw_f;
+        let sy = sh.max(1) as f32 / sh_f;
+        let scale_clip = |r: Rect| Rect::new(r.x * sx, r.y * sy, r.width * sx, r.height * sy);
 
         self.text.set_target(&ctx.device, ctx.surface_format);
-        self.text.set_transform(TextService::pixel_ortho(sw, sh));
-        self.text.set_pixel_scale(ctx.scale_factor() as f32);
+        self.text.set_transform([
+            2.0 / sw_f, 0.0, 0.0, 0.0,
+            0.0, -2.0 / sh_f, 0.0, 0.0,
+            0.0, 0.0, -1.0, 0.0,
+            -1.0, 1.0, 0.0, 1.0,
+        ]);
+        self.text.set_pixel_scale(pixel_scale);
 
         let mut boundaries = layer.boundaries.clone();
         let end = (
@@ -1484,7 +1724,7 @@ impl Renderer {
                 let has_stream = self.yuv_streams.contains_key(id);
                 #[cfg(target_arch = "wasm32")]
                 let has_stream = false;
-                if self.images.contains_key(id) || has_stream {
+                if self.images.contains_key(id) || self.minimap.contains_key(id) || has_stream {
                     let clip = intersect(*clip, Rect::new(0.0, 0.0, sw_f, sh_f));
                     if clip.width > 0.0 && clip.height > 0.0 {
                         let iv = image_vertices(*rect, sw_f, sh_f);
@@ -1549,26 +1789,33 @@ impl Renderer {
                 if !quad_slices[idx].is_empty() {
                     pass.set_pipeline(&self.quad_pipeline);
                     for (clip, buf, count) in &quad_slices[idx] {
-                        set_scissor(&mut pass, *clip, sw, sh);
-                        pass.set_vertex_buffer(0, buf.slice(..));
-                        pass.draw(0..*count, 0..1);
+                        if set_scissor(&mut pass, scale_clip(*clip), sw, sh) {
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            pass.draw(0..*count, 0..1);
+                        }
                     }
                 }
                 if !image_slices[idx].is_empty() {
                     for (id, clip, buf) in &image_slices[idx] {
                         #[cfg(not(target_arch = "wasm32"))]
                         if let Some(yuv) = self.yuv_streams.get(id) {
-                            pass.set_pipeline(&self.yuv_pipeline);
-                            set_scissor(&mut pass, *clip, sw, sh);
-                            pass.set_bind_group(0, &yuv.bind_group, &[]);
-                            pass.set_vertex_buffer(0, buf.slice(..));
-                            pass.draw(0..6, 0..1);
+                            if set_scissor(&mut pass, scale_clip(*clip), sw, sh) {
+                                pass.set_pipeline(&self.yuv_pipeline);
+                                pass.set_bind_group(0, &yuv.bind_group, &[]);
+                                pass.set_vertex_buffer(0, buf.slice(..));
+                                pass.draw(0..6, 0..1);
+                            }
                             continue;
                         }
-                        if let Some(img) = self.images.get(id) {
+                        if let Some(bg) = self
+                            .images
+                            .get(id)
+                            .map(|img| &img.bind_group)
+                            .or_else(|| self.minimap.get(id).map(|m| &m.bind_group))
+                            && set_scissor(&mut pass, scale_clip(*clip), sw, sh)
+                        {
                             pass.set_pipeline(&self.image_pipeline);
-                            set_scissor(&mut pass, *clip, sw, sh);
-                            pass.set_bind_group(0, &img.bind_group, &[]);
+                            pass.set_bind_group(0, bg, &[]);
                             pass.set_vertex_buffer(0, buf.slice(..));
                             pass.draw(0..6, 0..1);
                         }
@@ -1577,8 +1824,9 @@ impl Renderer {
                 if !icon_slices[idx].is_empty() {
                     pass.set_pipeline(&self.image_pipeline);
                     for (key, clip, buf) in &icon_slices[idx] {
-                        if let Some(bg) = self.icon_cache.get(key) {
-                            set_scissor(&mut pass, *clip, sw, sh);
+                        if let Some(bg) = self.icon_cache.get(key)
+                            && set_scissor(&mut pass, scale_clip(*clip), sw, sh)
+                        {
                             pass.set_bind_group(0, bg, &[]);
                             pass.set_vertex_buffer(0, buf.slice(..));
                             pass.draw(0..6, 0..1);
@@ -1586,8 +1834,12 @@ impl Renderer {
                     }
                 }
                 if let Some(batch) = &text_batches[idx] {
-                    pass.set_scissor_rect(0, 0, sw.max(1), sh.max(1));
-                    self.text.draw_prepared(&mut pass, batch);
+                    for (seg_idx, seg) in batch.segments().iter().enumerate() {
+                        let c = seg.clip.unwrap_or(Rect::new(0.0, 0.0, sw_f, sh_f));
+                        if set_scissor(&mut pass, scale_clip(c), sw, sh) {
+                            self.text.draw_segment(&mut pass, batch, seg_idx);
+                        }
+                    }
                 }
             }
         }
@@ -1595,15 +1847,16 @@ impl Renderer {
     }
 }
 
-fn set_scissor(pass: &mut wgpu::RenderPass<'_>, clip: Rect, sw: u32, sh: u32) {
+fn set_scissor(pass: &mut wgpu::RenderPass<'_>, clip: Rect, sw: u32, sh: u32) -> bool {
     let x0 = (clip.x.floor().max(0.0) as u32).min(sw);
     let y0 = (clip.y.floor().max(0.0) as u32).min(sh);
     let x1 = ((clip.x + clip.width).ceil().max(0.0) as u32).min(sw);
     let y1 = ((clip.y + clip.height).ceil().max(0.0) as u32).min(sh);
     if x1 > x0 && y1 > y0 {
         pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+        true
     } else {
-        pass.set_scissor_rect(0, 0, 0, 0);
+        false
     }
 }
 

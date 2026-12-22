@@ -520,14 +520,15 @@ mod imp {
 
         #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = configure)]
         fn ime_configure(
-            on_text: &js_sys::Function,
-            on_backspace: &js_sys::Function,
+            on_sync: &js_sys::Function,
             on_enter: &js_sys::Function,
             on_paste_text: &js_sys::Function,
             on_paste_image: &js_sys::Function,
         );
         #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = focus)]
-        fn ime_focus(multiline: bool);
+        fn ime_focus(multiline: bool, text: &str, anchor_u16: u32, focus_u16: u32);
+        #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = sync)]
+        fn ime_sync(text: &str, anchor_u16: u32, focus_u16: u32);
         #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = blur)]
         fn ime_blur();
     }
@@ -554,18 +555,18 @@ mod imp {
     }
 
     pub fn configure_web_ime(
-        on_text: impl Fn(String) + 'static,
-        on_backspace: impl Fn() + 'static,
+        on_sync: impl Fn(String, usize, usize, Option<usize>, Option<usize>) + 'static,
         on_enter: impl Fn(bool) + 'static,
         on_paste_text: impl Fn(String) + 'static,
         on_paste_image: impl Fn(String, String, Vec<u8>) + 'static,
     ) {
-        let text_cb = Closure::wrap(Box::new(move |text: String| {
-            on_text(text);
-        }) as Box<dyn FnMut(String)>);
-        let bs_cb = Closure::wrap(Box::new(move || {
-            on_backspace();
-        }) as Box<dyn FnMut()>);
+        let sync_cb = Closure::wrap(Box::new(
+            move |text: String, anchor: u32, focus: u32, comp_start: i32, comp_end: i32| {
+                let cs = (comp_start >= 0).then_some(comp_start as usize);
+                let ce = (comp_end >= 0).then_some(comp_end as usize);
+                on_sync(text, anchor as usize, focus as usize, cs, ce);
+            },
+        ) as Box<dyn FnMut(String, u32, u32, i32, i32)>);
         let enter_cb = Closure::wrap(Box::new(move |shift: bool| {
             on_enter(shift);
         }) as Box<dyn FnMut(bool)>);
@@ -578,21 +579,23 @@ mod imp {
             },
         ) as Box<dyn FnMut(String, String, js_sys::Uint8Array)>);
         ime_configure(
-            text_cb.as_ref().unchecked_ref(),
-            bs_cb.as_ref().unchecked_ref(),
+            sync_cb.as_ref().unchecked_ref(),
             enter_cb.as_ref().unchecked_ref(),
             paste_text_cb.as_ref().unchecked_ref(),
             paste_img_cb.as_ref().unchecked_ref(),
         );
-        text_cb.forget();
-        bs_cb.forget();
+        sync_cb.forget();
         enter_cb.forget();
         paste_text_cb.forget();
         paste_img_cb.forget();
     }
 
-    pub fn focus_web_ime(multiline: bool) {
-        ime_focus(multiline);
+    pub fn focus_web_ime(multiline: bool, text: &str, anchor_u16: usize, focus_u16: usize) {
+        ime_focus(multiline, text, anchor_u16 as u32, focus_u16 as u32);
+    }
+
+    pub fn sync_web_ime(text: &str, anchor_u16: usize, focus_u16: usize) {
+        ime_sync(text, anchor_u16 as u32, focus_u16 as u32);
     }
 
     pub fn blur_web_ime() {
@@ -691,4 +694,4 @@ mod imp {
 
 pub use imp::{VoiceBridge, open_url, read_clipboard_png};
 #[cfg(target_arch = "wasm32")]
-pub use imp::{blur_web_ime, configure_web_ime, focus_web_ime, pick_web_file};
+pub use imp::{blur_web_ime, configure_web_ime, focus_web_ime, pick_web_file, sync_web_ime};

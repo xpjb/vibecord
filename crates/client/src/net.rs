@@ -19,6 +19,7 @@ pub enum NetCommand {
         server_url: String,
         token: String,
     },
+    ReconnectNow,
     Disconnect,
     Send(ClientFrame),
     SendBinary(Vec<u8>),
@@ -70,6 +71,10 @@ pub enum NetEvent {
         response: RedeemInviteResponse,
     },
     Connected,
+    Reconnecting {
+        attempt: u32,
+        wait_secs: u32,
+    },
     Disconnected(String),
     Frame(ServerFrame),
     Paired(PairDeviceResponse),
@@ -86,6 +91,16 @@ pub enum NetEvent {
     },
     FeedbackSent,
     Error(String),
+}
+
+fn backoff_secs(attempt: u32) -> u32 {
+    match attempt {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        _ => 15,
+    }
 }
 
 pub fn decode_stream_packet(bytes: &[u8]) -> Option<(String, StreamCodec, bool, Vec<u8>)> {
@@ -177,121 +192,210 @@ mod imp {
                         .expect("build tokio runtime");
                     rt.block_on(async move {
                         let http = reqwest::Client::new();
-                        let mut ws_tx_opt: Option<async_mpsc::UnboundedSender<WsOut>> = None;
+                        let ws_tx_shared: std::sync::Arc<
+                            std::sync::Mutex<Option<async_mpsc::UnboundedSender<WsOut>>>,
+                        > = std::sync::Arc::new(std::sync::Mutex::new(None));
                         let mut ws_task: Option<tokio::task::JoinHandle<()>> = None;
+                        let mut current_target: Option<(String, String)> = None;
+
+                        let spawn_connect = |server_url: String,
+                                             token: String,
+                                             ws_tx_shared: std::sync::Arc<
+                                                 std::sync::Mutex<
+                                                     Option<async_mpsc::UnboundedSender<WsOut>>,
+                                                 >,
+                                             >,
+                                             ev_tx_c: mpsc::Sender<NetEvent>,
+                                             waker_c: Waker| {
+                            tokio::spawn(async move {
+                                let url = ws_url_for(&server_url);
+                                let mut attempt = 0u32;
+                                loop {
+                                    let connect_res = tokio::time::timeout(
+                                        std::time::Duration::from_secs(12),
+                                        tokio_tungstenite::connect_async(&url),
+                                    )
+                                    .await;
+                                    let ws = match connect_res {
+                                        Ok(Ok((ws, _))) => Some(ws),
+                                        Ok(Err(err)) => {
+                                            let _ = ev_tx_c.send(NetEvent::Disconnected(format!(
+                                                "connect failed: {err}"
+                                            )));
+                                            waker_c.wake();
+                                            None
+                                        }
+                                        Err(_) => {
+                                            let _ = ev_tx_c.send(NetEvent::Disconnected(
+                                                "connect timed out".into(),
+                                            ));
+                                            waker_c.wake();
+                                            None
+                                        }
+                                    };
+                                    if let Some(ws) = ws {
+                                        let (mut sink, mut stream) = ws.split();
+                                        let auth_json = serde_json::to_string(&ClientFrame::Auth {
+                                            token: token.clone(),
+                                        })
+                                        .unwrap();
+                                        if sink
+                                            .send(WsMessage::Text(auth_json.into()))
+                                            .await
+                                            .is_ok()
+                                        {
+                                            attempt = 0;
+                                            let (out_tx, mut out_rx) =
+                                                async_mpsc::unbounded_channel::<WsOut>();
+                                            *ws_tx_shared.lock().unwrap() = Some(out_tx.clone());
+                                            let _ = ev_tx_c.send(NetEvent::Connected);
+                                            waker_c.wake();
+
+                                            let writer = tokio::spawn(async move {
+                                                while let Some(out) = out_rx.recv().await {
+                                                    let msg = match out {
+                                                        WsOut::Frame(frame) => {
+                                                            let Ok(json) =
+                                                                serde_json::to_string(&frame)
+                                                            else {
+                                                                continue;
+                                                            };
+                                                            WsMessage::Text(json.into())
+                                                        }
+                                                        WsOut::Binary(bytes) => {
+                                                            WsMessage::Binary(bytes.into())
+                                                        }
+                                                    };
+                                                    if sink.send(msg).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            });
+
+                                            let mut heartbeat = tokio::time::interval(
+                                                std::time::Duration::from_secs(15),
+                                            );
+                                            heartbeat.tick().await;
+                                            let mut awaiting_pong = false;
+                                            let mut reason = "connection closed".to_owned();
+
+                                            loop {
+                                                tokio::select! {
+                                                    _ = heartbeat.tick() => {
+                                                        if awaiting_pong {
+                                                            reason = "connection timed out".into();
+                                                            break;
+                                                        }
+                                                        awaiting_pong = true;
+                                                        if out_tx.send(WsOut::Frame(ClientFrame::Ping)).is_err() {
+                                                            break;
+                                                        }
+                                                    }
+                                                    msg = stream.next() => {
+                                                        let Some(msg) = msg else { break; };
+                                                        awaiting_pong = false;
+                                                        match msg {
+                                                            Ok(WsMessage::Text(text)) => {
+                                                                if let Ok(frame) =
+                                                                    serde_json::from_str::<ServerFrame>(&text)
+                                                                {
+                                                                    let _ = ev_tx_c.send(NetEvent::Frame(frame));
+                                                                    waker_c.wake();
+                                                                }
+                                                            }
+                                                            Ok(WsMessage::Binary(bytes)) => {
+                                                                if let Some((device_id, codec, keyframe, data)) =
+                                                                    decode_stream_packet(&bytes)
+                                                                {
+                                                                    let _ = ev_tx_c.send(NetEvent::StreamFrame {
+                                                                        device_id,
+                                                                        codec,
+                                                                        keyframe,
+                                                                        data,
+                                                                    });
+                                                                    waker_c.wake();
+                                                                }
+                                                            }
+                                                            Ok(WsMessage::Close(_)) | Err(_) => break,
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            *ws_tx_shared.lock().unwrap() = None;
+                                            writer.abort();
+                                            let _ = ev_tx_c.send(NetEvent::Disconnected(reason));
+                                            waker_c.wake();
+                                        } else {
+                                            let _ = ev_tx_c.send(NetEvent::Disconnected(
+                                                "failed to send auth".into(),
+                                            ));
+                                            waker_c.wake();
+                                        }
+                                    }
+
+                                    attempt = attempt.saturating_add(1);
+                                    let wait_secs = super::backoff_secs(attempt);
+                                    let _ = ev_tx_c.send(NetEvent::Reconnecting {
+                                        attempt,
+                                        wait_secs,
+                                    });
+                                    waker_c.wake();
+                                    tokio::time::sleep(std::time::Duration::from_secs(
+                                        u64::from(wait_secs),
+                                    ))
+                                    .await;
+                                }
+                            })
+                        };
 
                         while let Some(cmd) = cmd_rx.recv().await {
                             match cmd {
                                 NetCommand::Disconnect => {
-                                    ws_tx_opt = None;
+                                    current_target = None;
+                                    *ws_tx_shared.lock().unwrap() = None;
                                     if let Some(handle) = ws_task.take() {
                                         handle.abort();
                                     }
                                 }
                                 NetCommand::Send(frame) => {
-                                    if let Some(tx) = &ws_tx_opt {
+                                    if let Some(tx) = ws_tx_shared.lock().unwrap().as_ref() {
                                         let _ = tx.send(WsOut::Frame(frame));
                                     }
                                 }
                                 NetCommand::SendBinary(bytes) => {
-                                    if let Some(tx) = &ws_tx_opt {
+                                    if let Some(tx) = ws_tx_shared.lock().unwrap().as_ref() {
                                         let _ = tx.send(WsOut::Binary(bytes));
                                     }
                                 }
                                 NetCommand::Connect { server_url, token } => {
-                                    drop(ws_tx_opt.take());
+                                    current_target = Some((server_url.clone(), token.clone()));
+                                    *ws_tx_shared.lock().unwrap() = None;
                                     if let Some(handle) = ws_task.take() {
                                         handle.abort();
                                     }
-                                    let (out_tx, mut out_rx) =
-                                        async_mpsc::unbounded_channel::<WsOut>();
-                                    ws_tx_opt = Some(out_tx);
-                                    let ev_tx_c = ev_tx.clone();
-                                    let waker_c = waker.clone();
-                                    let url = ws_url_for(&server_url);
-
-                                    ws_task = Some(tokio::spawn(async move {
-                                        let connect_res =
-                                            tokio_tungstenite::connect_async(&url).await;
-                                        let (ws, _) = match connect_res {
-                                            Ok(v) => v,
-                                            Err(err) => {
-                                                let _ = ev_tx_c.send(NetEvent::Disconnected(
-                                                    format!("connect failed: {err}"),
-                                                ));
-                                                waker_c.wake();
-                                                return;
-                                            }
-                                        };
-                                        let (mut sink, mut stream) = ws.split();
-                                        let auth_json = serde_json::to_string(&ClientFrame::Auth {
+                                    ws_task = Some(spawn_connect(
+                                        server_url,
+                                        token,
+                                        ws_tx_shared.clone(),
+                                        ev_tx.clone(),
+                                        waker.clone(),
+                                    ));
+                                }
+                                NetCommand::ReconnectNow => {
+                                    if let Some((server_url, token)) = current_target.clone() {
+                                        *ws_tx_shared.lock().unwrap() = None;
+                                        if let Some(handle) = ws_task.take() {
+                                            handle.abort();
+                                        }
+                                        ws_task = Some(spawn_connect(
+                                            server_url,
                                             token,
-                                        })
-                                        .unwrap();
-                                        if sink.send(WsMessage::Text(auth_json.into())).await.is_err()
-                                        {
-                                            let _ = ev_tx_c.send(NetEvent::Disconnected(
-                                                "failed to send auth".into(),
-                                            ));
-                                            waker_c.wake();
-                                            return;
-                                        }
-                                        let _ = ev_tx_c.send(NetEvent::Connected);
-                                        waker_c.wake();
-
-                                        let writer = tokio::spawn(async move {
-                                            while let Some(out) = out_rx.recv().await {
-                                                let msg = match out {
-                                                    WsOut::Frame(frame) => {
-                                                        let Ok(json) = serde_json::to_string(&frame)
-                                                        else {
-                                                            continue;
-                                                        };
-                                                        WsMessage::Text(json.into())
-                                                    }
-                                                    WsOut::Binary(bytes) => {
-                                                        WsMessage::Binary(bytes.into())
-                                                    }
-                                                };
-                                                if sink.send(msg).await.is_err() {
-                                                    break;
-                                                }
-                                            }
-                                        });
-
-                                        while let Some(msg) = stream.next().await {
-                                            match msg {
-                                                Ok(WsMessage::Text(text)) => {
-                                                    if let Ok(frame) =
-                                                        serde_json::from_str::<ServerFrame>(&text)
-                                                    {
-                                                        let _ = ev_tx_c.send(NetEvent::Frame(frame));
-                                                        waker_c.wake();
-                                                    }
-                                                }
-                                                Ok(WsMessage::Binary(bytes)) => {
-                                                    if let Some((device_id, codec, keyframe, data)) =
-                                                        decode_stream_packet(&bytes)
-                                                    {
-                                                        let _ = ev_tx_c.send(NetEvent::StreamFrame {
-                                                            device_id,
-                                                            codec,
-                                                            keyframe,
-                                                            data,
-                                                        });
-                                                        waker_c.wake();
-                                                    }
-                                                }
-                                                Ok(WsMessage::Close(_)) | Err(_) => break,
-                                                _ => {}
-                                            }
-                                        }
-                                        writer.abort();
-                                        let _ = ev_tx_c.send(NetEvent::Disconnected(
-                                            "connection closed".into(),
+                                            ws_tx_shared.clone(),
+                                            ev_tx.clone(),
+                                            waker.clone(),
                                         ));
-                                        waker_c.wake();
-                                    }));
+                                    }
                                 }
                                 NetCommand::InspectInvite { server_url, code } => {
                                     let http = http.clone();
@@ -596,109 +700,397 @@ mod imp {
     use wasm_bindgen::{JsCast, JsValue, closure::Closure};
     use wasm_bindgen_futures::JsFuture;
 
+    struct WsState {
+        waker: Waker,
+        events: Rc<RefCell<Vec<NetEvent>>>,
+        target: Option<(String, String)>,
+        socket: Option<web_sys::WebSocket>,
+        epoch: u64,
+        attempt: u32,
+        awaiting_pong: bool,
+        retry_timer: Option<i32>,
+        heartbeat_timer: Option<i32>,
+        probe_timer: Option<i32>,
+        socket_closures: Vec<JsValue>,
+    }
+
+    impl WsState {
+        fn clear_timers(&mut self) {
+            if let Some(win) = web_sys::window() {
+                if let Some(id) = self.retry_timer.take() {
+                    win.clear_timeout_with_handle(id);
+                }
+                if let Some(id) = self.heartbeat_timer.take() {
+                    win.clear_interval_with_handle(id);
+                }
+                if let Some(id) = self.probe_timer.take() {
+                    win.clear_timeout_with_handle(id);
+                }
+            }
+        }
+
+        fn detach_socket(&mut self) {
+            self.clear_timers();
+            self.awaiting_pong = false;
+            if let Some(ws) = self.socket.take() {
+                ws.set_onopen(None);
+                ws.set_onmessage(None);
+                ws.set_onclose(None);
+                ws.set_onerror(None);
+                let _ = ws.close();
+            }
+            self.socket_closures.clear();
+        }
+    }
+
+    fn dial_ws(state: &Rc<RefCell<WsState>>) {
+        let (server_url, token, my_gen, events, waker) = {
+            let mut st = state.borrow_mut();
+            let Some((url, tok)) = st.target.clone() else {
+                return;
+            };
+            st.detach_socket();
+            st.epoch = st.epoch.wrapping_add(1);
+            (url, tok, st.epoch, st.events.clone(), st.waker.clone())
+        };
+
+        let url = ws_url_for(&server_url);
+        let Ok(ws) = web_sys::WebSocket::new(&url) else {
+            events
+                .borrow_mut()
+                .push(NetEvent::Disconnected("failed to open websocket".into()));
+            waker.wake();
+            schedule_retry(state, my_gen);
+            return;
+        };
+        ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
+
+        let st_open = state.clone();
+        let ws_open = ws.clone();
+        let token_open = token.clone();
+        let onopen = Closure::wrap(Box::new(move || {
+            {
+                let mut st = st_open.borrow_mut();
+                if st.epoch != my_gen {
+                    return;
+                }
+                st.attempt = 0;
+                st.awaiting_pong = false;
+                if let Ok(auth) =
+                    serde_json::to_string(&ClientFrame::Auth { token: token_open.clone() })
+                {
+                    let _ = ws_open.send_with_str(&auth);
+                }
+                st.events.borrow_mut().push(NetEvent::Connected);
+                st.waker.wake();
+            }
+            start_heartbeat(&st_open, my_gen);
+        }) as Box<dyn FnMut()>);
+        ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+
+        let st_msg = state.clone();
+        let onmessage = Closure::wrap(Box::new(move |e: web_sys::MessageEvent| {
+            let (events, waker) = {
+                let mut st = st_msg.borrow_mut();
+                if st.epoch != my_gen {
+                    return;
+                }
+                st.awaiting_pong = false;
+                if let Some(id) = st.probe_timer.take()
+                    && let Some(win) = web_sys::window()
+                {
+                    win.clear_timeout_with_handle(id);
+                }
+                (st.events.clone(), st.waker.clone())
+            };
+            if let Some(txt) = e.data().as_string() {
+                if let Ok(frame) = serde_json::from_str::<ServerFrame>(&txt) {
+                    events.borrow_mut().push(NetEvent::Frame(frame));
+                    waker.wake();
+                }
+            } else if let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
+                let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                if let Some((device_id, codec, keyframe, data)) = decode_stream_packet(&bytes) {
+                    events.borrow_mut().push(NetEvent::StreamFrame {
+                        device_id,
+                        codec,
+                        keyframe,
+                        data,
+                    });
+                    waker.wake();
+                }
+            }
+        }) as Box<dyn FnMut(_)>);
+        ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+
+        let st_close = state.clone();
+        let onclose = Closure::wrap(Box::new(move |_e: web_sys::CloseEvent| {
+            let should_retry = {
+                let mut st = st_close.borrow_mut();
+                if st.epoch != my_gen {
+                    return;
+                }
+                st.detach_socket();
+                st.events
+                    .borrow_mut()
+                    .push(NetEvent::Disconnected("connection closed".into()));
+                st.waker.wake();
+                st.target.is_some()
+            };
+            if should_retry {
+                schedule_retry(&st_close, my_gen);
+            }
+        }) as Box<dyn FnMut(_)>);
+        ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+
+        let mut st = state.borrow_mut();
+        st.socket_closures.push(onopen.into_js_value());
+        st.socket_closures.push(onmessage.into_js_value());
+        st.socket_closures.push(onclose.into_js_value());
+        st.socket = Some(ws);
+    }
+
+    fn start_heartbeat(state: &Rc<RefCell<WsState>>, my_gen: u64) {
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let st_hb = state.clone();
+        let cb = Closure::wrap(Box::new(move || {
+            let timed_out = {
+                let mut st = st_hb.borrow_mut();
+                if st.epoch != my_gen {
+                    return;
+                }
+                if st.awaiting_pong {
+                    st.detach_socket();
+                    st.events
+                        .borrow_mut()
+                        .push(NetEvent::Disconnected("connection timed out".into()));
+                    st.waker.wake();
+                    true
+                } else {
+                    if let Some(ws) = &st.socket
+                        && ws.ready_state() == web_sys::WebSocket::OPEN
+                    {
+                        if let Ok(ping) = serde_json::to_string(&ClientFrame::Ping) {
+                            let _ = ws.send_with_str(&ping);
+                            st.awaiting_pong = true;
+                        }
+                    }
+                    false
+                }
+            };
+            if timed_out {
+                schedule_retry(&st_hb, my_gen);
+            }
+        }) as Box<dyn FnMut()>);
+        if let Ok(id) =
+            win.set_interval_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 15_000)
+        {
+            let mut st = state.borrow_mut();
+            st.heartbeat_timer = Some(id);
+            st.socket_closures.push(cb.into_js_value());
+        }
+    }
+
+    fn schedule_retry(state: &Rc<RefCell<WsState>>, my_gen: u64) {
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let (attempt, wait_secs) = {
+            let mut st = state.borrow_mut();
+            if st.epoch != my_gen || st.target.is_none() {
+                return;
+            }
+            if let Some(id) = st.retry_timer.take() {
+                win.clear_timeout_with_handle(id);
+            }
+            st.attempt = st.attempt.saturating_add(1);
+            let wait = super::backoff_secs(st.attempt);
+            st.events.borrow_mut().push(NetEvent::Reconnecting {
+                attempt: st.attempt,
+                wait_secs: wait,
+            });
+            st.waker.wake();
+            (st.attempt, wait)
+        };
+        let _ = attempt;
+        let st_retry = state.clone();
+        let cb = Closure::once(Box::new(move || {
+            let should_dial = {
+                let mut st = st_retry.borrow_mut();
+                st.retry_timer = None;
+                st.epoch == my_gen && st.target.is_some()
+            };
+            if should_dial {
+                dial_ws(&st_retry);
+            }
+        }) as Box<dyn FnOnce()>);
+        if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            (wait_secs * 1000) as i32,
+        ) {
+            state.borrow_mut().retry_timer = Some(id);
+            cb.forget();
+        }
+    }
+
+    fn probe_or_reconnect(state: &Rc<RefCell<WsState>>) {
+        let action = {
+            let mut st = state.borrow_mut();
+            if st.target.is_none() {
+                return;
+            }
+            match &st.socket {
+                Some(ws) if ws.ready_state() == web_sys::WebSocket::OPEN => {
+                    if let Ok(ping) = serde_json::to_string(&ClientFrame::Ping) {
+                        let _ = ws.send_with_str(&ping);
+                        st.awaiting_pong = true;
+                    }
+                    Some(st.epoch)
+                }
+                _ => {
+                    st.attempt = 0;
+                    None
+                }
+            }
+        };
+        match action {
+            None => dial_ws(state),
+            Some(my_gen) => {
+                if let Some(win) = web_sys::window() {
+                    if let Some(old) = state.borrow_mut().probe_timer.take() {
+                        win.clear_timeout_with_handle(old);
+                    }
+                    let st_p = state.clone();
+                    let cb = Closure::once(Box::new(move || {
+                        let dead = {
+                            let mut st = st_p.borrow_mut();
+                            st.probe_timer = None;
+                            if st.epoch == my_gen && st.awaiting_pong {
+                                st.detach_socket();
+                                st.events.borrow_mut().push(NetEvent::Disconnected(
+                                    "connection timed out".into(),
+                                ));
+                                st.waker.wake();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if dead {
+                            dial_ws(&st_p);
+                        }
+                    }) as Box<dyn FnOnce()>);
+                    if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                        cb.as_ref().unchecked_ref(),
+                        5_000,
+                    ) {
+                        state.borrow_mut().probe_timer = Some(id);
+                        cb.forget();
+                    }
+                }
+            }
+        }
+    }
+
     pub struct NetClient {
         waker: Waker,
         events: Rc<RefCell<Vec<NetEvent>>>,
-        socket: Option<web_sys::WebSocket>,
-        _closures: Vec<JsValue>,
+        ws: Rc<RefCell<WsState>>,
+        _env_closures: Vec<JsValue>,
     }
 
     impl NetClient {
         pub fn new(waker: Waker) -> Self {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let ws = Rc::new(RefCell::new(WsState {
+                waker: waker.clone(),
+                events: events.clone(),
+                target: None,
+                socket: None,
+                epoch: 0,
+                attempt: 0,
+                awaiting_pong: false,
+                retry_timer: None,
+                heartbeat_timer: None,
+                probe_timer: None,
+                socket_closures: Vec::new(),
+            }));
+            let mut env_closures = Vec::new();
+            if let Some(win) = web_sys::window() {
+                let ws_on = ws.clone();
+                let on_online = Closure::wrap(Box::new(move |_e: web_sys::Event| {
+                    probe_or_reconnect(&ws_on);
+                }) as Box<dyn FnMut(_)>);
+                let _ = win.add_event_listener_with_callback(
+                    "online",
+                    on_online.as_ref().unchecked_ref(),
+                );
+                env_closures.push(on_online.into_js_value());
+
+                if let Some(doc) = win.document() {
+                    let ws_vis = ws.clone();
+                    let doc_c = doc.clone();
+                    let on_vis = Closure::wrap(Box::new(move |_e: web_sys::Event| {
+                        if !doc_c.hidden() {
+                            probe_or_reconnect(&ws_vis);
+                        }
+                    }) as Box<dyn FnMut(_)>);
+                    let _ = doc.add_event_listener_with_callback(
+                        "visibilitychange",
+                        on_vis.as_ref().unchecked_ref(),
+                    );
+                    env_closures.push(on_vis.into_js_value());
+                }
+            }
             Self {
                 waker,
-                events: Rc::new(RefCell::new(Vec::new())),
-                socket: None,
-                _closures: Vec::new(),
+                events,
+                ws,
+                _env_closures: env_closures,
             }
         }
 
         pub fn send(&mut self, cmd: NetCommand) {
             match cmd {
                 NetCommand::Disconnect => {
-                    if let Some(ws) = self.socket.take() {
-                        let _ = ws.close();
-                    }
-                    self._closures.clear();
+                    let mut st = self.ws.borrow_mut();
+                    st.target = None;
+                    st.attempt = 0;
+                    st.epoch = st.epoch.wrapping_add(1);
+                    st.detach_socket();
                 }
                 NetCommand::Send(frame) => {
-                    if let Some(ws) = &self.socket {
+                    if let Some(ws) = &self.ws.borrow().socket
+                        && ws.ready_state() == web_sys::WebSocket::OPEN
+                    {
                         if let Ok(json) = serde_json::to_string(&frame) {
                             let _ = ws.send_with_str(&json);
                         }
                     }
                 }
                 NetCommand::SendBinary(bytes) => {
-                    if let Some(ws) = &self.socket {
+                    if let Some(ws) = &self.ws.borrow().socket
+                        && ws.ready_state() == web_sys::WebSocket::OPEN
+                    {
                         let _ = ws.send_with_u8_array(&bytes);
                     }
                 }
                 NetCommand::Connect { server_url, token } => {
-                    if let Some(ws) = self.socket.take() {
-                        let _ = ws.close();
+                    {
+                        let mut st = self.ws.borrow_mut();
+                        st.target = Some((server_url, token));
+                        st.attempt = 0;
                     }
-                    self._closures.clear();
-
-                    let url = ws_url_for(&server_url);
-                    let Ok(ws) = web_sys::WebSocket::new(&url) else {
-                        self.push(NetEvent::Disconnected("failed to open websocket".into()));
-                        return;
-                    };
-                    ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
-
-                    let events_open = self.events.clone();
-                    let waker_open = self.waker.clone();
-                    let ws_open = ws.clone();
-                    let onopen = Closure::wrap(Box::new(move || {
-                        if let Ok(auth) =
-                            serde_json::to_string(&ClientFrame::Auth { token: token.clone() })
-                        {
-                            let _ = ws_open.send_with_str(&auth);
-                        }
-                        events_open.borrow_mut().push(NetEvent::Connected);
-                        waker_open.wake();
-                    }) as Box<dyn FnMut()>);
-                    ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
-
-                    let events_msg = self.events.clone();
-                    let waker_msg = self.waker.clone();
-                    let onmessage = Closure::wrap(Box::new(move |e: web_sys::MessageEvent| {
-                        if let Some(txt) = e.data().as_string() {
-                            if let Ok(frame) = serde_json::from_str::<ServerFrame>(&txt) {
-                                events_msg.borrow_mut().push(NetEvent::Frame(frame));
-                                waker_msg.wake();
-                            }
-                        } else if let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
-                            let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-                            if let Some((device_id, codec, keyframe, data)) =
-                                decode_stream_packet(&bytes)
-                            {
-                                events_msg.borrow_mut().push(NetEvent::StreamFrame {
-                                    device_id,
-                                    codec,
-                                    keyframe,
-                                    data,
-                                });
-                                waker_msg.wake();
-                            }
-                        }
-                    }) as Box<dyn FnMut(_)>);
-                    ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
-
-                    let events_close = self.events.clone();
-                    let waker_close = self.waker.clone();
-                    let onclose = Closure::wrap(Box::new(move |_e: web_sys::CloseEvent| {
-                        events_close
-                            .borrow_mut()
-                            .push(NetEvent::Disconnected("connection closed".into()));
-                        waker_close.wake();
-                    }) as Box<dyn FnMut(_)>);
-                    ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
-
-                    self._closures.push(onopen.into_js_value());
-                    self._closures.push(onmessage.into_js_value());
-                    self._closures.push(onclose.into_js_value());
-                    self.socket = Some(ws);
+                    dial_ws(&self.ws);
+                }
+                NetCommand::ReconnectNow => {
+                    {
+                        let mut st = self.ws.borrow_mut();
+                        st.attempt = 0;
+                    }
+                    dial_ws(&self.ws);
                 }
                 NetCommand::InspectInvite { server_url, code } => {
                     let events = self.events.clone();
@@ -855,11 +1247,6 @@ mod imp {
                     });
                 }
             }
-        }
-
-        fn push(&self, ev: NetEvent) {
-            self.events.borrow_mut().push(ev);
-            self.waker.wake();
         }
 
         pub fn drain_events(&mut self) -> Vec<NetEvent> {
