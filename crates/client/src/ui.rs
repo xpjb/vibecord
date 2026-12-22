@@ -20,6 +20,7 @@ pub enum Hit {
     ForumPostCancel,
     BackToForum,
     OpenSettings,
+    SaveHandle,
     PairDevice,
     OpenReleases,
     FeedbackButton,

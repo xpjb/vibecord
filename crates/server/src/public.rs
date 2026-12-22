@@ -571,6 +571,21 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                             },
                         );
                     }
+                    ClientFrame::UpdateHandle { handle } => {
+                        match state.store.update_member_handle(&member.id, &handle) {
+                            Ok(updated) => {
+                                state.hub.broadcast(ServerFrame::MemberUpdated {
+                                    member: updated,
+                                });
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
                 }
             }
             WsMessage::Binary(bytes) => {

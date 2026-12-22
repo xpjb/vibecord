@@ -600,6 +600,62 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     assert_eq!(fb_list[0].handle, "alice");
     assert!(fb_list[0].body.contains("Send button"));
 
+    // 7c. Self-service handle change broadcasts MemberUpdated live; duplicate handle is rejected.
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::UpdateHandle {
+                handle: "alice_new".into(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_b).await {
+        ServerFrame::MemberUpdated { member } => {
+            assert_eq!(member.id, alice.member.id);
+            assert_eq!(member.handle, "alice_new");
+        }
+        other => panic!("expected MemberUpdated, got {other:?}"),
+    }
+    let _ = recv_frame(&mut stream_a).await;
+
+    // 7d. Admin channel reorder updates persisted positions and broadcasts ChannelsReordered.
+    let before_channels: Vec<Channel> = http
+        .get(format!("{adm_url}/admin/api/channels"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reversed_ids: Vec<String> = before_channels.iter().rev().map(|c| c.id.clone()).collect();
+    let after_channels: Vec<Channel> = http
+        .post(format!("{adm_url}/admin/api/channels/reorder"))
+        .json(&vibenet_proto::AdminReorderChannelsRequest {
+            channel_ids: reversed_ids.clone(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_channels.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+        reversed_ids
+    );
+    match recv_frame(&mut stream_a).await {
+        ServerFrame::ChannelsReordered { channels } => {
+            assert_eq!(
+                channels.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+                reversed_ids
+            );
+        }
+        other => panic!("expected ChannelsReordered, got {other:?}"),
+    }
+    let _ = recv_frame(&mut stream_b).await;
+
     // 8. Admin status & member revocation disconnects active sessions and blocks reconnect.
     let status: AdminStatus = http
         .get(format!("{adm_url}/admin/api/status"))

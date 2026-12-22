@@ -8,8 +8,8 @@ use axum::{
 };
 use std::sync::Arc;
 use vibenet_proto::{
-    AdminCreateChannelRequest, AdminCreateInviteRequest, AdminCreateInviteResponse, AdminStatus,
-    ServerFrame,
+    AdminCreateChannelRequest, AdminCreateInviteRequest, AdminCreateInviteResponse,
+    AdminReorderChannelsRequest, AdminStatus, ServerFrame,
 };
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -22,6 +22,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/admin/api/members/{id}/revoke", post(revoke_member))
         .route("/admin/api/devices/{id}/revoke", post(revoke_device))
         .route("/admin/api/channels", get(list_channels).post(create_channel))
+        .route("/admin/api/channels/reorder", post(reorder_channels))
         .route("/admin/api/channels/{id}", delete(delete_channel))
         .route("/admin/api/feedback", get(list_feedback))
         .with_state(state)
@@ -173,6 +174,21 @@ async fn create_channel(
     }
 }
 
+async fn reorder_channels(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AdminReorderChannelsRequest>,
+) -> Response {
+    match state.store.reorder_channels(&req.channel_ids) {
+        Ok(channels) => {
+            state.hub.broadcast(ServerFrame::ChannelsReordered {
+                channels: channels.clone(),
+            });
+            (StatusCode::OK, Json(channels)).into_response()
+        }
+        Err(err) => error_response(err),
+    }
+}
+
 async fn delete_channel(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -206,129 +222,112 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Vibecord Admin</title>
 <style>
-  :root { color-scheme: dark; --bg:#12151b; --card:#191e27; --border:#273040; --fg:#e5ebf5; --muted:#8c9ab0; --accent:#4ea8de; --danger:#e06c75; --ok:#6cc68c; }
-  * { box-sizing: border-box; }
-  body { margin:0; font:14px/1.45 system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); padding:20px; max-width:1100px; margin:0 auto; }
-  h1,h2 { margin:0 0 12px; font-weight:600; }
-  h1 { font-size:20px; display:flex; align-items:center; justify-content:space-between; }
-  h2 { font-size:15px; color:var(--accent); text-transform:uppercase; letter-spacing:.05em; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; margin-bottom:16px; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:16px; }
-  .stats { display:flex; flex-wrap:wrap; gap:16px; color:var(--muted); margin-bottom:16px; }
-  .stats strong { color:var(--fg); }
-  .row { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; align-items:center; }
-  input, select, button { font:inherit; padding:7px 10px; border-radius:6px; border:1px solid var(--border); background:#101319; color:var(--fg); }
-  input { flex:1; min-width:140px; }
-  button { cursor:pointer; background:#1f2a3a; border-color:#2e3d54; }
-  button:hover { background:#27364c; }
-  button.primary { background:#1e5678; border-color:var(--accent); }
-  button.danger { background:#3c1f24; border-color:#6e313b; color:#f4b4ba; }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
-  th, td { text-align:left; padding:7px 6px; border-bottom:1px solid var(--border); vertical-align:top; }
-  th { color:var(--muted); font-weight:500; }
-  .badge { display:inline-block; padding:2px 6px; border-radius:4px; font-size:11px; font-weight:600; background:#232c3b; color:var(--muted); }
-  .badge.ok { background:#183324; color:var(--ok); }
-  .badge.bot { background:#2b2342; color:#b89cff; }
-  .badge.danger { background:#3a1d22; color:var(--danger); }
-  .result { background:#0f1722; border:1px solid #2b4c68; border-radius:6px; padding:10px; margin-top:8px; word-break:break-all; }
-  code { font-family:ui-monospace,SFMono-Regular,monospace; font-size:12px; }
-  .muted { color:var(--muted); font-size:12px; }
+  :root { color-scheme: dark; }
+  body { margin:16px auto; padding:0 16px; max-width:960px; background:#111419; color:#d5dee9; font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  h1 { font-size:16px; margin:0 0 6px; }
+  h2 { font-size:13px; margin:18px 0 6px; border-bottom:1px solid #2b3442; padding-bottom:3px; color:#8ecae6; }
+  a { color:#67d4ff; }
+  fieldset { border:1px solid #2b3442; margin:12px 0; padding:10px 12px; }
+  legend { color:#8ecae6; padding:0 4px; }
+  label { display:inline-block; margin:4px 10px 4px 0; }
+  input, select, button { font:inherit; background:#0c0f14; color:#e5edf7; border:1px solid #354154; padding:3px 6px; }
+  button { cursor:pointer; background:#19212c; }
+  button:hover { background:#243040; }
+  button:disabled { opacity:0.4; cursor:default; }
+  table { width:100%; border-collapse:collapse; margin-top:4px; }
+  th, td { text-align:left; padding:4px 6px; border:1px solid #252e3b; vertical-align:top; }
+  th { background:#161b23; color:#96a6bc; font-weight:normal; }
+  .muted { color:#7f8fa6; }
+  .err { color:#ef8a93; }
+  .ok { color:#73d696; }
+  pre.out { background:#0c0f14; border:1px solid #354154; padding:8px; margin:8px 0 0; overflow-x:auto; white-space:pre-wrap; word-break:break-all; }
 </style>
 </head>
 <body>
-<h1>
-  <span>Vibecord Admin Dashboard</span>
-  <button onclick="refreshAll()">Refresh</button>
-</h1>
-<div class="stats" id="stats">Loading...</div>
+<h1>Vibecord Admin <span id="srv-title" class="muted"></span> <button type="button" onclick="refreshAll()" style="float:right">Refresh</button></h1>
+<div id="stats" class="muted">Loading...</div>
 
-<div class="grid">
-  <section class="card">
-    <h2>Create Invite</h2>
-    <div class="row">
-      <select id="inv-kind">
-        <option value="user">User</option>
-        <option value="bot">Bot</option>
-      </select>
-      <input id="inv-label" placeholder="Label (e.g. alex, weather-bot)">
-      <input id="inv-ttl" type="number" value="24" min="1" max="720" style="max-width:90px" title="TTL hours">
-      <button class="primary" onclick="createInvite()">Generate</button>
-    </div>
-    <div id="inv-output"></div>
-  </section>
+<fieldset>
+  <legend>Create Invite</legend>
+  <label>Kind:
+    <select id="inv-kind">
+      <option value="user">user</option>
+      <option value="bot">bot</option>
+    </select>
+  </label>
+  <label>Admin note (optional):
+    <input id="inv-label" size="22" placeholder="who it is for">
+  </label>
+  <label>Expires (hours):
+    <input id="inv-ttl" type="number" value="24" min="1" max="720" style="width:64px">
+  </label>
+  <button type="button" onclick="createInvite()">Generate</button>
+  <div id="inv-output"></div>
+</fieldset>
 
-  <section class="card">
-    <h2>Create Channel</h2>
-    <div class="row">
-      <select id="ch-kind">
-        <option value="text">Text (#)</option>
-        <option value="forum">Forum (threads)</option>
-        <option value="voice">Voice / Livestream</option>
-      </select>
-      <input id="ch-name" placeholder="channel-name">
-      <input id="ch-topic" placeholder="Topic (optional)">
-      <button class="primary" onclick="createChannel()">Create</button>
-    </div>
-    <div id="ch-error" class="muted"></div>
-  </section>
-</div>
+<fieldset>
+  <legend>Create Channel</legend>
+  <label>Kind:
+    <select id="ch-kind">
+      <option value="text">text</option>
+      <option value="forum">forum</option>
+      <option value="voice">voice</option>
+    </select>
+  </label>
+  <label>Name:
+    <input id="ch-name" size="18" placeholder="general">
+  </label>
+  <label>Topic:
+    <input id="ch-topic" size="28" placeholder="optional">
+  </label>
+  <button type="button" onclick="createChannel()">Create</button>
+  <span id="ch-error" class="err"></span>
+</fieldset>
 
-<section class="card" style="margin-bottom:16px">
-  <h2>Channels</h2>
-  <table>
-    <thead><tr><th>Name</th><th>Kind</th><th>Topic</th><th></th></tr></thead>
-    <tbody id="channels-body"></tbody>
-  </table>
-</section>
+<h2>Channels</h2>
+<table>
+  <thead><tr><th>Order</th><th>Name</th><th>Kind</th><th>Topic</th><th>Action</th></tr></thead>
+  <tbody id="channels-body"></tbody>
+</table>
 
-<section class="card" style="margin-bottom:16px">
-  <h2>Members &amp; Devices</h2>
-  <table>
-    <thead><tr><th>Member</th><th>Status</th><th>Devices</th><th>Actions</th></tr></thead>
-    <tbody id="members-body"></tbody>
-  </table>
-</section>
+<h2>Members &amp; Devices</h2>
+<table>
+  <thead><tr><th>Handle</th><th>Status</th><th>Devices</th><th>Action</th></tr></thead>
+  <tbody id="members-body"></tbody>
+</table>
 
-<section class="card" style="margin-bottom:16px">
-  <h2>Invites</h2>
-  <table>
-    <thead><tr><th>Label</th><th>Kind</th><th>Status</th><th>Expires</th><th></th></tr></thead>
-    <tbody id="invites-body"></tbody>
-  </table>
-</section>
+<h2>Invites</h2>
+<table>
+  <thead><tr><th>Note</th><th>Kind</th><th>Status</th><th>Expires</th><th>Action</th></tr></thead>
+  <tbody id="invites-body"></tbody>
+</table>
 
-<section class="card">
-  <h2>Feedback Log</h2>
-  <table>
-    <thead><tr><th>Time</th><th>From</th><th>Context</th><th>Feedback</th></tr></thead>
-    <tbody id="feedback-body"></tbody>
-  </table>
-</section>
+<h2>Feedback Log</h2>
+<table>
+  <thead><tr><th>Time</th><th>From</th><th>Context</th><th>Message</th></tr></thead>
+  <tbody id="feedback-body"></tbody>
+</table>
 
 <script>
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtTime = ts => ts ? new Date(ts * 1000).toLocaleString() : '-';
-const fmtBytes = b => b < 1024 ? b + ' B' : b < 1048576 ? (b/1024).toFixed(1) + ' KiB' : (b/1048576).toFixed(2) + ' MiB';
+const fmtBytes = b => b < 1024 ? b + ' B' : b < 1048576 ? (b/1024).toFixed(1) + ' KB' : (b/1048576).toFixed(2) + ' MB';
+let currentChannels = [];
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
-  if (!r.ok) {
-    const t = await r.text();
-    throw new Error(t || r.statusText);
-  }
+  if (!r.ok) throw new Error((await r.text()) || r.statusText);
   return r.status === 204 ? null : r.json();
 }
 
 function showInviteBox(inv) {
   document.getElementById('inv-output').innerHTML = `
-    <div class="result">
-      <div><strong>Invite Link:</strong> <code id="copy-url">${esc(inv.invite_url)}</code>
-        <button onclick="navigator.clipboard.writeText(${JSON.stringify(inv.invite_url)})">Copy Link</button>
-      </div>
-      <div style="margin-top:6px"><strong>Raw Code:</strong> <code>${esc(inv.code)}</code>
-        <button onclick="navigator.clipboard.writeText(${JSON.stringify(inv.code)})">Copy Code</button>
-      </div>
-      <div class="muted" style="margin-top:4px">Single-use. Expires ${fmtTime(inv.expires_at)}.</div>
+    <pre class="out">Link: ${esc(inv.invite_url)}
+Code: ${esc(inv.code)}
+Expires: ${fmtTime(inv.expires_at)} (single-use)</pre>
+    <div style="margin-top:4px">
+      <button type="button" onclick="navigator.clipboard.writeText(${JSON.stringify(inv.invite_url)})">Copy Link</button>
+      <button type="button" onclick="navigator.clipboard.writeText(${JSON.stringify(inv.code)})">Copy Code</button>
     </div>`;
 }
 
@@ -362,7 +361,26 @@ async function createChannel() {
     document.getElementById('ch-name').value = '';
     document.getElementById('ch-topic').value = '';
     refreshAll();
-  } catch (e) { errEl.textContent = e.message; }
+  } catch (e) { errEl.textContent = ' ' + e.message; }
+}
+
+async function moveChannel(id, dir) {
+  const ch = currentChannels.find(c => c.id === id);
+  if (!ch) return;
+  const sameKind = currentChannels.filter(c => c.kind === ch.kind);
+  const idx = sameKind.findIndex(c => c.id === id);
+  const swapIdx = idx + dir;
+  if (idx < 0 || swapIdx < 0 || swapIdx >= sameKind.length) return;
+  const targetId = sameKind[swapIdx].id;
+  const ids = currentChannels.map(c => c.id);
+  const a = ids.indexOf(id), b = ids.indexOf(targetId);
+  [ids[a], ids[b]] = [ids[b], ids[a]];
+  await api('/admin/api/channels/reorder', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channel_ids: ids })
+  });
+  refreshAll();
 }
 
 async function deleteChannel(id) {
@@ -395,54 +413,61 @@ async function refreshAll() {
     api('/admin/api/invites'),
     api('/admin/api/feedback')
   ]);
-  document.title = (st.server_name || 'Vibecord') + ' Admin';
-  document.querySelector('h1 span').textContent = (st.server_name || 'Vibecord') + ' Admin Dashboard';
-  document.getElementById('stats').innerHTML = `
-    <span>Server: <strong>${esc(st.server_name)}</strong></span>
-    <span>Public URL: <strong>${esc(st.public_url)}</strong></span>
-    <span>Online: <strong>${st.online_members}</strong> / ${st.total_members}</span>
-    <span>Channels: <strong>${st.total_channels}</strong></span>
-    <span>Threads: <strong>${st.total_threads}</strong></span>
-    <span>Messages: <strong>${st.total_messages}</strong></span>
-    <span>Blobs: <strong>${fmtBytes(st.blob_bytes)}</strong></span>`;
+  currentChannels = channels;
+  const srv = st.server_name || 'unnamed';
+  document.title = 'Vibecord Admin — ' + srv;
+  document.getElementById('srv-title').textContent = '— server: ' + srv;
+  document.getElementById('stats').innerHTML =
+    `url: <a href="${esc(st.public_url)}/">${esc(st.public_url)}</a> | ` +
+    `online: ${st.online_members}/${st.total_members} | ` +
+    `channels: ${st.total_channels} | threads: ${st.total_threads} | ` +
+    `messages: ${st.total_messages} | blobs: ${fmtBytes(st.blob_bytes)}`;
 
-  document.getElementById('channels-body').innerHTML = channels.map(ch => `
+  const grouped = ['text', 'forum', 'voice'].flatMap(kind => {
+    const list = channels.filter(c => c.kind === kind);
+    return list.map((ch, i) => ({ ch, isFirst: i === 0, isLast: i === list.length - 1 }));
+  });
+  document.getElementById('channels-body').innerHTML = grouped.map(({ ch, isFirst, isLast }) => `
     <tr>
-      <td><strong>${ch.kind === 'forum' ? 'forum/' : ch.kind === 'voice' ? 'voice/' : '#'}${esc(ch.name)}</strong></td>
-      <td><span class="badge">${esc(ch.kind)}</span></td>
+      <td style="white-space:nowrap">
+        <button type="button" ${isFirst ? 'disabled' : ''} onclick="moveChannel('${ch.id}', -1)">Up</button>
+        <button type="button" ${isLast ? 'disabled' : ''} onclick="moveChannel('${ch.id}', 1)">Down</button>
+      </td>
+      <td>${ch.kind === 'forum' ? 'forum/' : ch.kind === 'voice' ? 'voice/' : '#'}${esc(ch.name)}</td>
+      <td>${esc(ch.kind)}</td>
       <td class="muted">${esc(ch.topic)}</td>
-      <td><button class="danger" onclick="deleteChannel('${ch.id}')">Delete</button></td>
+      <td><button type="button" onclick="deleteChannel('${ch.id}')">Delete</button></td>
     </tr>`).join('');
 
   document.getElementById('members-body').innerHTML = members.map(m => {
-    const devs = m.devices.map(d => `
-      <div style="margin-bottom:4px">
-        <code>${esc(d.label)}</code>
-        <span class="muted">seen ${fmtTime(d.last_seen_at)}</span>
-        ${d.revoked_at ? '<span class="badge danger">revoked</span>' : `<button class="danger" style="padding:2px 6px;font-size:11px" onclick="revokeDevice('${d.id}')">Revoke</button>`}
-      </div>`).join('');
+    const devs = m.devices.map(d =>
+      `<div>${esc(d.label)} <span class="muted">(${fmtTime(d.last_seen_at)})</span> ` +
+      (d.revoked_at ? '<span class="err">[revoked]</span>' : `<button type="button" onclick="revokeDevice('${d.id}')">Revoke</button>`) +
+      `</div>`
+    ).join('');
+    const stText = m.revoked_at ? '<span class="err">revoked</span>' : (m.online ? '<span class="ok">online</span>' : 'offline');
     return `<tr>
-      <td><strong>${esc(m.member.handle)}</strong> ${m.member.kind === 'bot' ? '<span class="badge bot">BOT</span>' : ''}</td>
-      <td>${m.revoked_at ? '<span class="badge danger">revoked</span>' : (m.online ? '<span class="badge ok">online</span>' : '<span class="badge">offline</span>')}</td>
+      <td>@${esc(m.member.handle)}${m.member.kind === 'bot' ? ' [bot]' : ''}</td>
+      <td>${stText}</td>
       <td>${devs || '<span class="muted">none</span>'}</td>
-      <td>${m.revoked_at ? '' : `
-        <button onclick="createInvite('${m.member.id}', 'pair:${esc(m.member.handle)}')">Pair Device</button>
-        <button class="danger" onclick="revokeMember('${m.member.id}')">Revoke</button>`}
+      <td style="white-space:nowrap">${m.revoked_at ? '' : `
+        <button type="button" onclick="createInvite('${m.member.id}', 'pair:${esc(m.member.handle)}')">Pair</button>
+        <button type="button" onclick="revokeMember('${m.member.id}')">Revoke</button>`}
       </td>
     </tr>`;
   }).join('');
 
   const now = Math.floor(Date.now() / 1000);
   document.getElementById('invites-body').innerHTML = invites.map(inv => {
-    let status = '<span class="badge ok">pending</span>';
-    let action = `<button class="danger" onclick="revokeInvite('${inv.id}')">Revoke</button>`;
-    if (inv.revoked_at) { status = '<span class="badge danger">revoked</span>'; action = ''; }
-    else if (inv.redeemed_at) { status = '<span class="badge">redeemed</span>'; action = ''; }
-    else if (inv.expires_at < now) { status = '<span class="badge">expired</span>'; action = ''; }
-    const kindBadge = inv.target_member_id ? '<span class="badge">pair</span>' : `<span class="badge ${inv.kind === 'bot' ? 'bot' : ''}">${esc(inv.kind)}</span>`;
+    let status = '<span class="ok">pending</span>';
+    let action = `<button type="button" onclick="revokeInvite('${inv.id}')">Revoke</button>`;
+    if (inv.revoked_at) { status = '<span class="err">revoked</span>'; action = ''; }
+    else if (inv.redeemed_at) { status = 'redeemed'; action = ''; }
+    else if (inv.expires_at < now) { status = 'expired'; action = ''; }
+    const kind = inv.target_member_id ? 'pair' : inv.kind;
     return `<tr>
-      <td>${esc(inv.label || '(unlabeled)')}</td>
-      <td>${kindBadge}</td>
+      <td>${esc(inv.label || '-')}</td>
+      <td>${esc(kind)}</td>
       <td>${status}</td>
       <td class="muted">${fmtTime(inv.expires_at)}</td>
       <td>${action}</td>
@@ -452,11 +477,11 @@ async function refreshAll() {
   document.getElementById('feedback-body').innerHTML = feedback.length
     ? feedback.map(fb => `<tr>
         <td class="muted">${fmtTime(fb.created_at)}</td>
-        <td><strong>@${esc(fb.handle)}</strong></td>
+        <td>@${esc(fb.handle)}</td>
         <td class="muted">${esc(fb.context || '-')}</td>
         <td style="white-space:pre-wrap">${esc(fb.body)}</td>
       </tr>`).join('')
-    : '<tr><td colspan="4" class="muted">No feedback submitted yet.</td></tr>';
+    : '<tr><td colspan="4" class="muted">none</td></tr>';
 }
 
 refreshAll();

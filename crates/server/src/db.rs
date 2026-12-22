@@ -508,6 +508,52 @@ impl Store {
         Ok(out)
     }
 
+    pub fn update_member_handle(
+        &self,
+        member_id: &str,
+        raw_handle: &str,
+    ) -> Result<Member, StoreError> {
+        let handle = normalize_handle(raw_handle)
+            .map_err(|msg| StoreError::BadRequest("invalid_handle", msg.into()))?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let taken: Option<String> = tx
+            .query_row(
+                "SELECT id FROM members WHERE LOWER(handle) = LOWER(?1) AND id != ?2 AND revoked_at IS NULL",
+                params![handle, member_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if taken.is_some() {
+            return Err(StoreError::Conflict(
+                "handle_taken",
+                format!("handle '{handle}' is already in use"),
+            ));
+        }
+        let updated = tx.execute(
+            "UPDATE members SET handle = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            params![handle, member_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound("member_not_found", "member not found".into()));
+        }
+        let member: Member = tx.query_row(
+            "SELECT id, handle, kind, created_at FROM members WHERE id = ?1",
+            params![member_id],
+            |r| {
+                let kind_str: String = r.get(2)?;
+                Ok(Member {
+                    id: r.get(0)?,
+                    handle: r.get(1)?,
+                    kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
+                    created_at: r.get(3)?,
+                })
+            },
+        )?;
+        tx.commit()?;
+        Ok(member)
+    }
+
     pub fn revoke_member(&self, member_id: &str) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().timestamp();
@@ -536,6 +582,21 @@ impl Store {
             return Err(StoreError::NotFound("device_not_found", "device not found".into()));
         }
         Ok(())
+    }
+
+    pub fn reorder_channels(&self, channel_ids: &[String]) -> Result<Vec<Channel>, StoreError> {
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            for (pos, id) in channel_ids.iter().enumerate() {
+                tx.execute(
+                    "UPDATE channels SET position = ?1 WHERE id = ?2",
+                    params![pos as i64, id],
+                )?;
+            }
+            tx.commit()?;
+        }
+        self.list_channels()
     }
 
     pub fn list_channels(&self) -> Result<Vec<Channel>, StoreError> {

@@ -82,6 +82,8 @@ enum Modal {
         busy: bool,
     },
     Settings {
+        handle: TextInput,
+        handle_status: Option<String>,
         pair_info: Option<PairDeviceResponse>,
         pair_status: Option<String>,
     },
@@ -745,7 +747,17 @@ impl VibenetApp {
                     }
                 }
                 NetEvent::Paired(info) => {
+                    let cur_handle = match &self.modal {
+                        Some(Modal::Settings { handle, .. }) => handle.text.clone(),
+                        _ => self
+                            .self_member
+                            .as_ref()
+                            .map(|m| m.handle.clone())
+                            .unwrap_or_default(),
+                    };
                     self.modal = Some(Modal::Settings {
+                        handle: TextInput::single(cur_handle),
+                        handle_status: None,
                         pair_info: Some(info),
                         pair_status: Some("Single-use pair link ready (expires in 10 min)".into()),
                     });
@@ -1064,6 +1076,9 @@ impl VibenetApp {
                     self.leave_voice_channel();
                 }
             }
+            ServerFrame::ChannelsReordered { channels } => {
+                self.channels = channels;
+            }
             ServerFrame::Presence { member_id, online } => {
                 if online {
                     self.online_members.insert(member_id);
@@ -1084,6 +1099,32 @@ impl VibenetApp {
                     .insert((key, member_id), Utc::now().timestamp() + 4);
             }
             ServerFrame::MemberJoined { member } => {
+                self.members.insert(member.id.clone(), member);
+            }
+            ServerFrame::MemberUpdated { member } => {
+                let is_self = self
+                    .self_member
+                    .as_ref()
+                    .is_some_and(|m| m.id == member.id);
+                if is_self {
+                    self.self_member = Some(member.clone());
+                    self.status_line = format!("Connected as {}", member.handle);
+                    if let Some(prof) = self.store.profiles.get_mut(self.store.active) {
+                        prof.handle = member.handle.clone();
+                        self.store.save();
+                    }
+                    if let Some(Modal::Settings {
+                        handle,
+                        handle_status,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        handle.set(member.handle.clone());
+                        *handle_status = Some("Saved".into());
+                    } else {
+                        self.toast = Some(format!("Handle changed to @{}", member.handle));
+                    }
+                }
                 self.members.insert(member.id.clone(), member);
             }
             ServerFrame::MemberRevoked { member_id } => {
@@ -1121,8 +1162,16 @@ impl VibenetApp {
             } => {
                 self.voice.handle_signal(&from_device_id, &payload);
             }
-            ServerFrame::Error { message, .. } => {
-                self.toast = Some(message);
+            ServerFrame::Error { code, message } => {
+                if (code == "invalid_handle" || code == "handle_taken")
+                    && matches!(self.modal, Some(Modal::Settings { .. }))
+                {
+                    if let Some(Modal::Settings { handle_status, .. }) = &mut self.modal {
+                        *handle_status = Some(message);
+                    }
+                } else {
+                    self.toast = Some(message);
+                }
             }
             ServerFrame::Pong => {}
         }
@@ -1212,8 +1261,19 @@ impl VibenetApp {
                     device_label,
                 });
             }
-            Modal::Settings { .. } => {
-                self.modal = None;
+            Modal::Settings {
+                handle,
+                handle_status,
+                ..
+            } => {
+                let next = handle.text.trim().to_owned();
+                if next.is_empty() {
+                    *handle_status = Some("Handle cannot be empty".into());
+                    return;
+                }
+                *handle_status = Some("Saving...".into());
+                self.net
+                    .send(NetCommand::Send(ClientFrame::UpdateHandle { handle: next }));
             }
             Modal::Feedback {
                 body,
@@ -1356,14 +1416,30 @@ impl VibenetApp {
                 }
             }
             Hit::OpenSettings => {
+                let cur_handle = self
+                    .self_member
+                    .as_ref()
+                    .map(|m| m.handle.clone())
+                    .unwrap_or_default();
                 self.modal = Some(Modal::Settings {
+                    handle: TextInput::single(cur_handle),
+                    handle_status: None,
                     pair_info: None,
                     pair_status: None,
                 });
             }
+            Hit::SaveHandle => {
+                self.submit_modal();
+            }
             Hit::PairDevice => {
                 if let Some(profile) = self.store.active_profile().cloned() {
+                    let cur_handle = match &self.modal {
+                        Some(Modal::Settings { handle, .. }) => handle.text.clone(),
+                        _ => profile.handle.clone(),
+                    };
                     self.modal = Some(Modal::Settings {
+                        handle: TextInput::single(cur_handle),
+                        handle_status: None,
                         pair_info: None,
                         pair_status: Some("Generating single-use pair link...".into()),
                     });
@@ -1478,6 +1554,7 @@ impl VibenetApp {
                 if let Some(Modal::Settings {
                     pair_info: Some(info),
                     pair_status,
+                    ..
                 }) = &mut self.modal
                 {
                     copy_to_clipboard(&info.invite_url);
@@ -1488,6 +1565,7 @@ impl VibenetApp {
                 if let Some(Modal::Settings {
                     pair_info: Some(info),
                     pair_status,
+                    ..
                 }) = &mut self.modal
                 {
                     copy_to_clipboard(&info.code);
@@ -1519,7 +1597,7 @@ impl VibenetApp {
                     _ => Some(handle),
                 },
                 Modal::Feedback { body, .. } => Some(body),
-                Modal::Settings { .. } => None,
+                Modal::Settings { handle, .. } => Some(handle),
             };
         }
         if in_forum_compose {
@@ -1574,7 +1652,7 @@ impl VibenetApp {
             return match modal {
                 Modal::ConnectInvite { focus, .. } => Some((10 + (*focus as u8), false)),
                 Modal::Feedback { .. } => Some((20, true)),
-                Modal::Settings { .. } => None,
+                Modal::Settings { .. } => Some((25, false)),
             };
         }
         if in_forum_compose {
@@ -3857,9 +3935,9 @@ impl ChadApp for VibenetApp {
             let ch = match &self.modal {
                 Some(Modal::Settings { pair_info, .. }) => {
                     if pair_info.is_some() {
-                        300.0 * s
+                        390.0 * s
                     } else {
-                        220.0 * s
+                        310.0 * s
                     }
                 }
                 Some(Modal::Feedback { .. }) => 280.0 * s,
@@ -3895,13 +3973,15 @@ impl ChadApp for VibenetApp {
                     None,
                 )),
                 Some(Modal::Settings {
+                    handle,
+                    handle_status,
                     pair_info,
                     pair_status,
                 }) => Some((
                     1u8,
                     pair_status.clone().unwrap_or_default(),
-                    String::new(),
-                    String::new(),
+                    handle.text.clone(),
+                    handle_status.clone().unwrap_or_default(),
                     0,
                     None,
                     false,
@@ -4048,24 +4128,52 @@ impl ChadApp for VibenetApp {
                             true,
                             card,
                         );
-                        let who = self
-                            .self_member
-                            .as_ref()
-                            .map(|m| format!("Signed in as @{} on {}", m.handle, self.server_name))
-                            .unwrap_or_else(|| self.server_name.clone());
                         self.renderer.label(
                             &mut layer,
-                            &who,
-                            Vec2::new(card.x + pad, card.y + 50.0 * s),
-                            12.5 * s,
-                            color(0x9fb0c7),
-                            false,
+                            "HANDLE",
+                            Vec2::new(card.x + pad, card.y + 52.0 * s),
+                            10.5 * s,
+                            color(0x6d7d94),
+                            true,
                             card,
                         );
+                        let save_w = 78.0 * s;
+                        let field_w = (fw - save_w - 8.0 * s).max(100.0 * s);
+                        self.paint_field(
+                            &mut layer,
+                            Hit::ModalField(0),
+                            Rect::new(card.x + pad, card.y + 70.0 * s, field_w, 34.0 * s),
+                            &b,
+                            "your_handle",
+                            true,
+                            13.5 * s,
+                            card,
+                        );
+                        self.paint_button(
+                            &mut layer,
+                            Hit::SaveHandle,
+                            Rect::new(card.x + pad + field_w + 8.0 * s, card.y + 70.0 * s, save_w, 34.0 * s),
+                            "Save",
+                            13.0 * s,
+                            true,
+                            card,
+                        );
+                        if !c.is_empty() {
+                            let ok = c == "Saved" || c == "Saving...";
+                            self.renderer.label(
+                                &mut layer,
+                                &c,
+                                Vec2::new(card.x + pad, card.y + 110.0 * s),
+                                11.5 * s,
+                                color(if ok { 0x7be8a8 } else { 0xeb7882 }),
+                                false,
+                                card,
+                            );
+                        }
                         self.renderer.label(
                             &mut layer,
                             "DEVICES",
-                            Vec2::new(card.x + pad, card.y + 84.0 * s),
+                            Vec2::new(card.x + pad, card.y + 140.0 * s),
                             10.5 * s,
                             color(0x6d7d94),
                             true,
@@ -4076,7 +4184,7 @@ impl ChadApp for VibenetApp {
                                 self.renderer.label(
                                     &mut layer,
                                     &a,
-                                    Vec2::new(card.x + pad, card.y + 104.0 * s),
+                                    Vec2::new(card.x + pad, card.y + 160.0 * s),
                                     12.0 * s,
                                     color(0x7be8a8),
                                     false,
@@ -4086,7 +4194,7 @@ impl ChadApp for VibenetApp {
                             self.renderer.wrapped_text(
                                 &mut layer,
                                 &info.invite_url,
-                                Vec2::new(card.x + pad, card.y + 130.0 * s),
+                                Vec2::new(card.x + pad, card.y + 186.0 * s),
                                 fw,
                                 12.0 * s,
                                 color(0x88c8f5),
@@ -4096,7 +4204,7 @@ impl ChadApp for VibenetApp {
                             self.paint_button(
                                 &mut layer,
                                 Hit::ModalCopyUrl,
-                                Rect::new(card.x + pad, card.y + 186.0 * s, 114.0 * s, 32.0 * s),
+                                Rect::new(card.x + pad, card.y + 242.0 * s, 114.0 * s, 32.0 * s),
                                 "Copy Link",
                                 12.5 * s,
                                 true,
@@ -4107,7 +4215,7 @@ impl ChadApp for VibenetApp {
                                 Hit::ModalCopyCode,
                                 Rect::new(
                                     card.x + pad + 124.0 * s,
-                                    card.y + 186.0 * s,
+                                    card.y + 242.0 * s,
                                     114.0 * s,
                                     32.0 * s,
                                 ),
@@ -4120,7 +4228,7 @@ impl ChadApp for VibenetApp {
                             self.paint_button(
                                 &mut layer,
                                 Hit::PairDevice,
-                                Rect::new(card.x + pad, card.y + 108.0 * s, 180.0 * s, 34.0 * s),
+                                Rect::new(card.x + pad, card.y + 164.0 * s, 180.0 * s, 34.0 * s),
                                 "Pair Another Device",
                                 12.5 * s,
                                 true,
@@ -4130,7 +4238,7 @@ impl ChadApp for VibenetApp {
                                 self.renderer.label(
                                     &mut layer,
                                     &a,
-                                    Vec2::new(card.x + pad, card.y + 150.0 * s),
+                                    Vec2::new(card.x + pad, card.y + 206.0 * s),
                                     12.0 * s,
                                     color(0x9fb0c7),
                                     false,

@@ -932,7 +932,7 @@ async fn run_session(cfg: &BotConfig) -> Result<()> {
             } => {
                 histories.insert(StreamKey { channel_id, thread_id }, messages);
             }
-            ServerFrame::MemberJoined { member } => {
+            ServerFrame::MemberJoined { member } | ServerFrame::MemberUpdated { member } => {
                 members.insert(member.id.clone(), member);
             }
             ServerFrame::MessageCreated { message, .. } => {

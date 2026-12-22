@@ -266,6 +266,11 @@ pub struct AdminCreateChannelRequest {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdminReorderChannelsRequest {
+    pub channel_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
     Auth {
@@ -334,6 +339,9 @@ pub enum ClientFrame {
         to_device_id: String,
         payload: serde_json::Value,
     },
+    UpdateHandle {
+        handle: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -396,6 +404,9 @@ pub enum ServerFrame {
     ChannelDeleted {
         channel_id: String,
     },
+    ChannelsReordered {
+        channels: Vec<Channel>,
+    },
     Presence {
         member_id: String,
         online: bool,
@@ -407,6 +418,9 @@ pub enum ServerFrame {
         member_id: String,
     },
     MemberJoined {
+        member: Member,
+    },
+    MemberUpdated {
         member: Member,
     },
     MemberRevoked {
