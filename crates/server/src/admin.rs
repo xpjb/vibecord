@@ -320,15 +320,40 @@ async function api(path, opts) {
   return r.status === 204 ? null : r.json();
 }
 
+function copyText(text, btn) {
+  const done = () => {
+    if (!btn) return;
+    const prev = btn.textContent;
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = prev; }, 1200);
+  };
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { if (document.execCommand('copy')) done(); } catch {}
+  ta.remove();
+}
+
 function showInviteBox(inv) {
-  document.getElementById('inv-output').innerHTML = `
-    <pre class="out">Link: ${esc(inv.invite_url)}
-Code: ${esc(inv.code)}
-Expires: ${fmtTime(inv.expires_at)} (single-use)</pre>
-    <div style="margin-top:4px">
-      <button type="button" onclick="navigator.clipboard.writeText(${JSON.stringify(inv.invite_url)})">Copy Link</button>
-      <button type="button" onclick="navigator.clipboard.writeText(${JSON.stringify(inv.code)})">Copy Code</button>
-    </div>`;
+  const host = document.getElementById('inv-output');
+  host.innerHTML = `<div style="display:flex;gap:6px;margin-top:8px;align-items:center">
+    <input id="inv-url-out" readonly value="${esc(inv.invite_url)}" style="flex:1" onclick="this.select()">
+    <button type="button" id="inv-copy-btn">Copy</button>
+  </div>`;
+  const btn = document.getElementById('inv-copy-btn');
+  btn.onclick = () => copyText(inv.invite_url, btn);
+  copyText(inv.invite_url, btn);
 }
 
 async function createInvite(targetMemberId = null, labelOverride = null) {
