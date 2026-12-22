@@ -35,6 +35,7 @@ files = {
     "bold": pathlib.Path("assets/fonts/sans-bold.ttf"),
     "italic": pathlib.Path("assets/fonts/sans-italic.ttf"),
     "mono": pathlib.Path("assets/fonts/mono.ttf"),
+    "emoji": pathlib.Path("assets/fonts/emoji.ttf"),
 }
 manifest = {}
 for key, path in files.items():

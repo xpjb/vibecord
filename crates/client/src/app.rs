@@ -4,6 +4,7 @@ use crate::{
     net::{NetClient, NetCommand, NetEvent, StreamCodec},
     platform::{VoiceBridge, open_url, read_clipboard_png},
     render::{FontPack, Layer, Renderer, avatar_color, color, color_alpha, contains, intersect},
+    scroll::ScrollMotion,
     storage::{
         ClientStore, ServerProfile, clear_web_invite_hash, copy_to_clipboard, initial_web_invite,
         initial_web_origin, read_from_clipboard,
@@ -181,14 +182,19 @@ pub struct VibenetApp {
     #[cfg(target_arch = "wasm32")]
     web_ime_focused: bool,
     scroll_y: f32,
+    body_max_scroll: f32,
+    body_scroll: ScrollMotion,
     stick_to_bottom: bool,
     sidebar_scroll: f32,
+    sidebar_max_scroll: f32,
+    sidebar_motion: ScrollMotion,
     sidebar_open: bool,
     modal: Option<Modal>,
     controls: Controls,
     hit_rects: Vec<(Hit, Rect)>,
     cursor: Vec2,
     dragging_editor: Option<Hit>,
+    selecting_messages: bool,
     last_click_ms: i64,
     last_click_pos: Vec2,
     click_count: u8,
@@ -263,14 +269,19 @@ impl VibenetApp {
             #[cfg(target_arch = "wasm32")]
             web_ime_focused: false,
             scroll_y: 0.0,
+            body_max_scroll: 0.0,
+            body_scroll: ScrollMotion::default(),
             stick_to_bottom: true,
             sidebar_scroll: 0.0,
+            sidebar_max_scroll: 0.0,
+            sidebar_motion: ScrollMotion::default(),
             sidebar_open: false,
             modal: None,
             controls: Controls::default(),
             hit_rects: Vec::new(),
             cursor: Vec2::default(),
             dragging_editor: None,
+            selecting_messages: false,
             last_click_ms: 0,
             last_click_pos: Vec2::default(),
             click_count: 0,
@@ -445,6 +456,8 @@ impl VibenetApp {
             self.active_channel_id = Some(ch.id);
             self.active_thread_id = None;
             self.scroll_y = 0.0;
+            self.body_scroll.stop();
+            self.renderer.clear_selection();
             self.stick_to_bottom = true;
         }
     }
@@ -488,6 +501,8 @@ impl VibenetApp {
         self.editing_message_id = None;
         self.active_channel_id = None;
         self.active_thread_id = None;
+        self.body_scroll.stop();
+        self.renderer.clear_selection();
         self.net.send(NetCommand::Connect {
             server_url: profile.url,
             token: profile.access_token,
@@ -529,6 +544,8 @@ impl VibenetApp {
             self.unread_counts.remove(&ch.id);
             self.mention_counts.remove(&ch.id);
             self.scroll_y = 0.0;
+            self.body_scroll.stop();
+            self.renderer.clear_selection();
             self.stick_to_bottom = true;
             self.sidebar_open = false;
             match ch.kind {
@@ -619,6 +636,8 @@ impl VibenetApp {
         self.replying_to = None;
         self.editing_message_id = None;
         self.scroll_y = 0.0;
+        self.body_scroll.stop();
+        self.renderer.clear_selection();
         self.stick_to_bottom = true;
         self.focus = Focus::Composer;
         self.net.send(NetCommand::Send(ClientFrame::Subscribe {
@@ -668,6 +687,7 @@ impl VibenetApp {
             .collect();
         let reply_to = self.replying_to.take();
         self.composer.clear();
+        self.body_scroll.stop();
         self.stick_to_bottom = true;
         self.net.send(NetCommand::Send(ClientFrame::SendMessage {
             channel_id: key.channel_id,
@@ -2131,6 +2151,32 @@ impl VibenetApp {
 impl ChadApp for VibenetApp {
     fn update(&mut self, ctx: &mut Ctx) {
         self.process_net_events(ctx);
+        let now = now_secs();
+        let scale = ctx.scale_factor() as f32;
+        let mut animated = false;
+        if self.body_scroll.active() {
+            let prev = self.scroll_y;
+            self.scroll_y = self
+                .body_scroll
+                .advance(self.scroll_y, self.body_max_scroll, ctx.dt, scale, now);
+            if self.scroll_y > prev && self.scroll_y >= self.body_max_scroll - 1.0 {
+                self.stick_to_bottom = true;
+            }
+            animated = true;
+        }
+        if self.sidebar_motion.active() {
+            self.sidebar_scroll = self.sidebar_motion.advance(
+                self.sidebar_scroll,
+                self.sidebar_max_scroll,
+                ctx.dt,
+                scale,
+                now,
+            );
+            animated = true;
+        }
+        if animated {
+            ctx.request_redraw();
+        }
     }
 
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
@@ -2157,10 +2203,15 @@ impl ChadApp for VibenetApp {
                         }
                         if t.scrolling {
                             let step = pos.y - t.last.y;
+                            let now = now_secs();
                             if t.in_sidebar {
-                                self.sidebar_scroll = (self.sidebar_scroll - step).max(0.0);
+                                self.sidebar_scroll =
+                                    (self.sidebar_scroll - step).clamp(0.0, self.sidebar_max_scroll);
+                                self.sidebar_motion.sample(-pos.y, scale, now);
                             } else {
-                                self.scroll_y = (self.scroll_y - step).max(0.0);
+                                self.scroll_y =
+                                    (self.scroll_y - step).clamp(0.0, self.body_max_scroll);
+                                self.body_scroll.sample(-pos.y, scale, now);
                                 if step > 0.0 {
                                     self.stick_to_bottom = false;
                                 }
@@ -2186,6 +2237,14 @@ impl ChadApp for VibenetApp {
                         ed.mouse_drag(&mut self.renderer.text, chain, pos);
                     }
                     ctx.request_redraw();
+                    return;
+                }
+                if self.selecting_messages {
+                    if let Some(pt) = self.renderer.nearest_text(self.cursor)
+                        && self.renderer.extend_selection(pt)
+                    {
+                        ctx.request_redraw();
+                    }
                     return;
                 }
                 let hit = hit_test(&self.hit_rects, self.cursor);
@@ -2216,6 +2275,12 @@ impl ChadApp for VibenetApp {
                     68.0 * scale,
                 );
                 let in_sidebar = layout.sidebar.width > 0.0 && contains(layout.sidebar, pos);
+                let now = now_secs();
+                if in_sidebar {
+                    self.sidebar_motion.begin_drag(-pos.y, now);
+                } else {
+                    self.body_scroll.begin_drag(-pos.y, now);
+                }
                 self.touch = Some(TouchDrag {
                     finger_id: finger_id.into_raw(),
                     start: pos,
@@ -2237,10 +2302,8 @@ impl ChadApp for VibenetApp {
                 let pos = Vec2::new(position.x as f32, position.y as f32);
                 self.cursor = pos;
                 let fid = finger_id.into_raw();
-                let was_scrolling = self
-                    .touch
-                    .take()
-                    .is_some_and(|t| t.finger_id == fid && t.scrolling);
+                let ended = self.touch.take().filter(|t| t.finger_id == fid);
+                let was_scrolling = ended.as_ref().is_some_and(|t| t.scrolling);
                 if !was_scrolling {
                     let hit = hit_test(&self.hit_rects, pos);
                     if let Some(activated) = self.controls.release(hit) {
@@ -2258,6 +2321,13 @@ impl ChadApp for VibenetApp {
                         ctx.request_redraw();
                     }
                 } else {
+                    let scale = ctx.scale_factor() as f32;
+                    let now = now_secs();
+                    if ended.is_some_and(|t| t.in_sidebar) {
+                        self.sidebar_motion.end_drag(now, scale);
+                    } else {
+                        self.body_scroll.end_drag(now, scale);
+                    }
                     self.controls.press(None);
                     ctx.request_redraw();
                 }
@@ -2279,6 +2349,8 @@ impl ChadApp for VibenetApp {
                 if let Some(ref h) = hit
                     && matches!(h, Hit::Composer | Hit::ModalField(_) | Hit::ForumPostField(_))
                 {
+                    self.renderer.clear_selection();
+                    self.selecting_messages = false;
                     self.focus = match h {
                         Hit::Composer => Focus::Composer,
                         Hit::ForumPostField(0) => {
@@ -2321,6 +2393,53 @@ impl ChadApp for VibenetApp {
                     ctx.request_redraw();
                     return;
                 }
+                let is_body_text = self.modal.is_none()
+                    && matches!(hit, None | Some(Hit::MessageBubble(_)));
+                if is_body_text {
+                    let scale = ctx.scale_factor() as f32;
+                    let show_rail = !cfg!(any(target_arch = "wasm32", target_os = "android"));
+                    let layout = Layout::compute(
+                        self.viewport_rect(ctx),
+                        scale,
+                        show_rail,
+                        self.sidebar_open,
+                        68.0 * scale,
+                    );
+                    if contains(layout.body, self.cursor)
+                        && let Some(pt) = self.renderer.nearest_text(self.cursor)
+                    {
+                        let now_ms = Utc::now().timestamp_millis();
+                        let dx = self.cursor.x - self.last_click_pos.x;
+                        let dy = self.cursor.y - self.last_click_pos.y;
+                        if now_ms - self.last_click_ms <= 420
+                            && (dx * dx + dy * dy).sqrt() <= 8.0 * scale
+                        {
+                            self.click_count = (self.click_count % 3) + 1;
+                        } else {
+                            self.click_count = 1;
+                        }
+                        self.last_click_ms = now_ms;
+                        self.last_click_pos = self.cursor;
+                        let clicks = self.click_count;
+                        let shift = self.modifiers.shift_key();
+                        if clicks == 2 {
+                            self.renderer.select_word_at(&pt);
+                        } else if clicks >= 3 {
+                            self.renderer.select_message(&pt.key);
+                        } else if shift && self.renderer.selection.is_some() {
+                            self.renderer.extend_selection(pt);
+                        } else {
+                            self.renderer.begin_selection(pt);
+                        }
+                        self.selecting_messages = true;
+                        self.focus = Focus::None;
+                        self.dragging_editor = None;
+                        self.controls.press(None);
+                        ctx.request_redraw();
+                        return;
+                    }
+                }
+                self.selecting_messages = false;
                 self.focus = Focus::None;
                 self.dragging_editor = None;
                 self.controls.press(hit);
@@ -2337,6 +2456,16 @@ impl ChadApp for VibenetApp {
                     ctx.request_redraw();
                     return;
                 }
+                if self.selecting_messages {
+                    self.selecting_messages = false;
+                    if !self.renderer.has_non_empty_selection()
+                        && let Some(url) = self.renderer.hit_any_markdown_link(self.cursor)
+                    {
+                        open_url(&url);
+                    }
+                    ctx.request_redraw();
+                    return;
+                }
                 let hit = hit_test(&self.hit_rects, self.cursor);
                 if let Some(activated) = self.controls.release(hit) {
                     self.activate_hit(activated, ctx);
@@ -2345,10 +2474,21 @@ impl ChadApp for VibenetApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x * 48.0, y * 48.0),
-                    MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
-                    _ => (0.0, 0.0),
+                let scale = ctx.scale_factor() as f32;
+                let (dx, dy, precise) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x * 64.0 * scale, y * 64.0 * scale, false),
+                    MouseScrollDelta::PixelDelta(p) => {
+                        let px = p.x as f32;
+                        let py = p.y as f32;
+                        // Browser mouse wheels emit discrete ~100px PixelDelta ticks; filter them with the 1-pole filter.
+                        let is_precise = if cfg!(target_arch = "wasm32") {
+                            py.abs() < 40.0 && px.abs() < 40.0
+                        } else {
+                            true
+                        };
+                        (px, py, is_precise)
+                    }
+                    _ => (0.0, 0.0, false),
                 };
                 if let Some(hit) = hit_test(&self.hit_rects, self.cursor)
                     && matches!(hit, Hit::Composer | Hit::ModalField(_) | Hit::ForumPostField(_))
@@ -2371,7 +2511,6 @@ impl ChadApp for VibenetApp {
                         return;
                     }
                 }
-                let scale = ctx.scale_factor() as f32;
                 let show_rail = !cfg!(any(target_arch = "wasm32", target_os = "android"));
                 let layout = Layout::compute(
                     self.viewport_rect(ctx),
@@ -2380,12 +2519,29 @@ impl ChadApp for VibenetApp {
                     self.sidebar_open,
                     68.0 * scale,
                 );
+                let now = now_secs();
                 if contains(layout.sidebar, self.cursor) {
-                    self.sidebar_scroll = (self.sidebar_scroll - dy).max(0.0);
+                    self.sidebar_scroll = self.sidebar_motion.scroll(
+                        self.sidebar_scroll,
+                        self.sidebar_max_scroll,
+                        -dy,
+                        precise,
+                        now,
+                    );
                 } else if contains(layout.body, self.cursor) {
-                    self.scroll_y = (self.scroll_y - dy).max(0.0);
                     if dy > 0.0 {
                         self.stick_to_bottom = false;
+                    }
+                    let prev = self.scroll_y;
+                    self.scroll_y = self.body_scroll.scroll(
+                        self.scroll_y,
+                        self.body_max_scroll,
+                        -dy,
+                        precise,
+                        now,
+                    );
+                    if self.scroll_y > prev && self.scroll_y >= self.body_max_scroll - 1.0 {
+                        self.stick_to_bottom = true;
                     }
                 }
                 ctx.request_redraw();
@@ -2414,6 +2570,9 @@ impl ChadApp for VibenetApp {
 
                 if event.logical_key == Key::Named(NamedKey::Escape) {
                     if self.dismiss_modal() {
+                        ctx.request_redraw();
+                    } else if self.renderer.has_non_empty_selection() {
+                        self.renderer.clear_selection();
                         ctx.request_redraw();
                     } else if self.forum_compose_open {
                         self.forum_compose_open = false;
@@ -2453,7 +2612,13 @@ impl ChadApp for VibenetApp {
                             let sel = ed.selected();
                             if !sel.is_empty() {
                                 copy_to_clipboard(sel);
+                                return;
                             }
+                        }
+                        if let Some(txt) = self.renderer.selected_text() {
+                            copy_to_clipboard(&txt);
+                            self.toast = Some("Copied selection".into());
+                            ctx.request_redraw();
                         }
                         return;
                     }
@@ -2592,6 +2757,7 @@ impl ChadApp for VibenetApp {
     fn frame(&mut self, ctx: &mut Ctx, view: &wgpu::TextureView) {
         self.process_net_events(ctx);
         self.hit_rects.clear();
+        self.renderer.clear_scenes();
         #[cfg(target_arch = "wasm32")]
         let app_focused = ctx.focused || self.web_ime_focused;
         #[cfg(not(target_arch = "wasm32"))]
@@ -3004,6 +3170,7 @@ impl ChadApp for VibenetApp {
             let total_h =
                 pad * 2.0 + compose_h + 14.0 * s + threads.len() as f32 * (card_h + gap);
             let max_scroll = (total_h - body.height).max(0.0);
+            self.body_max_scroll = max_scroll;
             self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
 
             let mut y = body.y + pad - self.scroll_y;
@@ -3207,6 +3374,8 @@ impl ChadApp for VibenetApp {
             }
         } else if let Some(stream_key) = self.active_stream_key() {
             let messages = self.messages.get(&stream_key).cloned().unwrap_or_default();
+            self.renderer
+                .order_messages(messages.iter().map(|m| m.id.clone()));
             let self_id = self
                 .self_member
                 .as_ref()
@@ -3295,6 +3464,7 @@ impl ChadApp for VibenetApp {
             }
 
             let max_scroll = (total_h - body.height).max(0.0);
+            self.body_max_scroll = max_scroll;
             if self.stick_to_bottom {
                 self.scroll_y = max_scroll;
             } else {
@@ -3314,6 +3484,7 @@ impl ChadApp for VibenetApp {
                     body,
                 );
             } else {
+                let mut hovered_toolbar: Option<(String, Rect, bool)> = None;
                 let mut y = body.y + bottom_anchor + pad_y - self.scroll_y;
                 for (msg, (bubble_w, bubble_h, grouped, is_self, is_bot, has_reply)) in
                     messages.iter().zip(layouts)
@@ -3581,55 +3752,68 @@ impl ChadApp for VibenetApp {
                             }
                         }
 
-                        // Hover action toolbar (crisp icon buttons like Discord)
-                        if hovered_msg.as_deref() == Some(msg.id.as_str()) {
-                            let mut actions: Vec<(Hit, Icon, bool)> = vec![
-                                (Hit::ReplyMessage(msg.id.clone()), Icon::Reply, false),
-                                (
-                                    Hit::ToggleReaction {
-                                        message_id: msg.id.clone(),
-                                        emoji: QUICK_REACTIONS[0].into(),
-                                    },
-                                    Icon::Smile,
-                                    false,
-                                ),
-                                (Hit::CopyMessage(msg.id.clone()), Icon::Copy, false),
-                            ];
-                            if is_self {
-                                actions.push((Hit::EditMessage(msg.id.clone()), Icon::Edit, false));
-                                actions.push((Hit::DeleteMessage(msg.id.clone()), Icon::Trash, true));
-                            }
-                            let btn_sz = 24.0 * s;
-                            let bar_h = 28.0 * s;
-                            let total_w = 6.0 * s + actions.len() as f32 * (btn_sz + 3.0 * s);
-                            let bar = Rect::new(
-                                rect.x + rect.width - total_w - 6.0 * s,
-                                (rect.y + 4.0 * s).max(body.y + 2.0),
-                                total_w,
-                                bar_h,
-                            );
-                            layer.rounded(bar, [7.0 * s; 4], color(0x10151e), body);
-                            let mut ax = bar.x + 4.0 * s;
-                            for (hit, icon, danger) in actions {
-                                let br = Rect::new(ax, bar.y + 2.0 * s, btn_sz, btn_sz);
-                                self.paint_icon_button(
-                                    &mut layer,
-                                    hit,
-                                    br,
-                                    icon,
-                                    14.0 * s,
-                                    true,
-                                    false,
-                                    danger,
-                                    false,
-                                    body,
-                                );
-                                ax += btn_sz + 3.0 * s;
-                            }
+                        if !self.selecting_messages
+                            && hovered_msg.as_deref() == Some(msg.id.as_str())
+                        {
+                            hovered_toolbar = Some((msg.id.clone(), rect, is_self));
                         }
                     }
 
                     y += bubble_h + gap;
+                }
+
+                // Floating hover action toolbar rendered in an overlay pass above message text.
+                if let Some((msg_id, rect, is_self)) = hovered_toolbar {
+                    layer.above();
+                    let mut actions: Vec<(Hit, Icon, bool)> = vec![
+                        (Hit::ReplyMessage(msg_id.clone()), Icon::Reply, false),
+                        (
+                            Hit::ToggleReaction {
+                                message_id: msg_id.clone(),
+                                emoji: QUICK_REACTIONS[0].into(),
+                            },
+                            Icon::Smile,
+                            false,
+                        ),
+                        (Hit::CopyMessage(msg_id.clone()), Icon::Copy, false),
+                    ];
+                    if is_self {
+                        actions.push((Hit::EditMessage(msg_id.clone()), Icon::Edit, false));
+                        actions.push((Hit::DeleteMessage(msg_id.clone()), Icon::Trash, true));
+                    }
+                    let btn_sz = 24.0 * s;
+                    let bar_h = 30.0 * s;
+                    let total_w = 5.0 * s + actions.len() as f32 * (btn_sz + 3.0 * s);
+                    let bar_x = (rect.x + rect.width - total_w - 4.0 * s)
+                        .clamp(body.x + 8.0 * s, (body.x + body.width - total_w - 8.0 * s).max(body.x + 8.0 * s));
+                    let bar_y = (rect.y - bar_h + 6.0 * s).max(body.y + 4.0 * s);
+                    let bar = Rect::new(bar_x, bar_y, total_w, bar_h);
+                    layer.rounded(bar, [8.0 * s; 4], color(0x2a384d), body);
+                    layer.rounded(
+                        Rect::new(bar.x + 1.0, bar.y + 1.0, bar.width - 2.0, bar.height - 2.0),
+                        [7.0 * s; 4],
+                        color(0x111722),
+                        body,
+                    );
+                    self.hit_rects
+                        .push((Hit::MessageBubble(msg_id), intersect(bar, body)));
+                    let mut ax = bar.x + 4.0 * s;
+                    for (hit, icon, danger) in actions {
+                        let br = Rect::new(ax, bar.y + 3.0 * s, btn_sz, btn_sz);
+                        self.paint_icon_button(
+                            &mut layer,
+                            hit,
+                            br,
+                            icon,
+                            14.0 * s,
+                            true,
+                            false,
+                            danger,
+                            false,
+                            body,
+                        );
+                        ax += btn_sz + 3.0 * s;
+                    }
                 }
 
                 // Subtle vertical scrollbar thumb
@@ -4134,6 +4318,9 @@ impl ChadApp for VibenetApp {
                 }
                 y += 24.0 * s;
             }
+            let content_h = (y + self.sidebar_scroll - list_clip.y) + 12.0 * s;
+            self.sidebar_max_scroll = (content_h - list_clip.height).max(0.0);
+            self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, self.sidebar_max_scroll);
 
             // Voice Connected Dock (icon buttons!) + Discord-style bottom-left User Dock
             let footer_top = sb.y + sb.height - footer_h;
@@ -5144,6 +5331,10 @@ fn editor_for_hit_in<'a>(
         },
         _ => None,
     }
+}
+
+fn now_secs() -> f64 {
+    Utc::now().timestamp_millis() as f64 / 1000.0
 }
 
 fn client_device_label() -> &'static str {

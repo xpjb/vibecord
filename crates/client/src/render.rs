@@ -131,6 +131,7 @@ pub struct FontPack {
     pub sans_bold: FontData,
     pub sans_italic: FontData,
     pub mono: FontData,
+    pub emoji: Option<FontData>,
 }
 
 impl FontPack {
@@ -173,12 +174,33 @@ impl FontPack {
             .or_else(|| sanscale::read_font_file("/system/fonts/DroidSansMono.ttf").ok())
             .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSansMono.ttf").ok())
             .unwrap_or_else(|| sans.clone());
+        let emoji = {
+            #[cfg(windows)]
+            {
+                let root = std::path::PathBuf::from(
+                    std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()),
+                )
+                .join("Fonts");
+                sanscale::read_font_file(root.join("seguiemj.ttf")).ok()
+            }
+            #[cfg(target_os = "android")]
+            {
+                sanscale::read_font_file("/system/fonts/NotoColorEmoji.ttf").ok()
+            }
+            #[cfg(not(any(windows, target_os = "android")))]
+            {
+                sanscale::read_font_file("/usr/share/fonts/noto/NotoColorEmoji.ttf")
+                    .or_else(|_| sanscale::read_font_file("assets/fonts/emoji.ttf"))
+                    .ok()
+            }
+        };
 
         Ok(Self {
             sans,
             sans_bold,
             sans_italic,
             mono,
+            emoji,
         })
     }
 }
@@ -198,11 +220,23 @@ struct CachedYuvStream {
     size: (u32, u32),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TextPoint {
+    pub key: String,
+    pub byte: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Selection {
+    pub anchor: TextPoint,
+    pub focus: TextPoint,
+}
+
 struct CachedMarkdown {
     source_hash: u64,
+    source: String,
     doc: Document,
     preview: Preview,
-    last_scene: Option<Scene>,
 }
 
 pub struct Renderer {
@@ -226,6 +260,9 @@ pub struct Renderer {
     h264_decoders: HashMap<String, openh264::decoder::Decoder>,
     icon_cache: HashMap<(Icon, u32, u32), wgpu::BindGroup>,
     markdown: HashMap<String, CachedMarkdown>,
+    scenes: HashMap<String, (Scene, Rect)>,
+    message_order: Vec<String>,
+    pub selection: Option<Selection>,
     next_namespace: u32,
 }
 
@@ -257,17 +294,20 @@ impl Renderer {
         let h_mono = text
             .map_font(fonts.mono, 0)
             .map_err(|e| format!("map mono font: {e:?}"))?;
+        let h_emoji = fonts
+            .emoji
+            .and_then(|data| text.map_font(data, 0).ok());
 
-        let ui_regular = text.register_chain(&[h_sans]).map_err(|e| format!("{e:?}"))?;
-        let ui_bold = text
-            .register_chain(&[h_bold, h_sans])
-            .map_err(|e| format!("{e:?}"))?;
-        let ui_italic = text
-            .register_chain(&[h_italic, h_sans])
-            .map_err(|e| format!("{e:?}"))?;
-        let mono = text
-            .register_chain(&[h_mono, h_sans])
-            .map_err(|e| format!("{e:?}"))?;
+        let chain_with_emoji = |text: &mut TextService, mut list: Vec<sanscale::FontHandle>| {
+            if let Some(em) = h_emoji {
+                list.push(em);
+            }
+            text.register_chain(&list).map_err(|e| format!("{e:?}"))
+        };
+        let ui_regular = chain_with_emoji(&mut text, vec![h_sans])?;
+        let ui_bold = chain_with_emoji(&mut text, vec![h_bold, h_sans])?;
+        let ui_italic = chain_with_emoji(&mut text, vec![h_italic, h_sans])?;
+        let mono = chain_with_emoji(&mut text, vec![h_mono, h_sans])?;
 
         let faces = Faces {
             prose: [ui_regular, ui_bold, ui_italic, ui_bold],
@@ -538,6 +578,9 @@ impl Renderer {
             h264_decoders: HashMap::new(),
             icon_cache: HashMap::new(),
             markdown: HashMap::new(),
+            scenes: HashMap::new(),
+            message_order: Vec::new(),
+            selection: None,
             next_namespace: 1,
         })
     }
@@ -1028,23 +1071,175 @@ impl Renderer {
                 key.to_owned(),
                 CachedMarkdown {
                     source_hash: hash,
+                    source: body.to_owned(),
                     doc: Document::new(body),
                     preview: Preview::new(ns),
-                    last_scene: None,
                 },
             );
         }
         let entry = self.markdown.get_mut(key).unwrap();
         if entry.source_hash != hash {
             entry.preview.release(&mut self.text);
+            entry.source = body.to_owned();
             entry.doc = Document::new(body);
             entry.source_hash = hash;
-            entry.last_scene = None;
         }
         entry
             .preview
             .sync(&entry.doc, &mut self.text, self.faces, theme, width, size);
         entry.preview.height.max(size * 1.25)
+    }
+
+    pub fn clear_scenes(&mut self) {
+        self.scenes.clear();
+        self.message_order.clear();
+    }
+
+    pub fn order_messages(&mut self, keys: impl Iterator<Item = String>) {
+        self.message_order = keys.collect();
+        if self.selection.as_ref().is_some_and(|s| {
+            !self.message_order.contains(&s.anchor.key)
+                || !self.message_order.contains(&s.focus.key)
+        }) {
+            self.selection = None;
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    pub fn has_non_empty_selection(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|s| s.anchor != s.focus)
+    }
+
+    pub fn begin_selection(&mut self, point: TextPoint) {
+        self.selection = Some(Selection {
+            anchor: point.clone(),
+            focus: point,
+        });
+    }
+
+    pub fn extend_selection(&mut self, point: TextPoint) -> bool {
+        if let Some(selection) = &mut self.selection
+            && selection.focus != point
+        {
+            selection.focus = point;
+            return true;
+        }
+        false
+    }
+
+    pub fn select_word_at(&mut self, point: &TextPoint) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let Some(entry) = self.markdown.get(&point.key) else {
+            return;
+        };
+        let byte = point.byte.min(entry.source.len());
+        let range = entry
+            .source
+            .split_word_bound_indices()
+            .find(|(at, word)| *at <= byte && byte < at + word.len())
+            .or_else(|| entry.source.split_word_bound_indices().next_back())
+            .map_or(byte..byte, |(at, word)| at..at + word.len());
+        self.selection = Some(Selection {
+            anchor: TextPoint {
+                key: point.key.clone(),
+                byte: range.start,
+            },
+            focus: TextPoint {
+                key: point.key.clone(),
+                byte: range.end,
+            },
+        });
+    }
+
+    pub fn select_message(&mut self, key: &str) {
+        let Some(entry) = self.markdown.get(key) else {
+            return;
+        };
+        self.selection = Some(Selection {
+            anchor: TextPoint {
+                key: key.to_owned(),
+                byte: 0,
+            },
+            focus: TextPoint {
+                key: key.to_owned(),
+                byte: entry.source.len(),
+            },
+        });
+    }
+
+    pub fn nearest_text(&self, point: Vec2) -> Option<TextPoint> {
+        let mut nearest: Option<(TextPoint, f32, f32)> = None;
+        for key in &self.message_order {
+            let Some((scene, _)) = self.scenes.get(key) else {
+                continue;
+            };
+            let Some(m) = self.markdown.get(key) else {
+                continue;
+            };
+            if let Some((byte, dy, dx)) = m.preview.nearest_source(scene, point, &self.text, &m.doc)
+                && nearest
+                    .as_ref()
+                    .is_none_or(|(_, y, x)| dy < *y || (dy == *y && dx < *x))
+            {
+                nearest = Some((
+                    TextPoint {
+                        key: key.clone(),
+                        byte,
+                    },
+                    dy,
+                    dx,
+                ));
+            }
+        }
+        nearest.map(|(pt, _, _)| pt)
+    }
+
+    fn selection_range(&self, key: &str) -> Option<std::ops::Range<usize>> {
+        let s = self.selection.as_ref()?;
+        let a = self.message_order.iter().position(|k| k == &s.anchor.key)?;
+        let b = self.message_order.iter().position(|k| k == &s.focus.key)?;
+        let i = self.message_order.iter().position(|k| k == key)?;
+        let (start, end) = if (a, s.anchor.byte) <= (b, s.focus.byte) {
+            (&s.anchor, &s.focus)
+        } else {
+            (&s.focus, &s.anchor)
+        };
+        if i < a.min(b) || i > a.max(b) {
+            return None;
+        }
+        let len = self.markdown.get(key)?.source.len();
+        let lo = if start.key == key {
+            start.byte.min(len)
+        } else {
+            0
+        };
+        let hi = if end.key == key {
+            end.byte.min(len)
+        } else {
+            len
+        };
+        (lo < hi).then_some(lo..hi)
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        if !self.has_non_empty_selection() {
+            return None;
+        }
+        let parts: Vec<String> = self
+            .message_order
+            .iter()
+            .filter_map(|key| {
+                let range = self.selection_range(key)?;
+                let m = self.markdown.get(key)?;
+                Some(m.preview.copy_selection(&m.doc, range))
+            })
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     pub fn paint_markdown(
@@ -1059,6 +1254,7 @@ impl Renderer {
         clip: Rect,
     ) -> f32 {
         let height = self.markdown_height(key, body, width, size, alternate_theme);
+        let sel_range = self.selection_range(key);
         let entry = self.markdown.get_mut(key).unwrap();
         let viewport = Rect::new(at.x, at.y, width.max(32.0), height + 8.0);
         let scene = entry
@@ -1066,6 +1262,14 @@ impl Renderer {
             .scene(&mut self.text, &entry.doc, viewport, Vec2::default());
         for d in &scene.under {
             layer.rect(d.rect, d.color, clip);
+        }
+        if let Some(range) = sel_range {
+            for d in entry
+                .preview
+                .selection(&scene, &self.text, &entry.doc, range)
+            {
+                layer.rect(d.rect, d.color, clip);
+            }
         }
         for draw in &scene.draws {
             let mut d = *draw;
@@ -1078,14 +1282,29 @@ impl Renderer {
         for d in &scene.over {
             layer.rect(d.rect, d.color, clip);
         }
-        entry.last_scene = Some(scene);
+        self.scenes.insert(key.to_owned(), (scene, clip));
         height
     }
 
     pub fn hit_markdown_link(&self, key: &str, point: Vec2) -> Option<String> {
         let entry = self.markdown.get(key)?;
-        let scene = entry.last_scene.as_ref()?;
+        let (scene, clip) = self.scenes.get(key)?;
+        if !contains(*clip, point) {
+            return None;
+        }
         entry.preview.hit_link(scene, point, &self.text)
+    }
+
+    pub fn hit_any_markdown_link(&self, point: Vec2) -> Option<String> {
+        for (key, (scene, clip)) in &self.scenes {
+            if contains(*clip, point)
+                && let Some(entry) = self.markdown.get(key)
+                && let Some(url) = entry.preview.hit_link(scene, point, &self.text)
+            {
+                return Some(url);
+            }
+        }
+        None
     }
 
     pub fn submit(&mut self, ctx: &Ctx, view: &wgpu::TextureView, clear: Color, layer: &Layer) {
@@ -1470,3 +1689,28 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return vec4<f32>(srgb_to_linear(srgb), 1.0);
 }
 "#;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twemoji_colr_maps_and_shapes_in_sanscale() {
+        let fonts = FontPack::load_native().expect("load native fonts");
+        let emoji_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/emoji.ttf");
+        let emoji = sanscale::read_font_file(&emoji_path).expect("read Twemoji COLR");
+        let mut text = TextService::new();
+        let h_sans = text.map_font(fonts.sans, 0).unwrap();
+        let h_emoji = text.map_font(emoji, 0).expect("map Twemoji COLR in sanscale");
+        let chain = text.register_chain(&[h_sans, h_emoji]).unwrap();
+        let style = Style {
+            chain,
+            wrap_em: None,
+            align: Align::Left,
+            line_spacing: 1.0,
+        };
+        let block = text.shape_transient("hi 😀🔥👍", &style).unwrap();
+        assert!(text.measure(block).width_em() > 3.0);
+    }
+}

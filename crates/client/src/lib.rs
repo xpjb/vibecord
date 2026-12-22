@@ -6,6 +6,7 @@ pub mod icons;
 pub mod net;
 pub mod platform;
 pub mod render;
+pub mod scroll;
 pub mod storage;
 pub mod ui;
 
@@ -32,7 +33,13 @@ pub fn run_native() -> Result<(), String> {
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn start_web(sans: Vec<u8>, bold: Vec<u8>, italic: Vec<u8>, mono: Vec<u8>) -> Result<(), String> {
+pub fn start_web(
+    sans: Vec<u8>,
+    bold: Vec<u8>,
+    italic: Vec<u8>,
+    mono: Vec<u8>,
+    emoji: Vec<u8>,
+) -> Result<(), String> {
     use sanscale::FontData;
     use std::sync::Arc;
 
@@ -41,6 +48,7 @@ pub fn start_web(sans: Vec<u8>, bold: Vec<u8>, italic: Vec<u8>, mono: Vec<u8>) -
         sans_bold: Arc::new(bold) as FontData,
         sans_italic: Arc::new(italic) as FontData,
         mono: Arc::new(mono) as FontData,
+        emoji: (!emoji.is_empty()).then(|| Arc::new(emoji) as FontData),
     };
     let mut fonts_opt = Some(fonts);
     let cfg = Config {

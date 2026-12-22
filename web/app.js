@@ -110,6 +110,7 @@ async function boot() {
       { id: "bold", url: "./fonts/sans-bold.ttf", mime: "font/ttf" },
       { id: "italic", url: "./fonts/sans-italic.ttf", mime: "font/ttf" },
       { id: "mono", url: "./fonts/mono.ttf", mime: "font/ttf" },
+      { id: "emoji", url: "./fonts/emoji.ttf", mime: "font/ttf" },
     ];
 
     let cache = null;
@@ -144,7 +145,7 @@ async function boot() {
       }
     };
 
-    const [wasm, sans, bold, italic, mono] = await Promise.all(
+    const [wasm, sans, bold, italic, mono, emoji] = await Promise.all(
       assets.map((a) => {
         const ver = manifest?.[a.id]?.hash || "";
         const keyUrl = new URL(ver ? `${a.url}?v=${ver}` : a.url, location.href).href;
@@ -184,7 +185,7 @@ async function boot() {
         if (canvas) canvas.focus({ preventScroll: true });
       }
     });
-    mod.start_web(sans, bold, italic, mono);
+    mod.start_web(sans, bold, italic, mono, emoji);
   } catch (err) {
     fail(err);
   }
