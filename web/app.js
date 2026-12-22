@@ -4,13 +4,21 @@ const barEl = document.getElementById("bar");
 const errorEl = document.getElementById("error");
 const retryEl = document.getElementById("retry");
 
+let failed = false;
+let ready = false;
+
 function fail(msg) {
+  if (failed) return;
+  failed = true;
   overlay.hidden = false;
   barEl.hidden = true;
   retryEl.hidden = false;
   statusEl.textContent = "Failed to start";
   errorEl.textContent = msg instanceof Error ? msg.message : String(msg ?? "");
 }
+
+window.addEventListener("error", (ev) => fail(ev.error ?? ev.message));
+window.addEventListener("unhandledrejection", (ev) => fail(ev.reason));
 
 function bindVisualViewport() {
   const sync = () => {
@@ -154,6 +162,8 @@ async function boot() {
     window.addEventListener(
       "chad-ready",
       () => {
+        if (failed) return;
+        ready = true;
         overlay.hidden = true;
       },
       { once: true }
