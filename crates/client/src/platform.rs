@@ -20,6 +20,145 @@ mod imp {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 
+    pub fn save_file(filename: &str, _mime: &str, bytes: &[u8]) -> Result<String, String> {
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(path) = rfd::FileDialog::new().set_file_name(filename).save_file() {
+                std::fs::write(&path, bytes).map_err(|e| format!("Save failed: {e}"))?;
+                return Ok(format!("Saved {}", path.display()));
+            }
+            return Ok(String::new());
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = (filename, bytes);
+            Err("Direct file save is not available on Android yet".into())
+        }
+    }
+
+    pub fn open_temp_file(id: &str, filename: &str, _mime: &str, bytes: &[u8]) -> Result<(), String> {
+        let dir = std::env::temp_dir().join("vibecord-media");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let clean: String = filename
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .take(80)
+            .collect();
+        let name = if clean.is_empty() {
+            format!("{id}.bin")
+        } else {
+            format!("{}_{}", &id[..id.len().min(8)], clean)
+        };
+        let path = dir.join(name);
+        if !path.exists() {
+            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        }
+        #[cfg(target_os = "windows")]
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path.to_string_lossy()])
+            .spawn();
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("open").arg(&path).spawn();
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+        let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+        Ok(())
+    }
+
+    pub fn extract_video_poster(
+        id: String,
+        filename: String,
+        _mime: String,
+        bytes: Vec<u8>,
+        on_ready: impl Fn(String, u32, u32, Vec<u8>, f32) + Send + 'static,
+    ) {
+        #[cfg(not(target_os = "android"))]
+        std::thread::spawn(move || {
+            let dir = std::env::temp_dir().join("vibecord-media");
+            if std::fs::create_dir_all(&dir).is_err() {
+                return;
+            }
+            let ext = filename
+                .rsplit('.')
+                .next()
+                .filter(|e| e.len() <= 6 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                .unwrap_or("mp4");
+            let path = dir.join(format!("poster_{id}.{ext}"));
+            if !path.exists() && std::fs::write(&path, &bytes).is_err() {
+                return;
+            }
+            let duration = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                ])
+                .arg(&path)
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|d| d.is_finite() && *d >= 0.0)
+                .unwrap_or(0.0);
+            let out = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-ss",
+                    "00:00:00.100",
+                    "-i",
+                ])
+                .arg(&path)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale='min(640,iw)':-2",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "png",
+                    "pipe:1",
+                ])
+                .output();
+            let png = match out {
+                Ok(o) if o.status.success() && !o.stdout.is_empty() => o.stdout,
+                _ => match std::process::Command::new("ffmpeg")
+                    .args(["-v", "error", "-i"])
+                    .arg(&path)
+                    .args([
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale='min(640,iw)':-2",
+                        "-f",
+                        "image2pipe",
+                        "-vcodec",
+                        "png",
+                        "pipe:1",
+                    ])
+                    .output()
+                {
+                    Ok(o) if o.status.success() && !o.stdout.is_empty() => o.stdout,
+                    _ => return,
+                },
+            };
+            if let Ok(img) = image::load_from_memory(&png) {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                if w > 0 && h > 0 {
+                    on_ready(id, w, h, rgba.into_raw(), duration);
+                }
+            }
+        });
+        #[cfg(target_os = "android")]
+        {
+            let _ = (id, filename, bytes, on_ready);
+        }
+    }
+
     pub fn read_clipboard_png() -> Option<Vec<u8>> {
         #[cfg(not(target_os = "android"))]
         {
@@ -557,6 +696,29 @@ mod imp {
         fn ime_blur();
         #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = requestPaste)]
         fn ime_request_paste();
+
+        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = configure)]
+        fn media_configure(on_nav: &js_sys::Function, on_close: &js_sys::Function);
+        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = saveFile)]
+        fn media_save_file(filename: &str, mime: &str, bytes: &[u8]);
+        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = openExternal)]
+        fn media_open_external(filename: &str, mime: &str, bytes: &[u8]);
+        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = decodeImage)]
+        fn media_decode_image(id: &str, mime: &str, bytes: &[u8], cb: &js_sys::Function);
+        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = extractVideoPoster)]
+        fn media_extract_video_poster(id: &str, mime: &str, bytes: &[u8], cb: &js_sys::Function);
+        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = openVideo)]
+        fn media_open_video(
+            id: &str,
+            filename: &str,
+            mime: &str,
+            bytes: &[u8],
+            meta: &str,
+            has_prev: bool,
+            has_next: bool,
+        );
+        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = closeVideo)]
+        fn media_close_video();
     }
 
     pub fn open_url(url: &str) {
@@ -566,6 +728,72 @@ mod imp {
         if let Some(w) = web_sys::window() {
             let _ = w.open_with_url_and_target(url, "_blank");
         }
+    }
+
+    pub fn save_file(filename: &str, mime: &str, bytes: &[u8]) -> Result<String, String> {
+        media_save_file(filename, mime, bytes);
+        Ok(format!("Downloading {filename}"))
+    }
+
+    pub fn open_temp_file(_id: &str, filename: &str, mime: &str, bytes: &[u8]) -> Result<(), String> {
+        media_open_external(filename, mime, bytes);
+        Ok(())
+    }
+
+    pub fn configure_web_media(
+        on_nav: impl Fn(i32) + 'static,
+        on_close: impl Fn() + 'static,
+    ) {
+        let nav_cb = Closure::wrap(Box::new(move |delta: i32| on_nav(delta)) as Box<dyn FnMut(i32)>);
+        let close_cb = Closure::wrap(Box::new(move || on_close()) as Box<dyn FnMut()>);
+        media_configure(nav_cb.as_ref().unchecked_ref(), close_cb.as_ref().unchecked_ref());
+        nav_cb.forget();
+        close_cb.forget();
+    }
+
+    pub fn decode_web_image(
+        id: String,
+        mime: String,
+        bytes: Vec<u8>,
+        on_ready: impl Fn(String, u32, u32, Vec<u8>) + 'static,
+    ) {
+        let cb = Closure::once(Box::new(move |aid: String, w: u32, h: u32, data: js_sys::Uint8Array| {
+            on_ready(aid, w, h, data.to_vec());
+        }) as Box<dyn FnOnce(String, u32, u32, js_sys::Uint8Array)>);
+        media_decode_image(&id, &mime, &bytes, cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    pub fn extract_video_poster(
+        id: String,
+        _filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+        on_ready: impl Fn(String, u32, u32, Vec<u8>, f32) + 'static,
+    ) {
+        let cb = Closure::once(Box::new(
+            move |aid: String, w: u32, h: u32, data: js_sys::Uint8Array, dur: f32| {
+                on_ready(aid, w, h, data.to_vec(), dur);
+            },
+        ) as Box<dyn FnOnce(String, u32, u32, js_sys::Uint8Array, f32)>);
+        media_extract_video_poster(&id, &mime, &bytes, cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    pub fn open_web_video_viewer(
+        id: &str,
+        filename: &str,
+        mime: &str,
+        bytes: &[u8],
+        meta: &str,
+        has_prev: bool,
+        has_next: bool,
+    ) {
+        media_open_video(id, filename, mime, bytes, meta, has_prev, has_next);
+    }
+
+    pub fn close_web_video_viewer() {
+        media_close_video();
     }
 
     pub fn read_clipboard_png() -> Option<Vec<u8>> {
@@ -736,8 +964,9 @@ mod imp {
     }
 }
 
-pub use imp::{VoiceBridge, open_url, read_clipboard_png};
+pub use imp::{VoiceBridge, extract_video_poster, open_temp_file, open_url, read_clipboard_png, save_file};
 #[cfg(target_arch = "wasm32")]
 pub use imp::{
-    blur_web_ime, configure_web_ime, focus_web_ime, pick_web_file, request_web_paste, sync_web_ime,
+    blur_web_ime, close_web_video_viewer, configure_web_ime, configure_web_media, decode_web_image,
+    focus_web_ime, open_web_video_viewer, pick_web_file, request_web_paste, sync_web_ime,
 };

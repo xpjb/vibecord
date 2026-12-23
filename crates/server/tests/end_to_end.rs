@@ -492,7 +492,25 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     assert_eq!(&replayed[4 + id_len3..], fake_idr.as_slice());
     let _ = recv_frame(&mut stream_b).await;
 
-    // 6. Forum thread creation by user + reply by bot.
+    // 6. Forum thread creation with thumbnail + reply + per-user thread pin + message pin.
+    let thumb_att: UploadAttachmentResponse = http
+        .post(format!("{pub_url}/api/attachments"))
+        .bearer_auth(&alice.access_token)
+        .multipart(
+            reqwest::multipart::Form::new().part(
+                "file",
+                reqwest::multipart::Part::bytes(b"fake-thumb-png".to_vec())
+                    .file_name("thumb.png")
+                    .mime_str("image/png")
+                    .unwrap(),
+            ),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     sink_a
         .send(WsMessage::Text(
             serde_json::to_string(&ClientFrame::CreateThread {
@@ -500,6 +518,7 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
                 title: "Stage 2 WebRTC".into(),
                 body: "Let us plan P2P voice.".into(),
                 attachment_ids: vec![],
+                thumbnail_attachment_id: Some(thumb_att.attachment.id.clone()),
                 client_nonce: None,
             })
             .unwrap()
@@ -508,19 +527,97 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .await
         .unwrap();
 
-    let thread_id = match recv_frame(&mut stream_b).await {
+    let (thread_id, first_msg_id) = match recv_frame(&mut stream_b).await {
         ServerFrame::ThreadCreated {
             thread,
             first_message,
             ..
         } => {
             assert_eq!(thread.title, "Stage 2 WebRTC");
+            assert_eq!(
+                thread.thumbnail_attachment_id.as_deref(),
+                Some(thumb_att.attachment.id.as_str())
+            );
+            assert!(thread.excerpt.contains("plan P2P voice"));
             assert_eq!(first_message.seq, 1);
-            thread.id
+            (thread.id, first_message.id)
         }
         other => panic!("expected ThreadCreated, got {other:?}"),
     };
     let _ = recv_frame(&mut stream_a).await;
+
+    // Per-user thread pin sends PinnedThreadsUpdated to Alice only.
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::SetThreadPinned {
+                thread_id: thread_id.clone(),
+                pinned: true,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_a).await {
+        ServerFrame::PinnedThreadsUpdated { thread_ids } => {
+            assert_eq!(thread_ids, vec![thread_id.clone()]);
+        }
+        other => panic!("expected PinnedThreadsUpdated, got {other:?}"),
+    }
+
+    // Message pin toggles pinned=true and broadcasts MessageUpdated.
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::TogglePinMessage {
+                message_id: first_msg_id.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_b).await {
+        ServerFrame::MessageUpdated { message } => {
+            assert_eq!(message.id, first_msg_id);
+            assert!(message.pinned);
+        }
+        other => panic!("expected MessageUpdated for pin, got {other:?}"),
+    }
+    let _ = recv_frame(&mut stream_a).await;
+
+    // Avatar update broadcasts MemberUpdated with avatar_attachment_id.
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::UpdateAvatar {
+                attachment_id: Some(thumb_att.attachment.id.clone()),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_b).await {
+        ServerFrame::MemberUpdated { member } => {
+            assert_eq!(member.id, alice.member.id);
+            assert_eq!(
+                member.avatar_attachment_id.as_deref(),
+                Some(thumb_att.attachment.id.as_str())
+            );
+        }
+        other => panic!("expected MemberUpdated for avatar, got {other:?}"),
+    }
+    let _ = recv_frame(&mut stream_a).await;
+
+    // Range request on attachment returns 206 Partial Content.
+    let range_resp = http
+        .get(format!("{pub_url}/api/attachments/{}", thumb_att.attachment.id))
+        .bearer_auth(&alice.access_token)
+        .header(reqwest::header::RANGE, "bytes=0-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(range_resp.bytes().await.unwrap().as_ref(), b"fake");
 
     sink_b
         .send(WsMessage::Text(

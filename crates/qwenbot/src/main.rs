@@ -1149,6 +1149,7 @@ mod tests {
                 handle: "alice".into(),
                 kind: MemberKind::User,
                 created_at: 0,
+                avatar_attachment_id: None,
             },
         );
         members.insert(
@@ -1158,6 +1159,7 @@ mod tests {
                 handle: "other_bot".into(),
                 kind: MemberKind::Bot,
                 created_at: 0,
+                avatar_attachment_id: None,
             },
         );
 
@@ -1173,6 +1175,7 @@ mod tests {
             reactions: vec![],
             created_at: 0,
             edited_at: None,
+            pinned: false,
         };
 
         assert!(should_trigger(&mk("u1", "hey qwen what's up"), &members, "b1", "qwenbot", None, &re));

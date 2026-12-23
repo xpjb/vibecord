@@ -66,6 +66,9 @@ struct QuadVertex {
 struct ImageVertex {
     position: [f32; 2],
     uv: [f32; 2],
+    local: [f32; 2],
+    half_size: [f32; 2],
+    corners: [f32; 4],
 }
 
 struct Shape {
@@ -75,12 +78,21 @@ struct Shape {
     corners: [f32; 4],
 }
 
+pub struct ImageDraw {
+    pub id: String,
+    pub rect: Rect,
+    pub clip: Rect,
+    pub uv: [f32; 4],
+    pub corners: [f32; 4],
+    pub rot_turns: u8,
+}
+
 #[derive(Default)]
 pub struct Layer {
     rects: Vec<Shape>,
     boundaries: Vec<(usize, usize, usize, usize)>,
     pub draws: Vec<Draw>,
-    pub images: Vec<(String, Rect, Rect)>,
+    pub images: Vec<ImageDraw>,
     pub icons: Vec<(Icon, u32, Rect, Rect)>,
 }
 
@@ -114,8 +126,60 @@ impl Layer {
     }
 
     pub fn image(&mut self, id: String, rect: Rect, clip: Rect) {
-        if intersect(rect, clip).width > 0.0 && intersect(rect, clip).height > 0.0 {
-            self.images.push((id, rect, clip));
+        self.image_sub(id, rect, [0.0, 0.0, 1.0, 1.0], [0.0; 4], 0, clip);
+    }
+
+    pub fn image_rounded(&mut self, id: String, rect: Rect, corners: [f32; 4], clip: Rect) {
+        self.image_sub(id, rect, [0.0, 0.0, 1.0, 1.0], corners, 0, clip);
+    }
+
+    pub fn image_cover(
+        &mut self,
+        id: String,
+        rect: Rect,
+        img_size: (u32, u32),
+        corners: [f32; 4],
+        clip: Rect,
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 || img_size.0 == 0 || img_size.1 == 0 {
+            return;
+        }
+        let dst_aspect = rect.width / rect.height;
+        let src_aspect = img_size.0 as f32 / img_size.1 as f32;
+        let uv = if src_aspect > dst_aspect {
+            let frac = (dst_aspect / src_aspect).clamp(0.0, 1.0);
+            let pad = (1.0 - frac) * 0.5;
+            [pad, 0.0, 1.0 - pad, 1.0]
+        } else {
+            let frac = (src_aspect / dst_aspect).clamp(0.0, 1.0);
+            let pad = (1.0 - frac) * 0.5;
+            [0.0, pad, 1.0, 1.0 - pad]
+        };
+        self.image_sub(id, rect, uv, corners, 0, clip);
+    }
+
+    pub fn image_sub(
+        &mut self,
+        id: String,
+        rect: Rect,
+        uv: [f32; 4],
+        corners: [f32; 4],
+        rot_turns: u8,
+        clip: Rect,
+    ) {
+        if rect.width > 0.0
+            && rect.height > 0.0
+            && intersect(rect, clip).width > 0.0
+            && intersect(rect, clip).height > 0.0
+        {
+            self.images.push(ImageDraw {
+                id,
+                rect,
+                clip,
+                uv,
+                corners,
+                rot_turns: rot_turns & 3,
+            });
         }
     }
 
@@ -221,6 +285,13 @@ struct CachedImage {
     pub size: (u32, u32),
 }
 
+struct AnimatedGif {
+    frames: Vec<(Vec<u8>, f64)>,
+    current: usize,
+    next_at: f64,
+    size: (u32, u32),
+}
+
 struct CachedMinimapImage {
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
@@ -272,6 +343,7 @@ pub struct Renderer {
     pub ui_bold: FontChainHandle,
     pub mono: FontChainHandle,
     images: HashMap<String, CachedImage>,
+    gifs: HashMap<String, AnimatedGif>,
     minimap: HashMap<String, CachedMinimapImage>,
     minimap_bytes: usize,
     minimap_clock: u64,
@@ -447,6 +519,21 @@ impl Renderer {
                 shader_location: 1,
                 format: wgpu::VertexFormat::Float32x2,
             },
+            wgpu::VertexAttribute {
+                offset: 16,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 24,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32x4,
+            },
         ];
         let image_pipeline = ctx
             .device
@@ -555,7 +642,7 @@ impl Renderer {
                         buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: std::mem::size_of::<ImageVertex>() as u64,
                             step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &image_attrs,
+                            attributes: &image_attrs[..2],
                         })],
                         compilation_options: Default::default(),
                     },
@@ -593,6 +680,7 @@ impl Renderer {
             ui_bold,
             mono,
             images: HashMap::new(),
+            gifs: HashMap::new(),
             minimap: HashMap::new(),
             minimap_bytes: 0,
             minimap_clock: 0,
@@ -609,16 +697,65 @@ impl Renderer {
         })
     }
 
-    pub fn upload_image(&mut self, ctx: &Ctx, id: String, encoded: &[u8]) {
+    pub fn upload_image(&mut self, ctx: &Ctx, id: String, encoded: &[u8]) -> bool {
         if self.images.contains_key(&id) {
-            return;
+            return true;
+        }
+        if encoded.len() >= 6 && (&encoded[..6] == b"GIF89a" || &encoded[..6] == b"GIF87a") {
+            use image::AnimationDecoder;
+            if let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(encoded)) {
+                let mut frames = Vec::new();
+                let mut total_bytes = 0usize;
+                let mut dims = (0u32, 0u32);
+                for frame_res in dec.into_frames() {
+                    let Ok(frame) = frame_res else { break };
+                    let (num, den) = frame.delay().numer_denom_ms();
+                    let delay_ms = if den == 0 { 100.0 } else { (num as f64 / den as f64).max(20.0) };
+                    let buf = frame.into_buffer();
+                    let (w, h) = buf.dimensions();
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    dims = (w, h);
+                    let raw = buf.into_raw();
+                    total_bytes += raw.len();
+                    frames.push((raw, delay_ms / 1000.0));
+                    if frames.len() >= 120 || total_bytes >= 24 * 1024 * 1024 {
+                        break;
+                    }
+                }
+                if !frames.is_empty() && dims.0 > 0 && dims.1 > 0 {
+                    self.upload_rgba(ctx, id.clone(), dims.0, dims.1, &frames[0].0);
+                    if frames.len() > 1 {
+                        let first_delay = frames[0].1;
+                        self.gifs.insert(
+                            id,
+                            AnimatedGif {
+                                frames,
+                                current: 0,
+                                next_at: first_delay,
+                                size: dims,
+                            },
+                        );
+                    }
+                    return true;
+                }
+            }
         }
         let Ok(img) = image::load_from_memory(encoded) else {
-            return;
+            return false;
         };
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
         if w == 0 || h == 0 {
+            return false;
+        }
+        self.upload_rgba(ctx, id, w, h, &rgba);
+        true
+    }
+
+    pub fn upload_rgba(&mut self, ctx: &Ctx, id: String, w: u32, h: u32, rgba: &[u8]) {
+        if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
             return;
         }
         let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -642,7 +779,7 @@ impl Renderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &rgba,
+            &rgba[..(w as usize) * (h as usize) * 4],
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(4 * w),
@@ -677,6 +814,52 @@ impl Renderer {
                 size: (w, h),
             },
         );
+    }
+
+    pub fn tick_animations(&mut self, ctx: &Ctx, dt: f32) -> bool {
+        if self.gifs.is_empty() {
+            return false;
+        }
+        let step = (dt as f64).clamp(0.0, 0.1);
+        let mut updated = false;
+        for (id, gif) in &mut self.gifs {
+            gif.next_at -= step;
+            if gif.next_at <= 0.0 {
+                gif.current = (gif.current + 1) % gif.frames.len();
+                let (ref pixels, delay) = gif.frames[gif.current];
+                gif.next_at = delay;
+                if let Some(cached) = self.images.get(id)
+                    && cached.size == gif.size
+                {
+                    let (w, h) = gif.size;
+                    ctx.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &cached.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        pixels,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(4 * w),
+                            rows_per_image: Some(h),
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    updated = true;
+                }
+            }
+        }
+        updated
+    }
+
+    pub fn has_animations(&self) -> bool {
+        !self.gifs.is_empty()
     }
 
     pub fn update_stream_frame(&mut self, ctx: &Ctx, device_id: &str, encoded: &[u8]) -> bool {
@@ -909,6 +1092,7 @@ impl Renderer {
 
     pub fn remove_image(&mut self, id: &str) {
         self.images.remove(id);
+        self.gifs.remove(id);
     }
 
     pub fn remove_stream(&mut self, device_id: &str) {
@@ -1767,15 +1951,23 @@ impl Renderer {
             text_batches.push(batch);
 
             let mut img_draws = Vec::new();
-            for (id, rect, clip) in &layer.images[prev.2..next.2] {
+            for img_draw in &layer.images[prev.2..next.2] {
+                let id = &img_draw.id;
                 #[cfg(not(target_arch = "wasm32"))]
                 let has_stream = self.yuv_streams.contains_key(id);
                 #[cfg(target_arch = "wasm32")]
                 let has_stream = false;
                 if self.images.contains_key(id) || self.minimap.contains_key(id) || has_stream {
-                    let clip = intersect(*clip, Rect::new(0.0, 0.0, sw_f, sh_f));
+                    let clip = intersect(img_draw.clip, Rect::new(0.0, 0.0, sw_f, sh_f));
                     if clip.width > 0.0 && clip.height > 0.0 {
-                        let iv = image_vertices(*rect, sw_f, sh_f);
+                        let iv = image_vertices(
+                            img_draw.rect,
+                            img_draw.uv,
+                            img_draw.corners,
+                            img_draw.rot_turns,
+                            sw_f,
+                            sh_f,
+                        );
                         let buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("vibenet-img-quad"),
                             contents: bytemuck::cast_slice(&iv),
@@ -1792,7 +1984,7 @@ impl Renderer {
                 let clip = intersect(clip, Rect::new(0.0, 0.0, sw_f, sh_f));
                 if clip.width > 0.0 && clip.height > 0.0 {
                     let px = (rect.width.max(rect.height).round() as u32).clamp(8, 128);
-                    let iv = image_vertices(rect, sw_f, sh_f);
+                    let iv = image_vertices(rect, [0.0, 0.0, 1.0, 1.0], [0.0; 4], 0, sw_f, sh_f);
                     let buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("vibenet-icon-quad"),
                         contents: bytemuck::cast_slice(&iv),
@@ -1936,15 +2128,39 @@ fn quad_vertices(
     [tl, tr, br, tl, br, bl]
 }
 
-fn image_vertices(r: Rect, sw: f32, sh: f32) -> [ImageVertex; 6] {
+fn image_vertices(
+    r: Rect,
+    uv: [f32; 4],
+    corners: [f32; 4],
+    rot_turns: u8,
+    sw: f32,
+    sh: f32,
+) -> [ImageVertex; 6] {
     let x0 = r.x / sw * 2.0 - 1.0;
     let x1 = (r.x + r.width) / sw * 2.0 - 1.0;
     let y0 = 1.0 - r.y / sh * 2.0;
     let y1 = 1.0 - (r.y + r.height) / sh * 2.0;
-    let tl = ImageVertex { position: [x0, y0], uv: [0.0, 0.0] };
-    let tr = ImageVertex { position: [x1, y0], uv: [1.0, 0.0] };
-    let br = ImageVertex { position: [x1, y1], uv: [1.0, 1.0] };
-    let bl = ImageVertex { position: [x0, y1], uv: [0.0, 1.0] };
+    let hw = r.width * 0.5;
+    let hh = r.height * 0.5;
+    let hs = [hw, hh];
+    let [u0, v0, u1, v1] = uv;
+    let uvs = match rot_turns & 3 {
+        0 => [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+        1 => [[u0, v1], [u0, v0], [u1, v0], [u1, v1]],
+        2 => [[u1, v1], [u0, v1], [u0, v0], [u1, v0]],
+        _ => [[u1, v0], [u1, v1], [u0, v1], [u0, v0]],
+    };
+    let v = |position, uv, local| ImageVertex {
+        position,
+        uv,
+        local,
+        half_size: hs,
+        corners,
+    };
+    let tl = v([x0, y0], uvs[0], [-hw, -hh]);
+    let tr = v([x1, y0], uvs[1], [hw, -hh]);
+    let br = v([x1, y1], uvs[2], [hw, hh]);
+    let bl = v([x0, y1], uvs[3], [-hw, hh]);
     [tl, tr, br, tl, br, bl]
 }
 
@@ -1996,14 +2212,30 @@ const IMAGE_SHADER: &str = r#"
 struct Out {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) local: vec2<f32>,
+    @location(2) half_size: vec2<f32>,
+    @location(3) corners: vec4<f32>,
 }
 @group(0) @binding(0) var image_tex: texture_2d<f32>;
 @group(0) @binding(1) var image_sampler: sampler;
-@vertex fn vs(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> Out {
-    return Out(vec4<f32>(pos, 0.0, 1.0), uv);
+@vertex fn vs(
+    @location(0) pos: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) local: vec2<f32>,
+    @location(3) half_size: vec2<f32>,
+    @location(4) corners: vec4<f32>,
+) -> Out {
+    return Out(vec4<f32>(pos, 0.0, 1.0), uv, local, half_size, corners);
 }
 @fragment fn fs(in: Out) -> @location(0) vec4<f32> {
-    return textureSample(image_tex, image_sampler, in.uv);
+    let col = textureSample(image_tex, image_sampler, in.uv);
+    let top = select(in.corners.x, in.corners.y, in.local.x > 0.0);
+    let bottom = select(in.corners.w, in.corners.z, in.local.x > 0.0);
+    let radius = select(top, bottom, in.local.y > 0.0);
+    let q = abs(in.local) - in.half_size + vec2<f32>(radius);
+    let dist = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    let cov = clamp(0.5 - dist / max(fwidth(dist), 1.0), 0.0, 1.0);
+    return vec4<f32>(col.rgb, col.a * select(1.0, cov, radius > 0.0));
 }
 "#;
 
@@ -2060,7 +2292,7 @@ mod tests {
             align: Align::Left,
             line_spacing: 1.0,
         };
-        let block = text.shape_transient("hi 😀🔥👍", &style).unwrap();
-        assert!(text.measure(block).width_em() > 3.0);
+        let block = text.shape_transient("hi 😀🔥👍🚨🌀", &style).unwrap();
+        assert!(text.measure(block).width_em() > 5.0);
     }
 }

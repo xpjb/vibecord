@@ -9,13 +9,47 @@ pub struct ServerProfile {
     pub handle: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn default_scale() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientStore {
     pub active: usize,
     pub profiles: Vec<ServerProfile>,
+    #[serde(default = "default_scale")]
+    pub ui_scale: f32,
+    #[serde(default = "default_scale")]
+    pub chat_text_scale: f32,
+}
+
+impl Default for ClientStore {
+    fn default() -> Self {
+        Self {
+            active: 0,
+            profiles: Vec::new(),
+            ui_scale: 1.0,
+            chat_text_scale: 1.0,
+        }
+    }
 }
 
 impl ClientStore {
+    pub fn clamped_ui_scale(&self) -> f32 {
+        if self.ui_scale.is_finite() {
+            self.ui_scale.clamp(0.65, 2.0)
+        } else {
+            1.0
+        }
+    }
+
+    pub fn clamped_chat_text_scale(&self) -> f32 {
+        if self.chat_text_scale.is_finite() {
+            self.chat_text_scale.clamp(0.65, 2.2)
+        } else {
+            1.0
+        }
+    }
     pub fn active_profile(&self) -> Option<&ServerProfile> {
         self.profiles.get(self.active)
     }

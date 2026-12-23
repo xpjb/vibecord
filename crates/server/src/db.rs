@@ -177,6 +177,28 @@ impl Store {
             "ALTER TABLE feedback ADD COLUMN attachment_ids_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE members ADD COLUMN avatar_attachment_id TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE threads ADD COLUMN thumbnail_attachment_id TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN pinned_at INTEGER",
+            [],
+        );
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS member_pinned_threads (
+                member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+                thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                pinned_at INTEGER NOT NULL,
+                PRIMARY KEY (member_id, thread_id)
+            );
+            ",
+        )?;
 
         let channel_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0))?;
@@ -350,14 +372,14 @@ impl Store {
         }
 
         let (member, created_member) = if let Some(member_id) = target_member_id {
-            let row: Option<(String, String, String, i64, Option<i64>)> = tx
+            let row: Option<(String, String, String, i64, Option<i64>, Option<String>)> = tx
                 .query_row(
-                    "SELECT id, handle, kind, created_at, revoked_at FROM members WHERE id = ?1",
+                    "SELECT id, handle, kind, created_at, revoked_at, avatar_attachment_id FROM members WHERE id = ?1",
                     params![member_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
                 .optional()?;
-            let (id, handle, mk, created_at, m_revoked) =
+            let (id, handle, mk, created_at, m_revoked, avatar_attachment_id) =
                 row.ok_or_else(|| StoreError::NotFound("member_not_found", "target member missing".into()))?;
             if m_revoked.is_some() {
                 return Err(StoreError::Forbidden("member_revoked", "member is revoked".into()));
@@ -368,6 +390,7 @@ impl Store {
                     handle,
                     kind: MemberKind::from_str(&mk).unwrap_or(MemberKind::User),
                     created_at,
+                    avatar_attachment_id,
                 },
                 false,
             )
@@ -397,6 +420,7 @@ impl Store {
                     handle: normalized,
                     kind,
                     created_at: now,
+                    avatar_attachment_id: None,
                 },
                 true,
             )
@@ -435,9 +459,9 @@ impl Store {
     pub fn authenticate_token(&self, token: &str) -> Result<(Member, String), StoreError> {
         let conn = self.conn.lock().unwrap();
         let token_hash = hash_secret(token.trim());
-        let row: Option<(String, String, String, String, i64, Option<i64>, Option<i64>)> = conn
+        let row: Option<(String, String, String, String, i64, Option<String>, Option<i64>, Option<i64>)> = conn
             .query_row(
-                "SELECT d.id, m.id, m.handle, m.kind, m.created_at, d.revoked_at, m.revoked_at
+                "SELECT d.id, m.id, m.handle, m.kind, m.created_at, m.avatar_attachment_id, d.revoked_at, m.revoked_at
                  FROM devices d JOIN members m ON m.id = d.member_id
                  WHERE d.token_hash = ?1",
                 params![token_hash],
@@ -450,12 +474,13 @@ impl Store {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
             .optional()?;
 
-        let (device_id, member_id, handle, kind_str, created_at, d_revoked, m_revoked) = row
+        let (device_id, member_id, handle, kind_str, created_at, avatar_attachment_id, d_revoked, m_revoked) = row
             .ok_or_else(|| StoreError::Unauthorized("invalid_token", "invalid bearer token".into()))?;
         if d_revoked.is_some() || m_revoked.is_some() {
             return Err(StoreError::Unauthorized("token_revoked", "access has been revoked".into()));
@@ -471,6 +496,7 @@ impl Store {
                 handle,
                 kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
                 created_at,
+                avatar_attachment_id,
             },
             device_id,
         ))
@@ -479,7 +505,7 @@ impl Store {
     pub fn list_active_members(&self) -> Result<Vec<Member>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, handle, kind, created_at FROM members WHERE revoked_at IS NULL ORDER BY handle ASC",
+            "SELECT id, handle, kind, created_at, avatar_attachment_id FROM members WHERE revoked_at IS NULL ORDER BY handle ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             let kind_str: String = r.get(2)?;
@@ -488,6 +514,7 @@ impl Store {
                 handle: r.get(1)?,
                 kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
                 created_at: r.get(3)?,
+                avatar_attachment_id: r.get(4)?,
             })
         })?;
         let mut out = Vec::new();
@@ -500,7 +527,7 @@ impl Store {
     pub fn list_members_admin(&self, online_ids: &[String]) -> Result<Vec<AdminMemberSummary>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut m_stmt = conn.prepare(
-            "SELECT id, handle, kind, created_at, revoked_at FROM members ORDER BY created_at ASC",
+            "SELECT id, handle, kind, created_at, avatar_attachment_id, revoked_at FROM members ORDER BY created_at ASC",
         )?;
         let member_rows = m_stmt.query_map([], |r| {
             let kind_str: String = r.get(2)?;
@@ -510,8 +537,9 @@ impl Store {
                     handle: r.get(1)?,
                     kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
                     created_at: r.get(3)?,
+                    avatar_attachment_id: r.get(4)?,
                 },
-                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
             ))
         })?;
 
@@ -583,7 +611,7 @@ impl Store {
             return Err(StoreError::NotFound("member_not_found", "member not found".into()));
         }
         let member: Member = tx.query_row(
-            "SELECT id, handle, kind, created_at FROM members WHERE id = ?1",
+            "SELECT id, handle, kind, created_at, avatar_attachment_id FROM members WHERE id = ?1",
             params![member_id],
             |r| {
                 let kind_str: String = r.get(2)?;
@@ -592,6 +620,69 @@ impl Store {
                     handle: r.get(1)?,
                     kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
                     created_at: r.get(3)?,
+                    avatar_attachment_id: r.get(4)?,
+                })
+            },
+        )?;
+        tx.commit()?;
+        Ok(member)
+    }
+
+    pub fn update_member_avatar(
+        &self,
+        member_id: &str,
+        attachment_id: Option<&str>,
+    ) -> Result<Member, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if let Some(att_id) = attachment_id {
+            let row: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT uploader_id, filename, mime FROM attachments WHERE id = ?1",
+                    params![att_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let (uploader_id, filename, mime) = row.ok_or_else(|| {
+                StoreError::BadRequest("invalid_attachment", "avatar attachment not found".into())
+            })?;
+            if uploader_id != member_id {
+                return Err(StoreError::Forbidden(
+                    "attachment_unavailable",
+                    "avatar must be uploaded by the member".into(),
+                ));
+            }
+            let att = Attachment {
+                id: att_id.to_owned(),
+                filename,
+                mime,
+                size: 0,
+            };
+            if !att.is_image() {
+                return Err(StoreError::BadRequest(
+                    "invalid_avatar",
+                    "avatar must be an image file".into(),
+                ));
+            }
+        }
+        let updated = tx.execute(
+            "UPDATE members SET avatar_attachment_id = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            params![attachment_id, member_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound("member_not_found", "member not found".into()));
+        }
+        let member: Member = tx.query_row(
+            "SELECT id, handle, kind, created_at, avatar_attachment_id FROM members WHERE id = ?1",
+            params![member_id],
+            |r| {
+                let kind_str: String = r.get(2)?;
+                Ok(Member {
+                    id: r.get(0)?,
+                    handle: r.get(1)?,
+                    kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
+                    created_at: r.get(3)?,
+                    avatar_attachment_id: r.get(4)?,
                 })
             },
         )?;
@@ -748,10 +839,12 @@ impl Store {
         }
 
         let mut stmt = conn.prepare(
-            "SELECT id, channel_id, title, author_id, created_at, last_message_at, message_count
-             FROM threads WHERE channel_id = ?1 ORDER BY last_message_at DESC",
+            "SELECT t.id, t.channel_id, t.title, t.author_id, t.created_at, t.last_message_at, t.message_count, t.thumbnail_attachment_id,
+                    COALESCE((SELECT body FROM messages m WHERE m.thread_id = t.id AND m.deleted_at IS NULL ORDER BY m.seq ASC LIMIT 1), '')
+             FROM threads t WHERE t.channel_id = ?1 ORDER BY t.last_message_at DESC",
         )?;
         let rows = stmt.query_map(params![channel_id], |r| {
+            let body: String = r.get(8)?;
             Ok(Thread {
                 id: r.get(0)?,
                 channel_id: r.get(1)?,
@@ -760,6 +853,8 @@ impl Store {
                 created_at: r.get(4)?,
                 last_message_at: r.get(5)?,
                 message_count: r.get(6)?,
+                thumbnail_attachment_id: r.get(7)?,
+                excerpt: make_excerpt(&body),
             })
         })?;
         let mut out = Vec::new();
@@ -769,6 +864,157 @@ impl Store {
         Ok(out)
     }
 
+    pub fn list_recent_threads(&self, limit: u32) -> Result<Vec<Thread>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let lim = i64::from(limit.clamp(1, 50));
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.channel_id, t.title, t.author_id, t.created_at, t.last_message_at, t.message_count, t.thumbnail_attachment_id,
+                    COALESCE((SELECT body FROM messages m WHERE m.thread_id = t.id AND m.deleted_at IS NULL ORDER BY m.seq ASC LIMIT 1), '')
+             FROM threads t ORDER BY t.last_message_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], |r| {
+            let body: String = r.get(8)?;
+            Ok(Thread {
+                id: r.get(0)?,
+                channel_id: r.get(1)?,
+                title: r.get(2)?,
+                author_id: r.get(3)?,
+                created_at: r.get(4)?,
+                last_message_at: r.get(5)?,
+                message_count: r.get(6)?,
+                thumbnail_attachment_id: r.get(7)?,
+                excerpt: make_excerpt(&body),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_pinned_thread_ids(&self, member_id: &str) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT thread_id FROM member_pinned_threads WHERE member_id = ?1 ORDER BY pinned_at DESC",
+        )?;
+        let rows = stmt.query_map(params![member_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_thread_pinned(
+        &self,
+        member_id: &str,
+        thread_id: &str,
+        pinned: bool,
+    ) -> Result<Vec<String>, StoreError> {
+        {
+            let conn = self.conn.lock().unwrap();
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM threads WHERE id = ?1",
+                    params![thread_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(StoreError::NotFound("thread_not_found", "thread not found".into()));
+            }
+            if pinned {
+                let now = Utc::now().timestamp();
+                conn.execute(
+                    "INSERT INTO member_pinned_threads (member_id, thread_id, pinned_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(member_id, thread_id) DO UPDATE SET pinned_at = excluded.pinned_at",
+                    params![member_id, thread_id, now],
+                )?;
+            } else {
+                conn.execute(
+                    "DELETE FROM member_pinned_threads WHERE member_id = ?1 AND thread_id = ?2",
+                    params![member_id, thread_id],
+                )?;
+            }
+        }
+        self.list_pinned_thread_ids(member_id)
+    }
+
+    pub fn update_thread_thumbnail(
+        &self,
+        thread_id: &str,
+        member_id: &str,
+        thumbnail_attachment_id: Option<&str>,
+    ) -> Result<Thread, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let row: Option<(String, String, String, i64, i64, i64)> = tx
+            .query_row(
+                "SELECT channel_id, title, author_id, created_at, last_message_at, message_count FROM threads WHERE id = ?1",
+                params![thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let (channel_id, title, author_id, created_at, last_message_at, message_count) =
+            row.ok_or_else(|| StoreError::NotFound("thread_not_found", "thread not found".into()))?;
+        if author_id != member_id {
+            return Err(StoreError::Forbidden(
+                "not_author",
+                "only the post author can update its thumbnail".into(),
+            ));
+        }
+        if let Some(att_id) = thumbnail_attachment_id {
+            let att_row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT filename, mime FROM attachments WHERE id = ?1",
+                    params![att_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (filename, mime) = att_row.ok_or_else(|| {
+                StoreError::BadRequest("invalid_attachment", "thumbnail attachment not found".into())
+            })?;
+            let att = Attachment {
+                id: att_id.to_owned(),
+                filename,
+                mime,
+                size: 0,
+            };
+            if !att.is_image() {
+                return Err(StoreError::BadRequest(
+                    "invalid_thumbnail",
+                    "thumbnail must be an image file".into(),
+                ));
+            }
+        }
+        tx.execute(
+            "UPDATE threads SET thumbnail_attachment_id = ?1 WHERE id = ?2",
+            params![thumbnail_attachment_id, thread_id],
+        )?;
+        let body: String = tx
+            .query_row(
+                "SELECT body FROM messages WHERE thread_id = ?1 AND deleted_at IS NULL ORDER BY seq ASC LIMIT 1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        tx.commit()?;
+        Ok(Thread {
+            id: thread_id.to_owned(),
+            channel_id,
+            title,
+            author_id,
+            created_at,
+            last_message_at,
+            message_count,
+            thumbnail_attachment_id: thumbnail_attachment_id.map(str::to_owned),
+            excerpt: make_excerpt(&body),
+        })
+    }
+
     pub fn create_thread(
         &self,
         channel_id: &str,
@@ -776,12 +1022,13 @@ impl Store {
         title: &str,
         body: &str,
         attachment_ids: &[String],
+        thumbnail_attachment_id: Option<&str>,
     ) -> Result<(Thread, Message), StoreError> {
         let title = title.trim();
         if title.is_empty() || title.len() > 140 {
             return Err(StoreError::BadRequest("invalid_title", "thread title must be 1 to 140 chars".into()));
         }
-        if body.trim().is_empty() && attachment_ids.is_empty() {
+        if body.trim().is_empty() && attachment_ids.is_empty() && thumbnail_attachment_id.is_none() {
             return Err(StoreError::BadRequest("empty_message", "opening post cannot be empty".into()));
         }
         if body.len() > 32 * 1024 {
@@ -806,14 +1053,48 @@ impl Store {
             Some(ChannelKind::Forum) => {}
         }
 
+        let validated_thumb = if let Some(tid) = thumbnail_attachment_id {
+            let row: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT uploader_id, filename, mime FROM attachments WHERE id = ?1",
+                    params![tid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let (owner, filename, mime) = row.ok_or_else(|| {
+                StoreError::BadRequest("invalid_attachment", "thumbnail attachment not found".into())
+            })?;
+            if owner != author_id {
+                return Err(StoreError::Forbidden(
+                    "attachment_unavailable",
+                    "thumbnail must be uploaded by the author".into(),
+                ));
+            }
+            let att = Attachment {
+                id: tid.to_owned(),
+                filename,
+                mime,
+                size: 0,
+            };
+            if !att.is_image() {
+                return Err(StoreError::BadRequest(
+                    "invalid_thumbnail",
+                    "thumbnail must be an image file".into(),
+                ));
+            }
+            Some(tid.to_owned())
+        } else {
+            None
+        };
+
         let now = Utc::now().timestamp();
         let thread_id = Uuid::new_v4().to_string();
         let msg_id = Uuid::new_v4().to_string();
 
         tx.execute(
-            "INSERT INTO threads (id, channel_id, title, author_id, created_at, last_message_at, message_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1)",
-            params![thread_id, channel_id, title, author_id, now],
+            "INSERT INTO threads (id, channel_id, title, author_id, created_at, last_message_at, message_count, thumbnail_attachment_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, ?6)",
+            params![thread_id, channel_id, title, author_id, now, validated_thumb],
         )?;
         tx.execute(
             "INSERT INTO messages (id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at)
@@ -821,6 +1102,15 @@ impl Store {
             params![msg_id, channel_id, thread_id, author_id, body, now],
         )?;
         let attachments = link_attachments(&tx, &msg_id, author_id, attachment_ids)?;
+        let final_thumb = validated_thumb.or_else(|| {
+            attachments.iter().find(|a| a.is_image()).map(|a| a.id.clone())
+        });
+        if final_thumb.is_some() && thumbnail_attachment_id.is_none() {
+            tx.execute(
+                "UPDATE threads SET thumbnail_attachment_id = ?1 WHERE id = ?2",
+                params![final_thumb, thread_id],
+            )?;
+        }
         tx.commit()?;
 
         let thread = Thread {
@@ -831,6 +1121,8 @@ impl Store {
             created_at: now,
             last_message_at: now,
             message_count: 1,
+            thumbnail_attachment_id: final_thumb,
+            excerpt: make_excerpt(body),
         };
         let message = Message {
             id: msg_id,
@@ -844,6 +1136,7 @@ impl Store {
             reactions: Vec::new(),
             created_at: now,
             edited_at: None,
+            pinned: false,
         };
         Ok((thread, message))
     }
@@ -868,17 +1161,18 @@ impl Store {
             String,
             i64,
             Option<i64>,
+            Option<i64>,
         )> = Vec::new();
         match (thread_id, before_seq) {
             (None, None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at
+                    "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at, pinned_at
                      FROM messages
                      WHERE channel_id = ?1 AND thread_id IS NULL AND deleted_at IS NULL
                      ORDER BY seq DESC LIMIT ?2",
                 )?;
                 let iter = stmt.query_map(params![channel_id, fetch_limit], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
                 })?;
                 for row in iter {
                     rows_raw.push(row?);
@@ -886,13 +1180,13 @@ impl Store {
             }
             (None, Some(before)) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at
+                    "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at, pinned_at
                      FROM messages
                      WHERE channel_id = ?1 AND thread_id IS NULL AND deleted_at IS NULL AND seq < ?2
                      ORDER BY seq DESC LIMIT ?3",
                 )?;
                 let iter = stmt.query_map(params![channel_id, before, fetch_limit], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
                 })?;
                 for row in iter {
                     rows_raw.push(row?);
@@ -900,13 +1194,13 @@ impl Store {
             }
             (Some(tid), None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at
+                    "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at, pinned_at
                      FROM messages
                      WHERE channel_id = ?1 AND thread_id = ?2 AND deleted_at IS NULL
                      ORDER BY seq DESC LIMIT ?3",
                 )?;
                 let iter = stmt.query_map(params![channel_id, tid, fetch_limit], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
                 })?;
                 for row in iter {
                     rows_raw.push(row?);
@@ -914,13 +1208,13 @@ impl Store {
             }
             (Some(tid), Some(before)) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at
+                    "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at, pinned_at
                      FROM messages
                      WHERE channel_id = ?1 AND thread_id = ?2 AND deleted_at IS NULL AND seq < ?3
                      ORDER BY seq DESC LIMIT ?4",
                 )?;
                 let iter = stmt.query_map(params![channel_id, tid, before, fetch_limit], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
                 })?;
                 for row in iter {
                     rows_raw.push(row?);
@@ -934,23 +1228,9 @@ impl Store {
         }
         rows_raw.reverse();
 
-        let mut att_stmt = conn.prepare(
-            "SELECT id, filename, mime, size FROM attachments WHERE message_id = ?1 ORDER BY created_at ASC",
-        )?;
         let mut messages = Vec::with_capacity(rows_raw.len());
-        for (id, ch_id, th_id, reply_to, seq, author_id, body, created_at, edited_at) in rows_raw {
-            let mut attachments = Vec::new();
-            let att_iter = att_stmt.query_map(params![id], |r| {
-                Ok(Attachment {
-                    id: r.get(0)?,
-                    filename: r.get(1)?,
-                    mime: r.get(2)?,
-                    size: r.get::<_, i64>(3)?.max(0) as u64,
-                })
-            })?;
-            for att in att_iter {
-                attachments.push(att?);
-            }
+        for (id, ch_id, th_id, reply_to, seq, author_id, body, created_at, edited_at, pinned_at) in rows_raw {
+            let attachments = load_message_attachments(&conn, &id)?;
             let reactions = load_reactions(&conn, &id)?;
             messages.push(Message {
                 id,
@@ -964,10 +1244,116 @@ impl Store {
                 reactions,
                 created_at,
                 edited_at,
+                pinned: pinned_at.is_some(),
             });
         }
 
         Ok((messages, has_more))
+    }
+
+    pub fn list_pinned_messages(
+        &self,
+        channel_id: &str,
+        thread_id: Option<&str>,
+    ) -> Result<Vec<Message>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut rows_raw: Vec<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            String,
+            String,
+            i64,
+            Option<i64>,
+        )> = Vec::new();
+        if let Some(tid) = thread_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at
+                 FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2 AND deleted_at IS NULL AND pinned_at IS NOT NULL
+                 ORDER BY pinned_at DESC LIMIT 50",
+            )?;
+            for row in stmt.query_map(params![channel_id, tid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+            })? {
+                rows_raw.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at
+                 FROM messages
+                 WHERE channel_id = ?1 AND thread_id IS NULL AND deleted_at IS NULL AND pinned_at IS NOT NULL
+                 ORDER BY pinned_at DESC LIMIT 50",
+            )?;
+            for row in stmt.query_map(params![channel_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+            })? {
+                rows_raw.push(row?);
+            }
+        }
+        let mut out = Vec::with_capacity(rows_raw.len());
+        for (id, ch_id, th_id, reply_to, seq, author_id, body, created_at, edited_at) in rows_raw {
+            let attachments = load_message_attachments(&conn, &id)?;
+            let reactions = load_reactions(&conn, &id)?;
+            out.push(Message {
+                id,
+                channel_id: ch_id,
+                thread_id: th_id,
+                reply_to,
+                seq,
+                author_id,
+                body,
+                attachments,
+                reactions,
+                created_at,
+                edited_at,
+                pinned: true,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn toggle_pin_message(&self, message_id: &str) -> Result<Message, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, Option<String>, Option<String>, i64, String, String, i64, Option<i64>, Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at, deleted_at, pinned_at
+                 FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+            )
+            .optional()?;
+        let (channel_id, thread_id, reply_to, seq, author_id, body, created_at, edited_at, deleted_at, pinned_at) =
+            row.ok_or_else(|| StoreError::NotFound("message_not_found", "message not found".into()))?;
+        if deleted_at.is_some() {
+            return Err(StoreError::NotFound("message_deleted", "message was deleted".into()));
+        }
+        let next_pinned = if pinned_at.is_some() {
+            conn.execute("UPDATE messages SET pinned_at = NULL WHERE id = ?1", params![message_id])?;
+            false
+        } else {
+            let now = Utc::now().timestamp();
+            conn.execute("UPDATE messages SET pinned_at = ?1 WHERE id = ?2", params![now, message_id])?;
+            true
+        };
+        let attachments = load_message_attachments(&conn, message_id)?;
+        let reactions = load_reactions(&conn, message_id)?;
+        Ok(Message {
+            id: message_id.to_owned(),
+            channel_id,
+            thread_id,
+            reply_to,
+            seq,
+            author_id,
+            body,
+            attachments,
+            reactions,
+            created_at,
+            edited_at,
+            pinned: next_pinned,
+        })
     }
 
     pub fn create_message(
@@ -1076,6 +1462,7 @@ impl Store {
             reactions: Vec::new(),
             created_at: now,
             edited_at: None,
+            pinned: false,
         })
     }
 
@@ -1092,14 +1479,14 @@ impl Store {
             return Err(StoreError::BadRequest("message_too_long", "message exceeds 32 KiB".into()));
         }
         let conn = self.conn.lock().unwrap();
-        let row: Option<(String, Option<String>, Option<String>, i64, String, i64, Option<i64>)> = conn
+        let row: Option<(String, Option<String>, Option<String>, i64, String, i64, Option<i64>, Option<i64>)> = conn
             .query_row(
-                "SELECT channel_id, thread_id, reply_to_id, seq, author_id, created_at, deleted_at FROM messages WHERE id = ?1",
+                "SELECT channel_id, thread_id, reply_to_id, seq, author_id, created_at, deleted_at, pinned_at FROM messages WHERE id = ?1",
                 params![message_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
             )
             .optional()?;
-        let (channel_id, thread_id, reply_to, seq, owner_id, created_at, deleted_at) =
+        let (channel_id, thread_id, reply_to, seq, owner_id, created_at, deleted_at, pinned_at) =
             row.ok_or_else(|| StoreError::NotFound("message_not_found", "message not found".into()))?;
         if deleted_at.is_some() {
             return Err(StoreError::NotFound("message_deleted", "message was deleted".into()));
@@ -1112,20 +1499,7 @@ impl Store {
             "UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3",
             params![body, now, message_id],
         )?;
-        let mut att_stmt = conn.prepare(
-            "SELECT id, filename, mime, size FROM attachments WHERE message_id = ?1 ORDER BY created_at ASC",
-        )?;
-        let mut attachments = Vec::new();
-        for att in att_stmt.query_map(params![message_id], |r| {
-            Ok(Attachment {
-                id: r.get(0)?,
-                filename: r.get(1)?,
-                mime: r.get(2)?,
-                size: r.get::<_, i64>(3)?.max(0) as u64,
-            })
-        })? {
-            attachments.push(att?);
-        }
+        let attachments = load_message_attachments(&conn, message_id)?;
         let reactions = load_reactions(&conn, message_id)?;
         Ok(Message {
             id: message_id.to_owned(),
@@ -1139,6 +1513,7 @@ impl Store {
             reactions,
             created_at,
             edited_at: Some(now),
+            pinned: pinned_at.is_some(),
         })
     }
 
@@ -1474,6 +1849,38 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+fn make_excerpt(body: &str) -> String {
+    let flat: String = body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = flat.chars();
+    let snippet: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        format!("{snippet}...")
+    } else {
+        snippet
+    }
+}
+
+fn load_message_attachments(conn: &Connection, message_id: &str) -> Result<Vec<Attachment>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, filename, mime, size FROM attachments WHERE message_id = ?1 ORDER BY created_at ASC",
+    )?;
+    let mut out = Vec::new();
+    for att in stmt.query_map(params![message_id], |r| {
+        Ok(Attachment {
+            id: r.get(0)?,
+            filename: r.get(1)?,
+            mime: r.get(2)?,
+            size: r.get::<_, i64>(3)?.max(0) as u64,
+        })
+    })? {
+        out.push(att?);
+    }
+    Ok(out)
 }
 
 fn load_reactions(conn: &Connection, message_id: &str) -> Result<Vec<ReactionGroup>, StoreError> {

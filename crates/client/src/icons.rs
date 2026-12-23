@@ -29,6 +29,16 @@ pub enum Icon {
     Close,
     Autoscroll,
     FileText,
+    Pin,
+    Search,
+    Play,
+    ZoomIn,
+    ZoomOut,
+    RotateCw,
+    ChevronLeft,
+    ChevronRight,
+    Image,
+    ExternalLink,
 }
 
 impl Icon {
@@ -364,6 +374,105 @@ impl Icon {
                 p.line_to(15.5, 14.8);
                 p.move_to(9.0, 18.0);
                 p.line_to(13.0, 18.0);
+                stroke_into(&mut pixmap, p, &paint, &thin_stroke, transform);
+            }
+            Self::Pin => {
+                p.move_to(15.0, 4.0);
+                p.line_to(20.0, 9.0);
+                p.line_to(16.0, 11.5);
+                p.line_to(14.5, 16.0);
+                p.line_to(8.0, 9.5);
+                p.line_to(12.5, 8.0);
+                p.close();
+                p.move_to(11.0, 13.0);
+                p.line_to(4.5, 19.5);
+                stroke_into(&mut pixmap, p, &paint, &thin_stroke, transform);
+            }
+            Self::Search => {
+                p.push_circle(10.5, 10.5, 6.2);
+                p.move_to(15.2, 15.2);
+                p.line_to(20.0, 20.0);
+                stroke_into(&mut pixmap, p, &paint, &stroke, transform);
+            }
+            Self::Play => {
+                p.move_to(7.5, 5.0);
+                p.line_to(19.5, 12.0);
+                p.line_to(7.5, 19.0);
+                p.close();
+                if let Some(path) = p.finish() {
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, transform, None);
+                }
+            }
+            Self::ZoomIn => {
+                p.push_circle(10.5, 10.5, 6.2);
+                p.move_to(15.2, 15.2);
+                p.line_to(20.0, 20.0);
+                p.move_to(10.5, 7.5);
+                p.line_to(10.5, 13.5);
+                p.move_to(7.5, 10.5);
+                p.line_to(13.5, 10.5);
+                stroke_into(&mut pixmap, p, &paint, &thin_stroke, transform);
+            }
+            Self::ZoomOut => {
+                p.push_circle(10.5, 10.5, 6.2);
+                p.move_to(15.2, 15.2);
+                p.line_to(20.0, 20.0);
+                p.move_to(7.5, 10.5);
+                p.line_to(13.5, 10.5);
+                stroke_into(&mut pixmap, p, &paint, &thin_stroke, transform);
+            }
+            Self::RotateCw => {
+                p.move_to(18.5, 12.0);
+                p.cubic_to(18.5, 15.8, 15.5, 18.8, 11.7, 18.8);
+                p.cubic_to(7.9, 18.8, 5.0, 15.8, 5.0, 12.0);
+                p.cubic_to(5.0, 8.2, 7.9, 5.2, 11.7, 5.2);
+                p.cubic_to(14.2, 5.2, 16.4, 6.4, 17.6, 8.4);
+                p.move_to(18.5, 4.5);
+                p.line_to(18.2, 8.8);
+                p.line_to(14.0, 8.2);
+                stroke_into(&mut pixmap, p, &paint, &thin_stroke, transform);
+            }
+            Self::ChevronLeft => {
+                p.move_to(14.5, 5.5);
+                p.line_to(8.0, 12.0);
+                p.line_to(14.5, 18.5);
+                stroke_into(&mut pixmap, p, &paint, &stroke, transform);
+            }
+            Self::ChevronRight => {
+                p.move_to(9.5, 5.5);
+                p.line_to(16.0, 12.0);
+                p.line_to(9.5, 18.5);
+                stroke_into(&mut pixmap, p, &paint, &stroke, transform);
+            }
+            Self::Image => {
+                p.move_to(4.0, 5.0);
+                p.line_to(20.0, 5.0);
+                p.line_to(20.0, 19.0);
+                p.line_to(4.0, 19.0);
+                p.close();
+                p.move_to(4.5, 16.0);
+                p.line_to(9.5, 11.5);
+                p.line_to(13.5, 15.0);
+                p.line_to(16.5, 12.5);
+                p.line_to(19.5, 16.0);
+                stroke_into(&mut pixmap, p, &paint, &thin_stroke, transform);
+                let mut sun = PathBuilder::new();
+                sun.push_circle(9.0, 9.0, 1.4);
+                if let Some(path) = sun.finish() {
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, transform, None);
+                }
+            }
+            Self::ExternalLink => {
+                p.move_to(14.0, 4.5);
+                p.line_to(19.5, 4.5);
+                p.line_to(19.5, 10.0);
+                p.move_to(19.5, 4.5);
+                p.line_to(11.0, 13.0);
+                p.move_to(10.5, 6.5);
+                p.line_to(5.0, 6.5);
+                p.line_to(5.0, 19.0);
+                p.line_to(17.5, 19.0);
+                p.line_to(17.5, 13.5);
                 stroke_into(&mut pixmap, p, &paint, &thin_stroke, transform);
             }
         }

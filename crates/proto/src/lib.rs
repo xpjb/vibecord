@@ -57,6 +57,8 @@ pub struct Member {
     pub handle: String,
     pub kind: MemberKind,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_attachment_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -78,6 +80,10 @@ pub struct Thread {
     pub created_at: i64,
     pub last_message_at: i64,
     pub message_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_attachment_id: Option<String>,
+    #[serde(default)]
+    pub excerpt: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -90,9 +96,47 @@ pub struct Attachment {
 
 impl Attachment {
     pub fn is_image(&self) -> bool {
-        matches!(
+        if matches!(
             self.mime.as_str(),
-            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+            "image/png"
+                | "image/jpeg"
+                | "image/webp"
+                | "image/gif"
+                | "image/avif"
+                | "image/bmp"
+        ) {
+            return true;
+        }
+        matches!(
+            self.filename
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp"
+        )
+    }
+
+    pub fn is_video(&self) -> bool {
+        if matches!(
+            self.mime.as_str(),
+            "video/mp4"
+                | "video/webm"
+                | "video/quicktime"
+                | "video/ogg"
+                | "video/x-matroska"
+        ) {
+            return true;
+        }
+        matches!(
+            self.filename
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str(),
+            "mp4" | "webm" | "mov" | "m4v" | "ogv" | "mkv"
         )
     }
 }
@@ -118,6 +162,8 @@ pub struct Message {
     pub reactions: Vec<ReactionGroup>,
     pub created_at: i64,
     pub edited_at: Option<i64>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -311,6 +357,8 @@ pub enum ClientFrame {
         #[serde(default)]
         attachment_ids: Vec<String>,
         #[serde(default)]
+        thumbnail_attachment_id: Option<String>,
+        #[serde(default)]
         client_nonce: Option<String>,
     },
     SendMessage {
@@ -358,6 +406,22 @@ pub enum ClientFrame {
     UpdateHandle {
         handle: String,
     },
+    UpdateAvatar {
+        #[serde(default)]
+        attachment_id: Option<String>,
+    },
+    TogglePinMessage {
+        message_id: String,
+    },
+    SetThreadPinned {
+        thread_id: String,
+        pinned: bool,
+    },
+    UpdateThreadThumbnail {
+        thread_id: String,
+        #[serde(default)]
+        thumbnail_attachment_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -375,6 +439,10 @@ pub enum ServerFrame {
         voice_participants: Vec<VoiceParticipant>,
         #[serde(default)]
         ice_servers: Vec<IceServer>,
+        #[serde(default)]
+        recent_threads: Vec<Thread>,
+        #[serde(default)]
+        pinned_thread_ids: Vec<String>,
     },
     History {
         channel_id: String,
@@ -382,6 +450,8 @@ pub enum ServerFrame {
         thread_id: Option<String>,
         messages: Vec<Message>,
         has_more: bool,
+        #[serde(default)]
+        pinned_messages: Vec<Message>,
     },
     Threads {
         channel_id: String,
@@ -392,6 +462,12 @@ pub enum ServerFrame {
         first_message: Message,
         #[serde(default)]
         client_nonce: Option<String>,
+    },
+    ThreadUpdated {
+        thread: Thread,
+    },
+    PinnedThreadsUpdated {
+        thread_ids: Vec<String>,
     },
     MessageCreated {
         message: Message,
@@ -500,6 +576,7 @@ mod tests {
                 title: "Welcome".into(),
                 body: "Hello **forum**".into(),
                 attachment_ids: vec!["att1".into()],
+                thumbnail_attachment_id: Some("att1".into()),
                 client_nonce: Some("n1".into()),
             },
             ClientFrame::SendMessage {

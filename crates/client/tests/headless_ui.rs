@@ -30,18 +30,21 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
         handle: "patrick".into(),
         kind: MemberKind::User,
         created_at: 1_700_000_000,
+        avatar_attachment_id: None,
     };
     let peer = Member {
         id: "m2".into(),
         handle: "alex".into(),
         kind: MemberKind::User,
         created_at: 1_700_000_000,
+        avatar_attachment_id: None,
     };
     let bot = Member {
         id: "m3".into(),
         handle: "qwenbot".into(),
         kind: MemberKind::Bot,
         created_at: 1_700_000_000,
+        avatar_attachment_id: None,
     };
     let channels = vec![
         Channel {
@@ -91,6 +94,7 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
             ],
             created_at: 1_700_000_010,
             edited_at: None,
+            pinned: true,
         },
         Message {
             id: "msg2".into(),
@@ -104,6 +108,7 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
             reactions: vec![],
             created_at: 1_700_000_020,
             edited_at: Some(1_700_000_025),
+            pinned: false,
         },
         Message {
             id: "msg3".into(),
@@ -120,6 +125,7 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
             }],
             created_at: 1_700_000_030,
             edited_at: None,
+            pinned: false,
         },
     ];
     let threads = vec![
@@ -131,6 +137,8 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
             created_at: 1_700_000_050,
             last_message_at: 1_700_000_060,
             message_count: 4,
+            thumbnail_attachment_id: None,
+            excerpt: "Let's test WebRTC voice and H.264 streaming.".into(),
         },
         Thread {
             id: "t2".into(),
@@ -140,6 +148,8 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
             created_at: 1_700_000_040,
             last_message_at: 1_700_000_055,
             message_count: 2,
+            thumbnail_attachment_id: None,
+            excerpt: "First-class bot integration over WebSocket.".into(),
         },
     ];
     let voice_participants = vec![

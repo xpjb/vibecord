@@ -92,6 +92,16 @@ impl Hub {
         sent
     }
 
+    pub fn send_to_member(&self, member_id: &str, frame: ServerFrame) {
+        let sessions = self.sessions.lock().unwrap();
+        let msg = Outbound::Frame(frame);
+        for session in sessions.values() {
+            if session.member_id == member_id {
+                let _ = session.tx.send(msg.clone());
+            }
+        }
+    }
+
     pub fn broadcast_except(&self, skip_session_id: u64, frame: ServerFrame) {
         let sessions = self.sessions.lock().unwrap();
         let msg = Outbound::Frame(frame);

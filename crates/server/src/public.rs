@@ -233,9 +233,48 @@ async fn download_attachment(
         }
     };
     let safe_name = stored.meta.filename.replace(['"', '\\', '\r', '\n'], "_");
+    let total_len = bytes.len();
+    if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+        && let Some(spec) = range_hdr.strip_prefix("bytes=")
+        && let Some((s_str, e_str)) = spec.split_once('-')
+        && total_len > 0
+    {
+        let start = if s_str.is_empty() {
+            let suffix = e_str.parse::<usize>().unwrap_or(0);
+            total_len.saturating_sub(suffix)
+        } else {
+            s_str.parse::<usize>().unwrap_or(total_len)
+        };
+        let end = if s_str.is_empty() || e_str.is_empty() {
+            total_len - 1
+        } else {
+            e_str.parse::<usize>().unwrap_or(total_len - 1).min(total_len - 1)
+        };
+        if start <= end && start < total_len {
+            let slice = bytes[start..=end].to_vec();
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, stored.meta.mime)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total_len}"),
+                )
+                .header(header::CONTENT_LENGTH, slice.len())
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("inline; filename=\"{safe_name}\""),
+                )
+                .header("X-Content-Type-Options", "nosniff")
+                .body(Body::from(slice))
+                .unwrap();
+        }
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, stored.meta.mime)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, total_len)
         .header(
             header::CONTENT_DISPOSITION,
             format!("inline; filename=\"{safe_name}\""),
@@ -288,6 +327,11 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
     let members = state.store.list_active_members().unwrap_or_default();
     let online_member_ids = state.hub.online_member_ids();
     let voice_participants = state.hub.voice_participants();
+    let recent_threads = state.store.list_recent_threads(20).unwrap_or_default();
+    let pinned_thread_ids = state
+        .store
+        .list_pinned_thread_ids(&member.id)
+        .unwrap_or_default();
 
     if send_ws_frame(
         &mut ws_tx,
@@ -300,6 +344,8 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
             online_member_ids,
             voice_participants,
             ice_servers: state.ice_servers.clone(),
+            recent_threads,
+            pinned_thread_ids,
         },
     )
     .await
@@ -378,6 +424,10 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                             limit.unwrap_or(50),
                         ) {
                             Ok((messages, has_more)) => {
+                                let pinned_messages = state
+                                    .store
+                                    .list_pinned_messages(&channel_id, thread_id.as_deref())
+                                    .unwrap_or_default();
                                 state.hub.send_to(
                                     session_id,
                                     ServerFrame::History {
@@ -385,6 +435,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                                         thread_id,
                                         messages,
                                         has_more,
+                                        pinned_messages,
                                     },
                                 );
                             }
@@ -420,6 +471,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                         title,
                         body,
                         attachment_ids,
+                        thumbnail_attachment_id,
                         client_nonce,
                     } => {
                         match state.store.create_thread(
@@ -428,6 +480,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                             &title,
                             &body,
                             &attachment_ids,
+                            thumbnail_attachment_id.as_deref(),
                         ) {
                             Ok((thread, first_message)) => {
                                 state.hub.broadcast(ServerFrame::ThreadCreated {
@@ -596,6 +649,76 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                                 state.hub.broadcast(ServerFrame::MemberUpdated {
                                     member: updated,
                                 });
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
+                    ClientFrame::UpdateAvatar { attachment_id } => {
+                        match state
+                            .store
+                            .update_member_avatar(&member.id, attachment_id.as_deref())
+                        {
+                            Ok(updated) => {
+                                state.hub.broadcast(ServerFrame::MemberUpdated {
+                                    member: updated,
+                                });
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
+                    ClientFrame::TogglePinMessage { message_id } => {
+                        match state.store.toggle_pin_message(&message_id) {
+                            Ok(message) => {
+                                state.hub.broadcast(ServerFrame::MessageUpdated { message });
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
+                    ClientFrame::SetThreadPinned { thread_id, pinned } => {
+                        match state
+                            .store
+                            .set_thread_pinned(&member.id, &thread_id, pinned)
+                        {
+                            Ok(thread_ids) => {
+                                state.hub.send_to_member(
+                                    &member.id,
+                                    ServerFrame::PinnedThreadsUpdated { thread_ids },
+                                );
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
+                    ClientFrame::UpdateThreadThumbnail {
+                        thread_id,
+                        thumbnail_attachment_id,
+                    } => {
+                        match state.store.update_thread_thumbnail(
+                            &thread_id,
+                            &member.id,
+                            thumbnail_attachment_id.as_deref(),
+                        ) {
+                            Ok(thread) => {
+                                state.hub.broadcast(ServerFrame::ThreadUpdated { thread });
                             }
                             Err(err) => {
                                 let (code, message) = error_code_msg(err);
