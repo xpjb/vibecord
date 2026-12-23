@@ -139,6 +139,10 @@ impl FontPack {
     pub fn load_native() -> Result<Self, String> {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        #[cfg(target_os = "android")]
+        if db.is_empty() {
+            db.load_fonts_dir("/system/fonts");
+        }
 
         let pick = |family: fontdb::Family<'_>, weight: fontdb::Weight, style: fontdb::Style| {
             let id = db.query(&fontdb::Query {
@@ -160,18 +164,24 @@ impl FontPack {
 
         let sans = pick(fontdb::Family::SansSerif, fontdb::Weight::NORMAL, fontdb::Style::Normal)
             .or_else(|| sanscale::read_font_file("/system/fonts/Roboto-Regular.ttf").ok())
+            .or_else(|| sanscale::read_font_file("/system/fonts/RobotoStatic-Regular.ttf").ok())
+            .or_else(|| sanscale::read_font_file("/system/fonts/NotoSans-Regular.ttf").ok())
+            .or_else(|| sanscale::read_font_file("/system/fonts/DroidSans.ttf").ok())
             .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSans.ttf").ok())
             .ok_or("no sans-serif font found on system")?;
         let sans_bold = pick(fontdb::Family::SansSerif, fontdb::Weight::BOLD, fontdb::Style::Normal)
             .or_else(|| sanscale::read_font_file("/system/fonts/Roboto-Bold.ttf").ok())
+            .or_else(|| sanscale::read_font_file("/system/fonts/RobotoStatic-Bold.ttf").ok())
             .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf").ok())
             .unwrap_or_else(|| sans.clone());
         let sans_italic = pick(fontdb::Family::SansSerif, fontdb::Weight::NORMAL, fontdb::Style::Italic)
             .or_else(|| sanscale::read_font_file("/system/fonts/Roboto-Italic.ttf").ok())
+            .or_else(|| sanscale::read_font_file("/system/fonts/RobotoStatic-Italic.ttf").ok())
             .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf").ok())
             .unwrap_or_else(|| sans.clone());
         let mono = pick(fontdb::Family::Monospace, fontdb::Weight::NORMAL, fontdb::Style::Normal)
             .or_else(|| sanscale::read_font_file("/system/fonts/DroidSansMono.ttf").ok())
+            .or_else(|| sanscale::read_font_file("/system/fonts/CutiveMono.ttf").ok())
             .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSansMono.ttf").ok())
             .unwrap_or_else(|| sans.clone());
         let emoji = {

@@ -115,10 +115,47 @@ mod imp {
 
     pub fn clear_web_invite_hash() {}
 
+    #[cfg(not(target_os = "android"))]
+    fn clipboard_handle() -> &'static std::sync::Mutex<Option<arboard::Clipboard>> {
+        static CLIP: std::sync::OnceLock<std::sync::Mutex<Option<arboard::Clipboard>>> =
+            std::sync::OnceLock::new();
+        CLIP.get_or_init(|| std::sync::Mutex::new(arboard::Clipboard::new().ok()))
+    }
+
     pub fn copy_to_clipboard(text: &str) {
         #[cfg(not(target_os = "android"))]
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            let _ = cb.set_text(text.to_owned());
+        if let Ok(mut guard) = clipboard_handle().lock() {
+            if guard.is_none() {
+                *guard = arboard::Clipboard::new().ok();
+            }
+            if let Some(cb) = guard.as_mut()
+                && cb.set_text(text.to_owned()).is_ok()
+            {
+                return;
+            }
+        }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+        {
+            use std::io::Write;
+            let try_cmd = |prog: &str, args: &[&str]| -> bool {
+                let Ok(mut child) = std::process::Command::new(prog)
+                    .args(args)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                else {
+                    return false;
+                };
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                child.wait().is_ok_and(|s| s.success())
+            };
+            if env::var_os("WAYLAND_DISPLAY").is_some() && try_cmd("wl-copy", &[]) {
+                return;
+            }
+            let _ = try_cmd("xclip", &["-selection", "clipboard"]);
         }
         #[cfg(target_os = "android")]
         let _ = text;
@@ -127,7 +164,35 @@ mod imp {
     pub fn read_from_clipboard() -> Option<String> {
         #[cfg(not(target_os = "android"))]
         {
-            arboard::Clipboard::new().ok()?.get_text().ok()
+            if let Ok(mut guard) = clipboard_handle().lock() {
+                if guard.is_none() {
+                    *guard = arboard::Clipboard::new().ok();
+                }
+                if let Some(cb) = guard.as_mut()
+                    && let Ok(text) = cb.get_text()
+                    && !text.is_empty()
+                {
+                    return Some(text);
+                }
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let try_read = |prog: &str, args: &[&str]| -> Option<String> {
+                    let out = std::process::Command::new(prog).args(args).output().ok()?;
+                    (out.status.success() && !out.stdout.is_empty())
+                        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+                };
+                if env::var_os("WAYLAND_DISPLAY").is_some()
+                    && let Some(s) = try_read("wl-paste", &["--no-newline", "--type", "text/plain"])
+                        .or_else(|| try_read("wl-paste", &["--no-newline"]))
+                {
+                    return Some(s);
+                }
+                if let Some(s) = try_read("xclip", &["-o", "-selection", "clipboard"]) {
+                    return Some(s);
+                }
+            }
+            None
         }
         #[cfg(target_os = "android")]
         {

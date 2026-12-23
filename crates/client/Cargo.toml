@@ -35,7 +35,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "mul
 openh264 = "0.9"
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
-arboard = "3"
+arboard = { version = "3", features = ["wayland-data-control"] }
 rfd = "0.15"
 
 [target.'cfg(windows)'.dependencies]

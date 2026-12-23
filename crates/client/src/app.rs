@@ -2303,6 +2303,7 @@ impl VibenetApp {
             Hit::AttachFile => self.pick_and_upload_file(),
             Hit::SendMessage => {
                 self.send_composer_message();
+                self.focus = Focus::Composer;
                 #[cfg(target_arch = "wasm32")]
                 self.sync_web_ime_from_active();
             }
@@ -2477,7 +2478,7 @@ impl VibenetApp {
         if let Some(ed) = self.active_input_mut() {
             let (a, f) = ed.utf16_offsets();
             let text = ed.value.clone();
-            crate::platform::sync_web_ime(&text, a, f);
+            crate::platform::sync_web_ime(&text, a, f, true);
         }
     }
 
@@ -2485,6 +2486,7 @@ impl VibenetApp {
         let is_text_hit = matches!(
             hit,
             Hit::Composer
+                | Hit::SendMessage
                 | Hit::ModalField(_)
                 | Hit::ForumPostField(_)
                 | Hit::ReplyMessage(_)
@@ -4176,35 +4178,43 @@ impl ChadApp for VibenetApp {
                         return;
                     }
                     if is_key("v", KeyCode::KeyV) {
-                        let can_attach = matches!(self.modal, Some(Modal::Feedback { .. }))
-                            || (self.modal.is_none() && self.active_stream_key().is_some());
-                        if can_attach {
-                            if let Some(png_bytes) = read_clipboard_png() {
-                                if let Some(profile) = self.store.active_profile().cloned() {
-                                    self.net.send(NetCommand::UploadAttachment {
-                                        server_url: profile.url,
-                                        token: profile.access_token,
-                                        filename: "paste.png".into(),
-                                        mime: "image/png".into(),
-                                        bytes: png_bytes,
-                                    });
-                                    self.toast = Some("Uploading pasted image...".into());
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            crate::platform::request_web_paste();
+                            return;
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let can_attach = matches!(self.modal, Some(Modal::Feedback { .. }))
+                                || (self.modal.is_none() && self.active_stream_key().is_some());
+                            if can_attach {
+                                if let Some(png_bytes) = read_clipboard_png() {
+                                    if let Some(profile) = self.store.active_profile().cloned() {
+                                        self.net.send(NetCommand::UploadAttachment {
+                                            server_url: profile.url,
+                                            token: profile.access_token,
+                                            filename: "paste.png".into(),
+                                            mime: "image/png".into(),
+                                            bytes: png_bytes,
+                                        });
+                                        self.toast = Some("Uploading pasted image...".into());
+                                        ctx.request_redraw();
+                                        return;
+                                    }
+                                }
+                            }
+                            if let Some(clip_text) = read_from_clipboard() {
+                                let in_composer =
+                                    self.modal.is_none() && self.focus == Focus::Composer;
+                                if let Some(ed) = self.active_input_mut() {
+                                    if ed.replace(&clip_text) && in_composer {
+                                        self.maybe_send_typing();
+                                    }
                                     ctx.request_redraw();
-                                    return;
                                 }
                             }
+                            return;
                         }
-                        if let Some(clip_text) = read_from_clipboard() {
-                            let in_composer =
-                                self.modal.is_none() && self.focus == Focus::Composer;
-                            if let Some(ed) = self.active_input_mut() {
-                                if ed.replace(&clip_text) && in_composer {
-                                    self.maybe_send_typing();
-                                }
-                                ctx.request_redraw();
-                            }
-                        }
-                        return;
                     }
                     let shortcut_key = if is_key("a", KeyCode::KeyA) {
                         Some("a")

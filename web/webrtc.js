@@ -521,6 +521,8 @@ class VibenetIme {
     this.lastText = "";
     this.lastAnchor = 0;
     this.lastFocus = 0;
+    this.lastEnterAt = 0;
+    this.lastPasteAt = 0;
     const hasFiles = (dt) => dt && dt.types && Array.from(dt.types).includes("Files");
     window.addEventListener("dragenter", (ev) => {
       if (!hasFiles(ev.dataTransfer)) return;
@@ -560,6 +562,7 @@ class VibenetIme {
             const file = item.getAsFile();
             if (file) {
               ev.preventDefault();
+              this.lastPasteAt = performance.now();
               file.arrayBuffer().then((buf) => {
                 this.onPasteImage(file.name || "paste.png", file.type, new Uint8Array(buf));
               });
@@ -571,10 +574,21 @@ class VibenetIme {
       const txt = dt.getData("text/plain");
       if (txt && this.onPasteText) {
         ev.preventDefault();
+        this.lastPasteAt = performance.now();
         this.onPasteText(txt);
       }
     });
     if (this.el) {
+      const triggerEnter = (shift) => {
+        const now = performance.now();
+        if (now - this.lastEnterAt < 120) return;
+        this.lastEnterAt = now;
+        this.composing = false;
+        this.compStart = -1;
+        this._emit(-1, -1);
+        if (this.onEnter) this.onEnter(!!shift);
+        this.el.focus({ preventScroll: true });
+      };
       this.el.addEventListener("compositionstart", () => {
         this.composing = true;
         this.compStart = this.el.selectionStart ?? 0;
@@ -591,18 +605,29 @@ class VibenetIme {
         this.compStart = -1;
         this._emit(-1, -1);
       });
+      this.el.addEventListener("beforeinput", (ev) => {
+        if (
+          ev.inputType === "insertLineBreak" ||
+          (ev.inputType === "insertText" && ev.data === "\n")
+        ) {
+          ev.preventDefault();
+          triggerEnter(false);
+        }
+      });
       this.el.addEventListener("input", (ev) => {
-        if (!this.composing && ev.inputType === "insertLineBreak" && this.onEnter) {
+        const isNewlineInput =
+          ev.inputType === "insertLineBreak" ||
+          (ev.inputType !== "insertFromPaste" && ev.data === "\n");
+        if (isNewlineInput && this.onEnter) {
           const val = this.el.value;
           const pos = this.el.selectionStart ?? val.length;
           if (pos > 0 && val[pos - 1] === "\n") {
             const cleaned = val.slice(0, pos - 1) + val.slice(pos);
             this.el.value = cleaned;
             this.el.setSelectionRange(pos - 1, pos - 1);
-            this._emit(-1, -1);
-            this.onEnter(false);
-            return;
           }
+          triggerEnter(false);
+          return;
         }
         if (this.composing) {
           const end = this.el.selectionEnd ?? this.el.value.length;
@@ -613,10 +638,10 @@ class VibenetIme {
         }
       });
       this.el.addEventListener("keydown", (ev) => {
-        if (this.composing) return;
-        if (ev.key === "Enter" && (!this.multiline || !ev.shiftKey)) {
+        const isEnter = ev.key === "Enter" || ev.keyCode === 13;
+        if (isEnter && (!this.multiline || !ev.shiftKey)) {
           ev.preventDefault();
-          if (this.onEnter) this.onEnter(!!ev.shiftKey);
+          triggerEnter(!!ev.shiftKey);
         }
       });
       document.addEventListener("selectionchange", () => {
@@ -657,12 +682,16 @@ class VibenetIme {
     this.composing = false;
     this.compStart = -1;
     this.el.enterKeyHint = multiline ? "send" : "done";
-    this.sync(text ?? "", anchorU16 ?? 0, focusU16 ?? 0);
+    this.sync(text ?? "", anchorU16 ?? 0, focusU16 ?? 0, true);
     this.el.focus({ preventScroll: true });
   }
 
-  sync(text, anchorU16, focusU16) {
-    if (!this.el || this.composing) return;
+  sync(text, anchorU16, focusU16, force) {
+    if (!this.el || (this.composing && !force)) return;
+    if (force) {
+      this.composing = false;
+      this.compStart = -1;
+    }
     const next = text ?? "";
     const len = next.length;
     const a = Math.max(0, Math.min(len, anchorU16 ?? len));
@@ -688,6 +717,48 @@ class VibenetIme {
     this.composing = false;
     this.compStart = -1;
     this.el.blur();
+  }
+
+  async requestPaste() {
+    if (performance.now() - this.lastPasteAt < 150) return;
+    if (!navigator.clipboard) return;
+    if (navigator.clipboard.read) {
+      try {
+        const items = await navigator.clipboard.read();
+        if (performance.now() - this.lastPasteAt < 150) return;
+        for (const item of items) {
+          const imgType = item.types.find((t) => t.startsWith("image/"));
+          if (imgType && this.onPasteImage) {
+            const blob = await item.getType(imgType);
+            const buf = await blob.arrayBuffer();
+            const ext = imgType.split("/")[1] || "png";
+            this.lastPasteAt = performance.now();
+            this.onPasteImage(`paste.${ext}`, imgType, new Uint8Array(buf));
+            return;
+          }
+        }
+        for (const item of items) {
+          if (item.types.includes("text/plain") && this.onPasteText) {
+            const blob = await item.getType("text/plain");
+            const txt = await blob.text();
+            if (txt) {
+              this.lastPasteAt = performance.now();
+              this.onPasteText(txt);
+              return;
+            }
+          }
+        }
+      } catch {}
+    }
+    if (navigator.clipboard.readText && this.onPasteText) {
+      try {
+        const txt = await navigator.clipboard.readText();
+        if (txt && performance.now() - this.lastPasteAt >= 150) {
+          this.lastPasteAt = performance.now();
+          this.onPasteText(txt);
+        }
+      } catch {}
+    }
   }
 }
 

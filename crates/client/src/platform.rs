@@ -23,18 +23,40 @@ mod imp {
     pub fn read_clipboard_png() -> Option<Vec<u8>> {
         #[cfg(not(target_os = "android"))]
         {
-            let mut cb = arboard::Clipboard::new().ok()?;
-            let img = cb.get_image().ok()?;
-            let buf = image::RgbaImage::from_raw(
-                img.width as u32,
-                img.height as u32,
-                img.bytes.into_owned(),
-            )?;
-            let mut png = Vec::new();
-            image::DynamicImage::ImageRgba8(buf)
-                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-                .ok()?;
-            Some(png)
+            if let Ok(mut cb) = arboard::Clipboard::new()
+                && let Ok(img) = cb.get_image()
+                && let Some(buf) = image::RgbaImage::from_raw(
+                    img.width as u32,
+                    img.height as u32,
+                    img.bytes.into_owned(),
+                )
+            {
+                let mut png = Vec::new();
+                if image::DynamicImage::ImageRgba8(buf)
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .is_ok()
+                {
+                    return Some(png);
+                }
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let try_img = |prog: &str, args: &[&str]| -> Option<Vec<u8>> {
+                    let out = std::process::Command::new(prog).args(args).output().ok()?;
+                    (out.status.success() && out.stdout.len() > 8).then_some(out.stdout)
+                };
+                if std::env::var_os("WAYLAND_DISPLAY").is_some()
+                    && let Some(bytes) = try_img("wl-paste", &["--type", "image/png"])
+                {
+                    return Some(bytes);
+                }
+                if let Some(bytes) =
+                    try_img("xclip", &["-o", "-selection", "clipboard", "-t", "image/png"])
+                {
+                    return Some(bytes);
+                }
+            }
+            None
         }
         #[cfg(target_os = "android")]
         {
@@ -530,9 +552,11 @@ mod imp {
         #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = focus)]
         fn ime_focus(multiline: bool, text: &str, anchor_u16: u32, focus_u16: u32);
         #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = sync)]
-        fn ime_sync(text: &str, anchor_u16: u32, focus_u16: u32);
+        fn ime_sync(text: &str, anchor_u16: u32, focus_u16: u32, force: bool);
         #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = blur)]
         fn ime_blur();
+        #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = requestPaste)]
+        fn ime_request_paste();
     }
 
     pub fn open_url(url: &str) {
@@ -610,12 +634,16 @@ mod imp {
         ime_focus(multiline, text, anchor_u16 as u32, focus_u16 as u32);
     }
 
-    pub fn sync_web_ime(text: &str, anchor_u16: usize, focus_u16: usize) {
-        ime_sync(text, anchor_u16 as u32, focus_u16 as u32);
+    pub fn sync_web_ime(text: &str, anchor_u16: usize, focus_u16: usize, force: bool) {
+        ime_sync(text, anchor_u16 as u32, focus_u16 as u32, force);
     }
 
     pub fn blur_web_ime() {
         ime_blur();
+    }
+
+    pub fn request_web_paste() {
+        ime_request_paste();
     }
 
     #[derive(Default)]
@@ -710,4 +738,6 @@ mod imp {
 
 pub use imp::{VoiceBridge, open_url, read_clipboard_png};
 #[cfg(target_arch = "wasm32")]
-pub use imp::{blur_web_ime, configure_web_ime, focus_web_ime, pick_web_file, sync_web_ime};
+pub use imp::{
+    blur_web_ime, configure_web_ime, focus_web_ime, pick_web_file, request_web_paste, sync_web_ime,
+};

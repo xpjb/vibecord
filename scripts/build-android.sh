@@ -56,18 +56,41 @@ rm -rf "$out"
 mkdir -p "$out/classes" "$out/dex" "$root/dist"
 cp "$target/$triple/release/libvibenet_client.so" "$out/libvibenet_client.so"
 "$llvm/llvm-strip" --strip-unneeded "$out/libvibenet_client.so"
+libcxx=$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple/libc++_shared.so
+extra_libs=()
+if readelf -d "$out/libvibenet_client.so" | grep -q 'NEEDED.*\[libc++_shared\.so\]'; then
+    test -f "$libcxx" || { echo "Missing NDK libc++_shared.so: $libcxx" >&2; exit 1; }
+    cp "$libcxx" "$out/libc++_shared.so"
+    "$llvm/llvm-strip" --strip-unneeded "$out/libc++_shared.so"
+    extra_libs+=("$out/libc++_shared.so")
+fi
 javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -classpath "$jar" \
     -d "$out/classes" "${java_sources[@]}"
 mapfile -t classes < <(find "$out/classes" -name '*.class' | sort)
-"$tools/d8" --release --min-api 30 --lib "$jar" --output "$out/dex" "${classes[@]}"
+"$tools/d8" --release --min-api 29 --lib "$jar" --output "$out/dex" "${classes[@]}"
 "$tools/aapt2" compile --dir "$root/android/res" -o "$out/resources.zip"
 "$tools/aapt2" link -I "$jar" --manifest "$root/android/AndroidManifest.xml" \
     -o "$out/unsigned.apk" "$out/resources.zip"
-python3 - "$out/unsigned.apk" "$out/libvibenet_client.so" "$abi" "$out/dex/classes.dex" <<'PY'
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[1], 'a', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as apk:
-    apk.write(sys.argv[2], 'lib/' + sys.argv[3] + '/libvibenet_client.so')
-    apk.write(sys.argv[4], 'classes.dex')
+python3 - "$out/unsigned.apk" "$abi" "$out/dex/classes.dex" "$out/libvibenet_client.so" "${extra_libs[@]}" <<'PY'
+import os, subprocess, sys, zipfile
+apk_path, abi, dex_path, *so_paths = sys.argv[1:]
+system_libs = {
+    "libandroid.so", "libc.so", "libdl.so", "liblog.so", "libm.so",
+    "libEGL.so", "libGLESv2.so", "libGLESv3.so", "libvulkan.so", "libz.so",
+    "libOpenSLES.so", "libaaudio.so", "libmediandk.so", "libjnigraphics.so",
+}
+packaged = {os.path.basename(p) for p in so_paths}
+for p in so_paths:
+    out = subprocess.check_output(["readelf", "-d", p], text=True)
+    for line in out.splitlines():
+        if "(NEEDED)" in line and "[" in line:
+            dep = line.split("[", 1)[1].split("]", 1)[0]
+            if dep not in system_libs and dep not in packaged:
+                raise SystemExit(f"Missing DT_NEEDED library in APK: {dep} (required by {os.path.basename(p)})")
+with zipfile.ZipFile(apk_path, 'a', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as apk:
+    for p in so_paths:
+        apk.write(p, f'lib/{abi}/{os.path.basename(p)}')
+    apk.write(dex_path, 'classes.dex')
 PY
 "$tools/zipalign" -f -P 16 4 "$out/unsigned.apk" "$out/aligned.apk"
 "$tools/apksigner" sign --ks "$keystore" --ks-key-alias androiddebugkey \
