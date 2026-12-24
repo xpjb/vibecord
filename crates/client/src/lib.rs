@@ -9,6 +9,8 @@ pub mod render;
 pub mod scroll;
 pub mod storage;
 pub mod ui;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub mod video;
 
 pub use app::VibenetApp;
 pub use render::FontPack;

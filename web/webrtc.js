@@ -706,12 +706,16 @@ class VibenetIme {
 
   focus(multiline, text, anchorU16, focusU16) {
     if (!this.el) return;
+    const canvas = document.querySelector("canvas");
+    if (canvas) canvas.removeAttribute("tabindex");
     this.multiline = !!multiline;
     this.composing = false;
     this.compStart = -1;
     this.el.enterKeyHint = multiline ? "send" : "done";
     this.sync(text ?? "", anchorU16 ?? 0, focusU16 ?? 0, true);
-    this.el.focus({ preventScroll: true });
+    if (document.activeElement !== this.el) {
+      this.el.focus({ preventScroll: true });
+    }
   }
 
   sync(text, anchorU16, focusU16, force) {
@@ -745,6 +749,8 @@ class VibenetIme {
     this.composing = false;
     this.compStart = -1;
     this.el.blur();
+    const canvas = document.querySelector("canvas");
+    if (canvas && canvas.tabIndex < 0) canvas.tabIndex = 0;
   }
 
   async requestPaste() {

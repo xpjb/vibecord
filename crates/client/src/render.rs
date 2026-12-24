@@ -724,7 +724,8 @@ impl Renderer {
                         break;
                     }
                 }
-                if !frames.is_empty() && dims.0 > 0 && dims.1 > 0 {
+                let max_dim = ctx.device.limits().max_texture_dimension_2d.max(1);
+                if !frames.is_empty() && dims.0 > 0 && dims.1 > 0 && dims.0 <= max_dim && dims.1 <= max_dim {
                     self.upload_rgba(ctx, id.clone(), dims.0, dims.1, &frames[0].0);
                     if frames.len() > 1 {
                         let first_delay = frames[0].1;
@@ -758,6 +759,26 @@ impl Renderer {
         if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
             return;
         }
+        let max_dim = ctx.device.limits().max_texture_dimension_2d.max(1);
+        let resized_buf;
+        let (w, h, pixels) = if w > max_dim || h > max_dim {
+            let scale = (max_dim as f32 / w as f32).min(max_dim as f32 / h as f32);
+            let nw = ((w as f32 * scale).floor() as u32).clamp(1, max_dim);
+            let nh = ((h as f32 * scale).floor() as u32).clamp(1, max_dim);
+            let Some(src) = image::RgbaImage::from_raw(
+                w,
+                h,
+                rgba[..(w as usize) * (h as usize) * 4].to_vec(),
+            ) else {
+                return;
+            };
+            resized_buf =
+                image::imageops::resize(&src, nw, nh, image::imageops::FilterType::Triangle)
+                    .into_raw();
+            (nw, nh, resized_buf.as_slice())
+        } else {
+            (w, h, &rgba[..(w as usize) * (h as usize) * 4])
+        };
         let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("vibenet-inline-img"),
             size: wgpu::Extent3d {
@@ -779,7 +800,7 @@ impl Renderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &rgba[..(w as usize) * (h as usize) * 4],
+            pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(4 * w),
@@ -1088,6 +1109,114 @@ impl Renderer {
         upload_plane(&stream.u_tex, &u_plane, su, cw, ch);
         upload_plane(&stream.v_tex, &v_plane, sv, cw, ch);
         true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn update_yuv420_frame(
+        &mut self,
+        ctx: &Ctx,
+        key: &str,
+        w: u32,
+        h: u32,
+        y_plane: &[u8],
+        u_plane: &[u8],
+        v_plane: &[u8],
+    ) -> bool {
+        let cw = (w / 2).max(1);
+        let ch = (h / 2).max(1);
+        let y_need = (w as usize) * (h as usize);
+        let c_need = (cw as usize) * (ch as usize);
+        if w < 2 || h < 2 || y_plane.len() < y_need || u_plane.len() < c_need || v_plane.len() < c_need {
+            return false;
+        }
+        let needs_alloc = self.yuv_streams.get(key).is_none_or(|s| s.size != (w, h));
+        if needs_alloc {
+            let mk_tex = |label, tw, th| {
+                ctx.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: tw,
+                        height: th,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+            };
+            let y_tex = mk_tex("vibenet-vid-y", w, h);
+            let u_tex = mk_tex("vibenet-vid-u", cw, ch);
+            let v_tex = mk_tex("vibenet-vid-v", cw, ch);
+            let yv = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let uv = u_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let vv = v_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vibenet-vid-yuv-bg"),
+                layout: &self.yuv_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&yv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&uv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&vv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                    },
+                ],
+            });
+            self.yuv_streams.insert(
+                key.to_owned(),
+                CachedYuvStream {
+                    y_tex,
+                    u_tex,
+                    v_tex,
+                    bind_group,
+                    size: (w, h),
+                },
+            );
+        }
+        let stream = self.yuv_streams.get(key).unwrap();
+        let upload_plane = |tex: &wgpu::Texture, data: &[u8], pw: u32, ph: u32| {
+            ctx.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pw),
+                    rows_per_image: Some(ph),
+                },
+                wgpu::Extent3d {
+                    width: pw,
+                    height: ph,
+                    depth_or_array_layers: 1,
+                },
+            );
+        };
+        upload_plane(&stream.y_tex, &y_plane[..y_need], w, h);
+        upload_plane(&stream.u_tex, &u_plane[..c_need], cw, ch);
+        upload_plane(&stream.v_tex, &v_plane[..c_need], cw, ch);
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn remove_yuv(&mut self, key: &str) {
+        self.yuv_streams.remove(key);
     }
 
     pub fn remove_image(&mut self, id: &str) {
