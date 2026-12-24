@@ -49,8 +49,8 @@ print(next(p["manifest_path"] for p in packages if p["name"] == "winit-android")
 ')
 java_dir=$winit_android/java
 test -d "$java_dir" || { echo "winit-android Java sources not found: $java_dir" >&2; exit 1; }
-mapfile -t java_sources < <(find "$java_dir" -name '*.java' | sort)
-((${#java_sources[@]} > 0)) || { echo "No winit-android Java sources found" >&2; exit 1; }
+mapfile -t java_sources < <(find "$java_dir" "$root/android/java" -name '*.java' | sort)
+((${#java_sources[@]} > 0)) || { echo "No Android Java sources found" >&2; exit 1; }
 
 rm -rf "$out"
 mkdir -p "$out/classes" "$out/dex" "$root/dist"

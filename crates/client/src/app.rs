@@ -73,12 +73,14 @@ enum LocalAction {
         mime: String,
         bytes: Vec<u8>,
     },
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
     UploadPickedFile {
         filename: String,
         mime: String,
         bytes: Vec<u8>,
     },
+    #[cfg(target_os = "android")]
+    UploadError(String),
     #[cfg(target_arch = "wasm32")]
     DropFile {
         filename: String,
@@ -113,6 +115,7 @@ enum UploadTarget {
     Feedback,
     Avatar,
     ForumThumbnail,
+    ForumAttachment,
 }
 
 struct MediaViewer {
@@ -171,6 +174,12 @@ enum TouchSelectionDrag {
     MessageHandle,
     EditorLongPress { hit: Hit },
     EditorHandle { hit: Hit, offset: Vec2 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TouchScrollTarget {
+    Body,
+    Sidebar,
 }
 
 struct TouchDrag {
@@ -286,6 +295,7 @@ pub struct VibenetApp {
     forum_title: Editor,
     forum_body: Editor,
     forum_thumbnail: Option<Attachment>,
+    forum_attachments: Vec<Attachment>,
     forum_error: Option<String>,
     messages: HashMap<StreamKey, Vec<Message>>,
     pinned_messages: HashMap<StreamKey, Vec<Message>>,
@@ -327,6 +337,7 @@ pub struct VibenetApp {
     scroll_y: f32,
     body_max_scroll: f32,
     body_scroll: ScrollMotion,
+    touch_fling: chad::KineticScroll<TouchScrollTarget>,
     autoscroll: Option<Autoscroll>,
     minimap: MinimapState,
     last_body_rect: Rect,
@@ -412,6 +423,7 @@ impl VibenetApp {
             forum_title: Editor::single(""),
             forum_body: Editor::multi(""),
             forum_thumbnail: None,
+            forum_attachments: Vec::new(),
             forum_error: None,
             messages: HashMap::new(),
             pinned_messages: HashMap::new(),
@@ -450,6 +462,7 @@ impl VibenetApp {
             scroll_y: 0.0,
             body_max_scroll: 0.0,
             body_scroll: ScrollMotion::default(),
+            touch_fling: chad::KineticScroll::default(),
             autoscroll: None,
             minimap: MinimapState::default(),
             last_body_rect: Rect::new(0.0, 0.0, 1.0, 1.0),
@@ -636,6 +649,20 @@ impl VibenetApp {
         self.toast = Some((msg, now_secs() + 3.5));
     }
 
+    fn check_upload_size(len: usize) -> Result<(), String> {
+        if len == 0 {
+            return Err("Cannot upload an empty file".into());
+        }
+        if len > vibenet_proto::MAX_ATTACHMENT_BYTES {
+            return Err(format!(
+                "File too large ({:.1} MiB) — max upload size is {} MiB",
+                len as f64 / (1024.0 * 1024.0),
+                vibenet_proto::MAX_ATTACHMENT_BYTES / (1024 * 1024),
+            ));
+        }
+        Ok(())
+    }
+
     fn effective_scale(&self, ctx: &Ctx) -> f32 {
         (ctx.scale_factor() as f32 * self.store.clamped_ui_scale()).clamp(0.5, 4.0)
     }
@@ -798,6 +825,7 @@ impl VibenetApp {
         self.active_channel_id = None;
         self.active_thread_id = None;
         self.body_scroll.stop();
+        self.touch_fling.cancel();
         self.autoscroll = None;
         self.minimap.cancel();
         self.reaction_picker_msg = None;
@@ -840,6 +868,7 @@ impl VibenetApp {
             self.active_thread_id = None;
             self.forum_compose_open = false;
             self.forum_thumbnail = None;
+            self.forum_attachments.clear();
             self.forum_error = None;
             self.pinned_drawer_open = false;
             self.replying_to = None;
@@ -848,6 +877,7 @@ impl VibenetApp {
             self.mention_counts.remove(&ch.id);
             self.scroll_y = 0.0;
             self.body_scroll.stop();
+            self.touch_fling.cancel();
             self.autoscroll = None;
             self.minimap.cancel();
             self.reaction_picker_msg = None;
@@ -952,6 +982,7 @@ impl VibenetApp {
         self.editing_message_id = None;
         self.scroll_y = 0.0;
         self.body_scroll.stop();
+        self.touch_fling.cancel();
         self.autoscroll = None;
         self.minimap.cancel();
         self.reaction_picker_msg = None;
@@ -1096,6 +1127,30 @@ impl VibenetApp {
     }
 
     fn open_drop_confirm(&mut self, ctx: &mut Ctx, filename: String, mime: String, bytes: Vec<u8>) {
+        if let Err(err) = Self::check_upload_size(bytes.len()) {
+            self.drag_hover = false;
+            self.set_toast(err);
+            ctx.request_redraw();
+            return;
+        }
+        if self.forum_compose_open
+            && self.active_thread_id.is_none()
+            && self.modal.is_none()
+            && let Some(profile) = self.store.active_profile().cloned()
+        {
+            self.drag_hover = false;
+            self.upload_target = UploadTarget::ForumAttachment;
+            self.net.send(NetCommand::UploadAttachment {
+                server_url: profile.url,
+                token: profile.access_token,
+                filename,
+                mime,
+                bytes,
+            });
+            self.set_toast("Uploading attachment...".into());
+            ctx.request_redraw();
+            return;
+        }
         if self.store.active_profile().is_none() || self.active_stream_key().is_none() {
             self.set_toast("Open a channel first to send files".into());
             return;
@@ -1147,6 +1202,10 @@ impl VibenetApp {
             }
             if let Some(path) = dialog.pick_file() {
                 if let Ok(bytes) = std::fs::read(&path) {
+                    if let Err(err) = Self::check_upload_size(bytes.len()) {
+                        self.set_toast(err);
+                        return;
+                    }
                     let filename = path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -1171,7 +1230,29 @@ impl VibenetApp {
         #[cfg(target_os = "android")]
         {
             let _ = profile;
-            self.set_toast("File uploads use web or desktop for now".into());
+            let mime_filter = match target {
+                UploadTarget::Avatar | UploadTarget::ForumThumbnail => "image/*",
+                _ => "*/*",
+            };
+            let actions = self.local_actions.clone();
+            let waker = self.waker.clone();
+            if !crate::android::pick_file(mime_filter, move |res| {
+                match res {
+                    Ok((filename, mime, bytes)) => {
+                        actions.lock().unwrap().push(LocalAction::UploadPickedFile {
+                            filename,
+                            mime,
+                            bytes,
+                        });
+                    }
+                    Err(msg) => {
+                        actions.lock().unwrap().push(LocalAction::UploadError(msg));
+                    }
+                }
+                waker.wake();
+            }) {
+                self.set_toast("Could not open Android file picker".into());
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1476,7 +1557,9 @@ impl VibenetApp {
                         None
                     };
                     if let Some(target) = target {
-                        if let Some(profile) = self.store.active_profile().cloned() {
+                        if let Err(err) = Self::check_upload_size(bytes.len()) {
+                            self.set_toast(err);
+                        } else if let Some(profile) = self.store.active_profile().cloned() {
                             self.upload_target = target;
                             if target == UploadTarget::Composer {
                                 self.focus = Focus::Composer;
@@ -1498,13 +1581,20 @@ impl VibenetApp {
                         }
                     }
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 LocalAction::UploadPickedFile {
                     filename,
                     mime,
                     bytes,
                 } => {
-                    if let Some(profile) = self.store.active_profile().cloned() {
+                    if let Err(err) = Self::check_upload_size(bytes.len()) {
+                        self.set_toast(err);
+                    } else if let Some(profile) = self.store.active_profile().cloned() {
+                        let mime = if mime.is_empty() || mime == "application/octet-stream" {
+                            guess_mime(&filename).to_owned()
+                        } else {
+                            mime
+                        };
                         self.net.send(NetCommand::UploadAttachment {
                             server_url: profile.url,
                             token: profile.access_token,
@@ -1512,8 +1602,16 @@ impl VibenetApp {
                             mime,
                             bytes,
                         });
-                        self.set_toast("Uploading attachment...".into());
+                        self.set_toast(match self.upload_target {
+                            UploadTarget::Avatar => "Uploading profile picture...".into(),
+                            UploadTarget::ForumThumbnail => "Uploading thumbnail...".into(),
+                            _ => "Uploading attachment...".into(),
+                        });
                     }
+                }
+                #[cfg(target_os = "android")]
+                LocalAction::UploadError(msg) => {
+                    self.set_toast(msg);
                 }
                 #[cfg(target_arch = "wasm32")]
                 LocalAction::DropFile {
@@ -1698,6 +1796,13 @@ impl VibenetApp {
                         self.ensure_attachment_download(&att);
                         self.set_toast(format!("Thumbnail set: {}", att.filename));
                         self.forum_thumbnail = Some(att);
+                    } else if self.upload_target == UploadTarget::ForumAttachment
+                        && self.forum_compose_open
+                    {
+                        self.upload_target = UploadTarget::Composer;
+                        self.ensure_attachment_download(&att);
+                        self.set_toast(format!("Attached {}", att.filename));
+                        self.forum_attachments.push(att);
                     } else if let Some(Modal::Feedback {
                         attachments, error, ..
                     }) = &mut self.modal
@@ -2616,6 +2721,15 @@ impl VibenetApp {
                 stream_key,
                 caption,
             } => {
+                if let Err(err) = Self::check_upload_size(bytes.len()) {
+                    if let Some(Modal::ConfirmUpload { error, busy, .. }) = &mut self.modal {
+                        *error = Some(err);
+                        *busy = false;
+                    } else {
+                        self.set_toast(err);
+                    }
+                    return;
+                }
                 let reply_to = self.replying_to.take();
                 self.pending_confirm_send = Some((stream_key, reply_to, caption));
                 self.net.send(NetCommand::UploadAttachment {
@@ -2716,6 +2830,7 @@ impl VibenetApp {
                 };
                 if !self.forum_compose_open {
                     self.forum_thumbnail = None;
+                    self.forum_attachments.clear();
                 }
                 self.forum_error = None;
             }
@@ -2733,9 +2848,18 @@ impl VibenetApp {
             Hit::ForumPostClearThumbnail => {
                 self.forum_thumbnail = None;
             }
+            Hit::ForumPostAttach => {
+                self.pick_and_upload_file(UploadTarget::ForumAttachment);
+            }
+            Hit::ForumPostRemoveAttachment(idx) => {
+                if idx < self.forum_attachments.len() {
+                    self.forum_attachments.remove(idx);
+                }
+            }
             Hit::ForumPostCancel => {
                 self.forum_compose_open = false;
                 self.forum_thumbnail = None;
+                self.forum_attachments.clear();
                 self.forum_error = None;
                 self.focus = Focus::None;
             }
@@ -2746,19 +2870,24 @@ impl VibenetApp {
                 let t = self.forum_title.text.trim().to_owned();
                 let b = self.forum_body.text.trim().to_owned();
                 let thumb_id = self.forum_thumbnail.as_ref().map(|a| a.id.clone());
-                if t.is_empty() || (b.is_empty() && thumb_id.is_none()) {
+                let att_ids: Vec<String> =
+                    self.forum_attachments.iter().map(|a| a.id.clone()).collect();
+                if t.is_empty()
+                    || (b.is_empty() && thumb_id.is_none() && att_ids.is_empty())
+                {
                     self.forum_error = Some("Title and post body are required".into());
                 } else {
                     self.forum_title.clear();
                     self.forum_body.clear();
                     self.forum_thumbnail = None;
+                    self.forum_attachments.clear();
                     self.forum_compose_open = false;
                     self.forum_error = None;
                     self.net.send(NetCommand::Send(ClientFrame::CreateThread {
                         channel_id: ch_id,
                         title: t,
                         body: b,
-                        attachment_ids: Vec::new(),
+                        attachment_ids: att_ids,
                         thumbnail_attachment_id: thumb_id,
                         client_nonce: None,
                     }));
@@ -4142,6 +4271,34 @@ impl ChadApp for VibenetApp {
             );
             animated = true;
         }
+        if let Some((target, delta)) = self.touch_fling.step(web_time::Instant::now()) {
+            match target {
+                TouchScrollTarget::Body => {
+                    let prev = self.scroll_y;
+                    self.scroll_y = (self.scroll_y + delta).clamp(0.0, self.body_max_scroll);
+                    if delta < 0.0 {
+                        self.stick_to_bottom = false;
+                    } else if self.scroll_y > prev && self.scroll_y >= self.body_max_scroll - 1.0 {
+                        self.stick_to_bottom = true;
+                    }
+                    if (self.scroll_y <= 0.0 && delta < 0.0)
+                        || (self.scroll_y >= self.body_max_scroll && delta > 0.0)
+                    {
+                        self.touch_fling.cancel();
+                    }
+                }
+                TouchScrollTarget::Sidebar => {
+                    self.sidebar_scroll =
+                        (self.sidebar_scroll + delta).clamp(0.0, self.sidebar_max_scroll);
+                    if (self.sidebar_scroll <= 0.0 && delta < 0.0)
+                        || (self.sidebar_scroll >= self.sidebar_max_scroll && delta > 0.0)
+                    {
+                        self.touch_fling.cancel();
+                    }
+                }
+            }
+            animated = true;
+        }
         // Long-press hold detection & edge auto-scroll during touch text selection.
         if let Some(t) = &mut self.touch {
             if !t.scrolling && !t.long_press_fired && t.selection.is_none() {
@@ -4327,6 +4484,7 @@ impl ChadApp for VibenetApp {
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::PointerMoved {
+                timestamp,
                 position,
                 source: PointerSource::Touch { finger_id, .. },
                 ..
@@ -4345,6 +4503,7 @@ impl ChadApp for VibenetApp {
                         match self.minimap.move_pointer(g, pos, self.body_max_scroll, scale) {
                             Ok(Some(next_y)) => {
                                 self.body_scroll.stop();
+                                self.touch_fling.cancel();
                                 self.scroll_y = next_y;
                                 self.stick_to_bottom = next_y >= self.body_max_scroll - 1.0;
                                 ctx.request_redraw();
@@ -4403,6 +4562,8 @@ impl ChadApp for VibenetApp {
                         }
                         return;
                     }
+                    let ts = timestamp.or_else(|| Some(std::time::Duration::from_secs_f64(now_secs())));
+                    self.touch_fling.sample(fid as u64, pos.y, ts);
                     let dx = pos.x - t.start.x;
                     let dy_total = pos.y - t.start.y;
                     if !t.scrolling && (dx * dx + dy_total * dy_total).sqrt() > 8.0 * scale {
@@ -4413,6 +4574,7 @@ impl ChadApp for VibenetApp {
                         if let Some(v) = &mut self.media_viewer
                             && !v.web_video_active
                         {
+                            self.touch_fling.cancel();
                             if v.zoom > 1.01 {
                                 v.pan.x += pos.x - prev_last.x;
                                 v.pan.y += pos.y - prev_last.y;
@@ -4421,15 +4583,12 @@ impl ChadApp for VibenetApp {
                             return;
                         }
                         let step = pos.y - prev_last.y;
-                        let now = now_secs();
                         if t.in_sidebar {
                             self.sidebar_scroll =
                                 (self.sidebar_scroll - step).clamp(0.0, self.sidebar_max_scroll);
-                            self.sidebar_motion.sample(-pos.y, scale, now);
                         } else {
                             self.scroll_y =
                                 (self.scroll_y - step).clamp(0.0, self.body_max_scroll);
-                            self.body_scroll.sample(-pos.y, scale, now);
                             if step > 0.0 {
                                 self.stick_to_bottom = false;
                             }
@@ -4536,12 +4695,14 @@ impl ChadApp for VibenetApp {
             }
             WindowEvent::PointerButton {
                 state: ElementState::Pressed,
+                timestamp,
                 position,
                 button: ButtonSource::Touch { finger_id, .. },
                 ..
             } => {
                 self.last_input_touch = true;
                 self.controls.move_pointer(None);
+                self.touch_fling.cancel();
                 let pos = Vec2::new(position.x as f32, position.y as f32);
                 self.cursor = pos;
                 let fid = finger_id.into_raw();
@@ -4656,11 +4817,19 @@ impl ChadApp for VibenetApp {
                     return;
                 }
 
-                if in_sidebar {
-                    self.sidebar_motion.begin_drag(-pos.y, now);
-                } else {
-                    self.body_scroll.begin_drag(-pos.y, now);
-                }
+                let ts = timestamp.or_else(|| Some(std::time::Duration::from_secs_f64(now)));
+                self.touch_fling.begin(
+                    if in_sidebar {
+                        TouchScrollTarget::Sidebar
+                    } else {
+                        TouchScrollTarget::Body
+                    },
+                    fid as u64,
+                    pos.y,
+                    ts,
+                );
+                self.body_scroll.stop();
+                self.sidebar_motion.stop();
                 self.touch = Some(TouchDrag {
                     finger_id: fid,
                     start: pos,
@@ -4677,6 +4846,7 @@ impl ChadApp for VibenetApp {
             }
             WindowEvent::PointerButton {
                 state: ElementState::Released,
+                timestamp,
                 position,
                 button: ButtonSource::Touch { finger_id, .. },
                 ..
@@ -4698,6 +4868,7 @@ impl ChadApp for VibenetApp {
                 }
                 let ended = self.touch.take().filter(|t| t.finger_id == fid);
                 if ended.as_ref().is_some_and(|t| t.long_press_fired || t.selection.is_some()) {
+                    self.touch_fling.cancel();
                     #[cfg(target_os = "android")]
                     if ended.as_ref().is_some_and(|t| {
                         matches!(
@@ -4722,6 +4893,7 @@ impl ChadApp for VibenetApp {
                 }
                 let was_scrolling = ended.as_ref().is_some_and(|t| t.scrolling);
                 if !was_scrolling {
+                    self.touch_fling.cancel();
                     let now_ms = Utc::now().timestamp_millis();
                     let dx = pos.x - self.last_tap_pos.x;
                     let dy = pos.y - self.last_tap_pos.y;
@@ -4839,12 +5011,10 @@ impl ChadApp for VibenetApp {
                         ctx.request_redraw();
                     }
                 } else {
-                    let now = now_secs();
-                    if ended.is_some_and(|t| t.in_sidebar) {
-                        self.sidebar_motion.end_drag(now, scale);
-                    } else {
-                        self.body_scroll.end_drag(now, scale);
-                    }
+                    let ts = timestamp
+                        .or_else(|| Some(std::time::Duration::from_secs_f64(now_secs())));
+                    self.touch_fling
+                        .release(fid as u64, was_scrolling, pos.y, ts, scale, web_time::Instant::now());
                     self.controls.press(None);
                     ctx.request_redraw();
                 }
@@ -6174,11 +6344,14 @@ impl ChadApp for VibenetApp {
             let card_h = 88.0 * s;
             let gap = 10.0 * s;
             let compose_h = if self.forum_compose_open {
+                let mut h = 224.0 * s;
                 if self.forum_thumbnail.is_some() {
-                    268.0 * s
-                } else {
-                    224.0 * s
+                    h += 44.0 * s;
                 }
+                if !self.forum_attachments.is_empty() {
+                    h += 34.0 * s;
+                }
+                h
             } else {
                 50.0 * s
             };
@@ -6276,8 +6449,9 @@ impl ChadApp for VibenetApp {
                 );
                 self.hit_rects
                     .push((Hit::ForumPostField(1), intersect(body_rect, f_clip)));
+                let mut extra_y = body_rect.y + body_rect.height + 8.0 * s;
                 if let Some(thumb) = self.forum_thumbnail.clone() {
-                    let row_y = body_rect.y + body_rect.height + 8.0 * s;
+                    let row_y = extra_y;
                     let tr = Rect::new(comp_rect.x + ip, row_y, 38.0 * s, 38.0 * s);
                     if let Some(sz) = self.renderer.image_size(&thumb.id) {
                         layer.image_cover(thumb.id.clone(), tr, sz, [6.0 * s; 4], f_clip);
@@ -6303,11 +6477,47 @@ impl ChadApp for VibenetApp {
                         false,
                         f_clip,
                     );
+                    extra_y += 44.0 * s;
+                }
+                if !self.forum_attachments.is_empty() {
+                    let mut cx = comp_rect.x + ip;
+                    let max_x = comp_rect.x + comp_rect.width - ip;
+                    for (idx, att) in self.forum_attachments.clone().iter().enumerate() {
+                        let short_name: String = att.filename.chars().take(22).collect();
+                        let label = format!("{short_name}  ×");
+                        let pw = (self.renderer.measure_text(&label, 11.0 * s, false).x + 18.0 * s)
+                            .min(max_x - cx);
+                        if pw < 36.0 * s {
+                            break;
+                        }
+                        let pr = Rect::new(cx, extra_y + 2.0 * s, pw, 26.0 * s);
+                        let hov = self.controls.is_hovered(&Hit::ForumPostRemoveAttachment(idx));
+                        layer.rounded(
+                            pr,
+                            [6.0 * s; 4],
+                            color(if hov { 0x26384d } else { 0x1b2636 }),
+                            f_clip,
+                        );
+                        self.renderer.centered_label(
+                            &mut layer,
+                            &label,
+                            pr,
+                            11.0 * s,
+                            color(0xcde2f7),
+                            false,
+                            true,
+                            f_clip,
+                        );
+                        self.hit_rects.push((Hit::ForumPostRemoveAttachment(idx), intersect(pr, f_clip)));
+                        cx += pw + 6.0 * s;
+                    }
                 }
                 let can_post = !self.forum_title.text.trim().is_empty()
-                    && (!self.forum_body.text.trim().is_empty() || self.forum_thumbnail.is_some());
+                    && (!self.forum_body.text.trim().is_empty()
+                        || self.forum_thumbnail.is_some()
+                        || !self.forum_attachments.is_empty());
                 let foot_y = comp_rect.y + comp_rect.height - ip - 32.0 * s;
-                let thumb_btn_w = 110.0 * s;
+                let thumb_btn_w = 104.0 * s;
                 self.paint_button(
                     &mut layer,
                     Hit::ForumPostPickThumbnail,
@@ -6315,8 +6525,18 @@ impl ChadApp for VibenetApp {
                     if self.forum_thumbnail.is_some() {
                         "Change Thumb"
                     } else {
-                        "Add Thumbnail"
+                        "Thumbnail"
                     },
+                    11.5 * s,
+                    false,
+                    f_clip,
+                );
+                let attach_btn_w = 88.0 * s;
+                self.paint_button(
+                    &mut layer,
+                    Hit::ForumPostAttach,
+                    Rect::new(comp_rect.x + ip + thumb_btn_w + 8.0 * s, foot_y, attach_btn_w, 32.0 * s),
+                    "Attach File",
                     11.5 * s,
                     false,
                     f_clip,
@@ -6326,9 +6546,9 @@ impl ChadApp for VibenetApp {
                         &mut layer,
                         &err,
                         Rect::new(
-                            comp_rect.x + ip + thumb_btn_w + 10.0 * s,
+                            comp_rect.x + ip + thumb_btn_w + attach_btn_w + 16.0 * s,
                             foot_y,
-                            (fw - thumb_btn_w - 180.0 * s).max(40.0),
+                            (fw - thumb_btn_w - attach_btn_w - 186.0 * s).max(40.0),
                             32.0 * s,
                         ),
                         12.0 * s,
@@ -10049,7 +10269,6 @@ fn fmt_duration(secs: f32) -> String {
     }
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn guess_mime(filename: &str) -> &'static str {
     match filename
         .rsplit('.')

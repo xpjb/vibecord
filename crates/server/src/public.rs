@@ -29,7 +29,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/devices/pair", post(pair_device))
         .route(
             "/api/attachments",
-            post(upload_attachment).layer(DefaultBodyLimit::max(26 * 1024 * 1024)),
+            post(upload_attachment)
+                .layer(DefaultBodyLimit::max(vibenet_proto::MAX_ATTACHMENT_BYTES + 1024 * 1024)),
         )
         .route("/api/attachments/{id}", get(download_attachment))
         .route("/releases", get(serve_releases_index))

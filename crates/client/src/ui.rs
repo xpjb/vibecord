@@ -20,6 +20,8 @@ pub enum Hit {
     ForumPostField(usize),
     ForumPostPickThumbnail,
     ForumPostClearThumbnail,
+    ForumPostAttach,
+    ForumPostRemoveAttachment(usize),
     ForumPostSubmit,
     ForumPostCancel,
     BackToForum,

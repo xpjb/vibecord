@@ -192,7 +192,7 @@ mod imp {
             let _ = try_cmd("xclip", &["-selection", "clipboard"]);
         }
         #[cfg(target_os = "android")]
-        let _ = text;
+        crate::android::copy_to_clipboard(text);
     }
 
     pub fn read_from_clipboard() -> Option<String> {
@@ -230,7 +230,7 @@ mod imp {
         }
         #[cfg(target_os = "android")]
         {
-            None
+            crate::android::read_from_clipboard()
         }
     }
 }

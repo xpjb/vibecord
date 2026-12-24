@@ -580,11 +580,23 @@ mod imp {
                                                 }
                                             }
                                             Ok(resp) => {
-                                                let msg = resp
-                                                    .json::<ErrorResponse>()
-                                                    .await
-                                                    .map(|e| e.message)
-                                                    .unwrap_or_else(|_| "upload failed".into());
+                                                let status = resp.status();
+                                                let msg = if status
+                                                    == reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                                                {
+                                                    format!(
+                                                        "File too large — max upload size is {} MiB",
+                                                        vibenet_proto::MAX_ATTACHMENT_BYTES
+                                                            / (1024 * 1024)
+                                                    )
+                                                } else {
+                                                    resp.json::<ErrorResponse>()
+                                                        .await
+                                                        .map(|e| e.message)
+                                                        .unwrap_or_else(|_| {
+                                                            format!("Upload failed (HTTP {})", status.as_u16())
+                                                        })
+                                                };
                                                 let _ = ev_tx.send(NetEvent::Error(msg));
                                             }
                                             Err(err) => {
@@ -1365,7 +1377,20 @@ mod imp {
             .as_string()
             .unwrap_or_default();
         if !resp.ok() {
-            return Err(text);
+            if resp.status() == 413 {
+                return Err(format!(
+                    "File too large — max upload size is {} MiB",
+                    vibenet_proto::MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                ));
+            }
+            if let Ok(parsed) = serde_json::from_str::<ErrorResponse>(&text) {
+                return Err(parsed.message);
+            }
+            return Err(if text.trim().is_empty() {
+                format!("Upload failed (HTTP {})", resp.status())
+            } else {
+                text
+            });
         }
         let parsed: UploadAttachmentResponse =
             serde_json::from_str(&text).map_err(|e| e.to_string())?;

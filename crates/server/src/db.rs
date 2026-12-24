@@ -1604,8 +1604,15 @@ impl Store {
         if bytes.is_empty() {
             return Err(StoreError::BadRequest("empty_file", "attachment is empty".into()));
         }
-        if bytes.len() > 25 * 1024 * 1024 {
-            return Err(StoreError::BadRequest("file_too_large", "attachment exceeds 25 MiB".into()));
+        if bytes.len() > vibenet_proto::MAX_ATTACHMENT_BYTES {
+            return Err(StoreError::BadRequest(
+                "file_too_large",
+                format!(
+                    "File too large ({:.1} MiB) — max upload size is {} MiB",
+                    bytes.len() as f64 / (1024.0 * 1024.0),
+                    vibenet_proto::MAX_ATTACHMENT_BYTES / (1024 * 1024),
+                ),
+            ));
         }
         let blake3_hex = blake3::hash(bytes).to_hex().to_string();
         let blob_path = self.blob_dir.join(&blake3_hex);

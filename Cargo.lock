@@ -4051,6 +4051,7 @@ dependencies = [
  "fontdb",
  "futures-util",
  "image",
+ "jni 0.22.5",
  "js-sys",
  "log",
  "openh264",
@@ -4067,6 +4068,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "web-time",
  "windows-sys 0.61.2",
 ]
 

@@ -1523,17 +1523,10 @@ impl Renderer {
     }
 
     pub fn select_word_at(&mut self, point: &TextPoint) {
-        use unicode_segmentation::UnicodeSegmentation;
         let Some(entry) = self.markdown.get(&point.key) else {
             return;
         };
-        let byte = point.byte.min(entry.source.len());
-        let range = entry
-            .source
-            .split_word_bound_indices()
-            .find(|(at, word)| *at <= byte && byte < at + word.len())
-            .or_else(|| entry.source.split_word_bound_indices().next_back())
-            .map_or(byte..byte, |(at, word)| at..at + word.len());
+        let range = sanscale::edit::select_word_range(&entry.source, point.byte);
         self.selection = Some(Selection {
             anchor: TextPoint {
                 key: point.key.clone(),
