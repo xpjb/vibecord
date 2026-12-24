@@ -364,6 +364,10 @@ pub struct VibenetApp {
     #[cfg(target_os = "android")]
     android_keyboard_request: bool,
     #[cfg(target_os = "android")]
+    android_connected_input: u64,
+    #[cfg(target_os = "android")]
+    android_text_menu_at: Option<std::time::Instant>,
+    #[cfg(target_os = "android")]
     android_caret_rect: Rect,
 }
 
@@ -484,6 +488,10 @@ impl VibenetApp {
             android_last_focus_key: 0,
             #[cfg(target_os = "android")]
             android_keyboard_request: false,
+            #[cfg(target_os = "android")]
+            android_connected_input: 0,
+            #[cfg(target_os = "android")]
+            android_text_menu_at: None,
             #[cfg(target_os = "android")]
             android_caret_rect: Rect::new(0.0, 0.0, 2.0, 20.0),
         };
@@ -4149,6 +4157,7 @@ impl ChadApp for VibenetApp {
                             _ => Focus::None,
                         };
                         let chain = self.renderer.ui_regular;
+                        let mut empty_editor = false;
                         if let Some(ed) = editor_for_hit_in(
                             h,
                             &mut self.modal,
@@ -4156,10 +4165,22 @@ impl ChadApp for VibenetApp {
                             &mut self.forum_body,
                             &mut self.composer,
                         ) {
+                            empty_editor = ed.text.is_empty();
                             ed.mouse_down(&mut self.renderer.text, chain, start, 2, false);
                         }
                         t.selection = Some(TouchSelectionDrag::EditorLongPress { hit: h.clone() });
                         self.touch_selection_active = true;
+                        #[cfg(target_os = "android")]
+                        {
+                            ctx.selection_haptic();
+                            self.android_input_revision =
+                                self.android_input_revision.wrapping_add(1).max(1);
+                            if empty_editor {
+                                self.android_text_menu_at = Some(std::time::Instant::now());
+                            }
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        let _ = empty_editor;
                         animated = true;
                     } else if self.modal.is_none() && contains(self.last_body_rect, start) {
                         self.body_scroll.stop();
@@ -4667,6 +4688,20 @@ impl ChadApp for VibenetApp {
                 }
                 let ended = self.touch.take().filter(|t| t.finger_id == fid);
                 if ended.as_ref().is_some_and(|t| t.long_press_fired || t.selection.is_some()) {
+                    #[cfg(target_os = "android")]
+                    if ended.as_ref().is_some_and(|t| {
+                        matches!(
+                            t.selection,
+                            Some(
+                                TouchSelectionDrag::EditorLongPress { .. }
+                                    | TouchSelectionDrag::EditorHandle { .. }
+                            )
+                        )
+                    }) {
+                        self.android_input_revision =
+                            self.android_input_revision.wrapping_add(1).max(1);
+                        self.android_text_menu_at = Some(std::time::Instant::now());
+                    }
                     self.selecting_messages = false;
                     self.controls.press(None);
                     self.controls.move_pointer(None);
@@ -4767,6 +4802,12 @@ impl ChadApp for VibenetApp {
                                         ed.mouse_down(&mut self.renderer.text, chain, pos, taps, false);
                                     }
                                     self.touch_selection_active = taps >= 2;
+                                    #[cfg(target_os = "android")]
+                                    if taps >= 2 {
+                                        self.android_input_revision =
+                                            self.android_input_revision.wrapping_add(1).max(1);
+                                        self.android_text_menu_at = Some(std::time::Instant::now());
+                                    }
                                 }
                                 self.activate_hit(other.clone(), ctx);
                                 self.request_soft_keyboard(&other);
@@ -9698,9 +9739,20 @@ impl ChadApp for VibenetApp {
                 if std::mem::take(&mut self.android_keyboard_request) {
                     let _ = ctx.show_keyboard();
                 }
+                if let Some(requested_at) = self.android_text_menu_at {
+                    if self.android_connected_input == self.android_input_id
+                        || requested_at.elapsed() >= std::time::Duration::from_millis(250)
+                    {
+                        self.android_text_menu_at = None;
+                        let _ = ctx.show_text_menu();
+                    } else {
+                        ctx.request_redraw();
+                    }
+                }
             } else {
                 self.android_last_focus_key = 0;
                 self.android_keyboard_request = false;
+                self.android_text_menu_at = None;
                 let _ = ctx.clear_text_input();
             }
         }
@@ -9726,6 +9778,7 @@ impl ChadApp for VibenetApp {
                 _ => TextInputResponse::Unsupported,
             };
         }
+        self.android_connected_input = session_id.into_raw();
         let in_composer = self.modal.is_none() && self.focus == Focus::Composer;
         let Some(field) = self.active_input_mut() else {
             return TextInputResponse::Unsupported;
@@ -9742,10 +9795,11 @@ impl ChadApp for VibenetApp {
         match request {
             TextInputRequest::State => TextInputResponse::State(current),
             TextInputRequest::Read { range } => field
-                .read_utf16(range.clone())
-                .map(|text| {
+                .0
+                .read_utf16(range)
+                .map(|(actual, text)| {
                     TextInputResponse::Text(TextSnapshot {
-                        range,
+                        range: actual,
                         text,
                         state: current,
                     })
