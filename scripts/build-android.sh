@@ -42,15 +42,15 @@ cargo build --release -p vibenet-client --lib --target "$triple" \
     --config "target.$triple.linker=\"$llvm/$clang\"" \
     --config "target.$triple.rustflags=[\"-C\", \"link-arg=-Wl,-z,max-page-size=16384\", \"-C\", \"link-arg=-Wl,-z,common-page-size=16384\"]"
 
-chad=$(cargo metadata --format-version 1 | python3 -c '
+winit_android=$(cargo metadata --format-version 1 --filter-platform "$triple" | python3 -c '
 import json,sys
 packages=json.load(sys.stdin)["packages"]
-print(next(p["manifest_path"] for p in packages if p["name"] == "chad").rsplit("/",1)[0])
+print(next(p["manifest_path"] for p in packages if p["name"] == "winit-android").rsplit("/",1)[0])
 ')
-java_dir=$chad/android/java
-test -d "$java_dir" || { echo "Chad Android Java sources not found: $java_dir" >&2; exit 1; }
+java_dir=$winit_android/java
+test -d "$java_dir" || { echo "winit-android Java sources not found: $java_dir" >&2; exit 1; }
 mapfile -t java_sources < <(find "$java_dir" -name '*.java' | sort)
-((${#java_sources[@]} > 0)) || { echo "No Chad Android Java sources found" >&2; exit 1; }
+((${#java_sources[@]} > 0)) || { echo "No winit-android Java sources found" >&2; exit 1; }
 
 rm -rf "$out"
 mkdir -p "$out/classes" "$out/dex" "$root/dist"
