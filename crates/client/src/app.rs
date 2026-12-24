@@ -597,37 +597,13 @@ impl VibenetApp {
     pub fn init_android(ctx: &mut Ctx) -> Result<Self, String> {
         let files_dir = ctx.files_dir().to_path_buf();
         crate::storage::set_android_files_dir(files_dir.clone());
-        let crash_path = files_dir.join("last_crash.log");
-        let prev_crash = std::fs::read_to_string(&crash_path).ok().filter(|s| !s.trim().is_empty());
+        let crash_path = files_dir.join("crash.log");
+        let prev_crash = std::fs::read_to_string(&crash_path)
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         if prev_crash.is_some() {
             let _ = std::fs::remove_file(&crash_path);
         }
-        let panic_path = crash_path.clone();
-        let prev_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            use std::io::Write;
-            let bt = std::backtrace::Backtrace::force_capture();
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&panic_path)
-            {
-                let _ = writeln!(f, "[panic] {info}\n{bt}\n---");
-            }
-            prev_hook(info);
-        }));
-        let gpu_err_path = crash_path;
-        ctx.device.on_uncaptured_error(Arc::new(move |err| {
-            use std::io::Write;
-            log::error!("[wgpu uncaptured] {err}");
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&gpu_err_path)
-            {
-                let _ = writeln!(f, "[wgpu] {err}\n---");
-            }
-        }));
         let fonts = FontPack::load_native()?;
         let mut app = Self::new(ctx, fonts)?;
         if let Some(report) = prev_crash {
@@ -641,10 +617,10 @@ impl VibenetApp {
                 server_url,
                 token,
                 body: trimmed,
-                context: Some(format!(
+                context: format!(
                     "android-crash-report v{}",
                     env!("CARGO_PKG_VERSION")
-                )),
+                ),
                 attachment_ids: Vec::new(),
             });
             app.toast = Some("Sent previous crash log to server".into());
@@ -1000,7 +976,7 @@ impl VibenetApp {
     }
 
     fn send_composer_message(&mut self) {
-        let body = self.composer.value.trim().to_owned();
+        let body = self.composer.text.trim().to_owned();
         if let Some(edit_id) = self.editing_message_id.take() {
             if !body.is_empty() {
                 self.composer.clear();
@@ -1132,7 +1108,7 @@ impl VibenetApp {
                 .upload_image(ctx, "__drop_preview__".into(), &bytes);
         }
         let has_preview = self.renderer.image_size("__drop_preview__").is_some();
-        let initial_caption = self.composer.value.clone();
+        let initial_caption = self.composer.text.clone();
         self.modal = Some(Modal::ConfirmUpload {
             filename,
             mime,
@@ -1669,7 +1645,7 @@ impl VibenetApp {
                 }
                 NetEvent::Paired(info) => {
                     let cur_handle = match &self.modal {
-                        Some(Modal::Settings { handle, .. }) => handle.value.clone(),
+                        Some(Modal::Settings { handle, .. }) => handle.text.clone(),
                         _ => self
                             .self_member
                             .as_ref()
@@ -2442,7 +2418,7 @@ impl VibenetApp {
                         input,
                         web_origin,
                         error,
-                    } => match parse_invite_input(&input.value, web_origin.as_deref()) {
+                    } => match parse_invite_input(&input.text, web_origin.as_deref()) {
                         Ok((server_url, code)) => {
                             *error = None;
                             action = Action::Inspect { server_url, code };
@@ -2462,7 +2438,7 @@ impl VibenetApp {
                         if *busy {
                             return;
                         }
-                        match normalize_handle(&handle.value) {
+                        match normalize_handle(&handle.text) {
                             Ok(normalized) => {
                                 *error = None;
                                 *busy = true;
@@ -2493,7 +2469,7 @@ impl VibenetApp {
                     handle_status,
                     ..
                 } => {
-                    match normalize_handle(&handle.value) {
+                    match normalize_handle(&handle.text) {
                         Ok(next) => {
                             *handle_status = Some("Saving...".into());
                             action = Action::UpdateHandle(next);
@@ -2513,7 +2489,7 @@ impl VibenetApp {
                     if *busy {
                         return;
                     }
-                    let text = body.value.trim().to_owned();
+                    let text = body.text.trim().to_owned();
                     if text.is_empty() && attachments.is_empty() {
                         *error = Some("Please write a note or paste a screenshot first".into());
                         return;
@@ -2583,7 +2559,7 @@ impl VibenetApp {
                         mime: mime.clone(),
                         bytes: bytes.clone(),
                         stream_key,
-                        caption: caption.value.trim().to_owned(),
+                        caption: caption.text.trim().to_owned(),
                     };
                 }
             }
@@ -2758,8 +2734,8 @@ impl VibenetApp {
                 let Some(ch_id) = self.active_channel_id.clone() else {
                     return;
                 };
-                let t = self.forum_title.value.trim().to_owned();
-                let b = self.forum_body.value.trim().to_owned();
+                let t = self.forum_title.text.trim().to_owned();
+                let b = self.forum_body.text.trim().to_owned();
                 let thumb_id = self.forum_thumbnail.as_ref().map(|a| a.id.clone());
                 if t.is_empty() || (b.is_empty() && thumb_id.is_none()) {
                     self.forum_error = Some("Title and post body are required".into());
@@ -2827,7 +2803,7 @@ impl VibenetApp {
             Hit::PairDevice => {
                 if let Some(profile) = self.store.active_profile().cloned() {
                     let cur_handle = match &self.modal {
-                        Some(Modal::Settings { handle, .. }) => handle.value.clone(),
+                        Some(Modal::Settings { handle, .. }) => handle.text.clone(),
                         _ => profile.handle.clone(),
                     };
                     self.modal = Some(Modal::Settings {
@@ -3330,7 +3306,7 @@ impl VibenetApp {
         }
         if let Some(ed) = self.active_input_mut() {
             let (a, f) = ed.utf16_offsets();
-            let text = ed.value.clone();
+            let text = ed.text.clone();
             crate::platform::sync_web_ime(&text, a, f, true);
         }
     }
@@ -3353,7 +3329,7 @@ impl VibenetApp {
                     .active_input_mut()
                     .map(|ed| {
                         let (a, f) = ed.utf16_offsets();
-                        (ed.value.clone(), a, f)
+                        (ed.text.clone(), a, f)
                     })
                     .unwrap_or_default();
                 self.web_ime_focused = true;
@@ -6277,8 +6253,8 @@ impl ChadApp for VibenetApp {
                         f_clip,
                     );
                 }
-                let can_post = !self.forum_title.value.trim().is_empty()
-                    && (!self.forum_body.value.trim().is_empty() || self.forum_thumbnail.is_some());
+                let can_post = !self.forum_title.text.trim().is_empty()
+                    && (!self.forum_body.text.trim().is_empty() || self.forum_thumbnail.is_some());
                 let foot_y = comp_rect.y + comp_rect.height - ip - 32.0 * s;
                 let thumb_btn_w = 110.0 * s;
                 self.paint_button(
@@ -7359,7 +7335,7 @@ impl ChadApp for VibenetApp {
             let field_w = (send_rect.x - field_x - 10.0 * s).max(60.0);
             let field_rect = Rect::new(field_x, cy, field_w, row_h);
             let can_send =
-                !self.composer.value.trim().is_empty() || !self.pending_attachments.is_empty();
+                !self.composer.text.trim().is_empty() || !self.pending_attachments.is_empty();
             self.composer.draw(
                 &mut self.renderer,
                 &mut layer,
@@ -8276,7 +8252,7 @@ impl ChadApp for VibenetApp {
                         } else {
                             "Redeem & Join"
                         };
-                        let can_submit = !*busy && !handle.value.trim().is_empty();
+                        let can_submit = !*busy && !handle.text.trim().is_empty();
                         self.paint_button_styled(
                             &mut layer,
                             Hit::ModalSubmit,
@@ -8375,7 +8351,7 @@ impl ChadApp for VibenetApp {
                             ),
                             "Continue",
                             13.5 * s,
-                            !input.value.trim().is_empty(),
+                            !input.text.trim().is_empty(),
                             true,
                             card,
                         );
@@ -8851,7 +8827,7 @@ impl ChadApp for VibenetApp {
                         );
                     }
                     let submit_label = if *busy { "Sending..." } else { "Send" };
-                    let can_send = !*busy && (!body.value.trim().is_empty() || !attachments.is_empty());
+                    let can_send = !*busy && (!body.text.trim().is_empty() || !attachments.is_empty());
                     self.paint_button_styled(
                         &mut layer,
                         Hit::ModalSubmit,
