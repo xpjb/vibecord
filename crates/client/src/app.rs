@@ -367,6 +367,7 @@ pub struct VibenetApp {
     pending_web_invite: Option<(String, String)>,
     touch: Option<TouchDrag>,
     modifiers: ModifiersState,
+    hovered_reaction_tooltip: Option<(Rect, String)>,
     toast: Option<(String, f64)>,
     #[cfg(target_os = "android")]
     android_input_id: u64,
@@ -493,6 +494,7 @@ impl VibenetApp {
             pending_web_invite: None,
             touch: None,
             modifiers: ModifiersState::empty(),
+            hovered_reaction_tooltip: None,
             toast: None,
             #[cfg(target_os = "android")]
             android_input_id: 1,
@@ -3861,13 +3863,18 @@ impl VibenetApp {
         }
 
         if !msg.body.trim().is_empty() {
+            let body_px = if is_emoji_only_message(&msg.body) {
+                font_px * 1.9
+            } else {
+                font_px
+            };
             let md_h = self.renderer.paint_markdown(
                 layer,
                 &msg.id,
                 &msg.body,
                 Vec2::new(content_x, cy),
                 content_w,
-                font_px,
+                body_px,
                 false,
                 clip,
                 offscreen,
@@ -4145,64 +4152,163 @@ impl VibenetApp {
         }
 
         if !msg.reactions.is_empty() {
-            let mut rx_pos = content_x;
-            for grp in &msg.reactions {
+            cy += 4.0 * s;
+            let row_h = 30.0 * s;
+            let emoji_px = 19.0 * s;
+            let count_px = 12.5 * s;
+            let attr_px = 12.0 * s;
+            let add_sz = 26.0 * s;
+            let total_rows = msg.reactions.len();
+            for (r_idx, grp) in msg.reactions.iter().enumerate() {
                 let mine = grp.member_ids.iter().any(|id| id == self_id);
-                let text = format!("{} {}", grp.emoji, grp.member_ids.len());
-                let w = self.renderer.measure_text(&text, 12.0 * s, mine).x + 16.0 * s;
-                let pill = Rect::new(rx_pos, cy, w, 24.0 * s);
+                let count_str = grp.member_ids.len().to_string();
+                let emoji_w = self
+                    .renderer
+                    .measure_text(&grp.emoji, emoji_px, false)
+                    .x
+                    .max(emoji_px);
+                let count_w = self.renderer.measure_text(&count_str, count_px, mine).x;
+                let pill_w = emoji_w + count_w + 22.0 * s;
+                let pill = Rect::new(content_x, cy, pill_w, row_h);
                 let hit = Hit::ToggleReaction {
                     message_id: msg.id.clone(),
                     emoji: grp.emoji.clone(),
                 };
+                let hovered = !offscreen && self.controls.is_hovered(&hit);
                 let pill_bg = if mine {
                     0x1f4d6e
-                } else if !offscreen && self.controls.is_hovered(&hit) {
+                } else if hovered {
                     0x273345
                 } else {
                     0x18202c
                 };
                 layer.rounded(
                     pill,
-                    [12.0 * s; 4],
+                    [row_h * 0.5; 4],
                     color(if mine { 0x3b8ec2 } else { 0x2a3647 }),
                     clip,
                 );
                 layer.rounded(
                     Rect::new(pill.x + 1.0, pill.y + 1.0, pill.width - 2.0, pill.height - 2.0),
-                    [11.0 * s; 4],
+                    [(row_h * 0.5 - 1.0).max(2.0); 4],
                     color(pill_bg),
                     clip,
                 );
                 self.renderer.centered_label(
                     layer,
-                    &text,
-                    pill,
-                    12.0 * s,
-                    color(if mine { 0xd8f1ff } else { 0xa9bacf }),
-                    mine,
+                    &grp.emoji,
+                    Rect::new(pill.x + 8.0 * s, pill.y, emoji_w, row_h),
+                    emoji_px,
+                    color(0xffffff),
+                    false,
                     true,
                     intersect(pill, clip),
                 );
-                if !offscreen {
-                    self.hit_rects.push((hit, intersect(pill, clip)));
-                }
-                rx_pos += w + 6.0 * s;
-            }
-            if !offscreen {
-                let add_r = Rect::new(rx_pos, cy, 24.0 * s, 24.0 * s);
-                self.paint_icon_button(
+                self.renderer.centered_label(
                     layer,
-                    Hit::OpenReactionPicker(msg.id.clone()),
-                    add_r,
-                    Icon::Smile,
-                    13.0 * s,
-                    true,
+                    &count_str,
+                    Rect::new(pill.x + 8.0 * s + emoji_w + 5.0 * s, pill.y, count_w + 2.0 * s, row_h),
+                    count_px,
+                    color(if mine { 0xd8f1ff } else { 0xb5c6db }),
+                    mine,
                     false,
-                    false,
-                    true,
-                    clip,
+                    intersect(pill, clip),
                 );
+
+                let names: Vec<String> = grp
+                    .member_ids
+                    .iter()
+                    .map(|id| {
+                        if let Some(m) = self.members.get(id) {
+                            format!("@{}", m.handle)
+                        } else if let Some(me) = &self.self_member
+                            && &me.id == id
+                        {
+                            format!("@{}", me.handle)
+                        } else {
+                            "@user".to_owned()
+                        }
+                    })
+                    .collect();
+
+                let is_last = r_idx + 1 == total_rows;
+                let attr_x = pill.x + pill.width + 10.0 * s;
+                let reserve_add = if is_last && !offscreen { add_sz + 8.0 * s } else { 0.0 };
+                let avail_w = (content_x + content_w - attr_x - reserve_add).max(0.0);
+                let mut shown = String::new();
+                let mut shown_count = 0usize;
+                for (ni, name) in names.iter().enumerate() {
+                    let sep = if ni == 0 { "" } else { ", " };
+                    let remaining = names.len().saturating_sub(ni + 1);
+                    let suffix = if remaining > 0 {
+                        format!(" +{remaining}")
+                    } else {
+                        String::new()
+                    };
+                    let candidate = format!("{shown}{sep}{name}{suffix}");
+                    if ni == 0 || self.renderer.measure_text(&candidate, attr_px, false).x <= avail_w {
+                        shown.push_str(sep);
+                        shown.push_str(name);
+                        shown_count = ni + 1;
+                    } else {
+                        break;
+                    }
+                }
+                let truncated = shown_count < names.len();
+                if truncated {
+                    let rem = names.len() - shown_count;
+                    if shown.is_empty() {
+                        shown = format!("+{rem}");
+                    } else {
+                        shown.push_str(&format!(" +{rem}"));
+                    }
+                }
+                let attr_w = self.renderer.measure_text(&shown, attr_px, false).x.min(avail_w);
+                if avail_w > 16.0 * s && !shown.is_empty() {
+                    self.renderer.centered_label(
+                        layer,
+                        &shown,
+                        Rect::new(attr_x, cy, avail_w, row_h),
+                        attr_px,
+                        color(0x93a8c2),
+                        false,
+                        false,
+                        clip,
+                    );
+                }
+                let row_hit_rect = Rect::new(
+                    pill.x,
+                    pill.y,
+                    (pill.width + 10.0 * s + attr_w).min(content_w - reserve_add),
+                    row_h,
+                );
+                if !offscreen {
+                    self.hit_rects.push((hit, intersect(row_hit_rect, clip)));
+                    if hovered && truncated {
+                        self.hovered_reaction_tooltip = Some((
+                            row_hit_rect,
+                            format!("{}  {}", grp.emoji, names.join(", ")),
+                        ));
+                    }
+                }
+                if is_last && !offscreen {
+                    let add_x = (attr_x + attr_w + 8.0 * s)
+                        .min(content_x + content_w - add_sz);
+                    let add_r = Rect::new(add_x, cy + (row_h - add_sz) * 0.5, add_sz, add_sz);
+                    self.paint_icon_button(
+                        layer,
+                        Hit::OpenReactionPicker(msg.id.clone()),
+                        add_r,
+                        Icon::Smile,
+                        14.0 * s,
+                        true,
+                        false,
+                        false,
+                        true,
+                        clip,
+                    );
+                }
+                cy += 34.0 * s;
             }
         }
     }
@@ -5378,6 +5484,31 @@ impl ChadApp for VibenetApp {
                     self.sidebar_open,
                     68.0 * scale,
                 );
+                if (self.modifiers.control_key() || self.modifiers.meta_key()) && dy.abs() > 0.0 {
+                    self.body_scroll.stop();
+                    self.sidebar_motion.stop();
+                    let steps = (dy / (64.0 * scale)).clamp(-2.0, 2.0);
+                    let factor = 1.08f32.powf(steps);
+                    if contains(layout.body, self.cursor) {
+                        let next = (self.store.clamped_chat_text_scale() * factor).clamp(0.65, 2.2);
+                        self.store.chat_text_scale = (next * 100.0).round() / 100.0;
+                        self.store.save();
+                        self.set_toast(format!(
+                            "Chat text {}%",
+                            (self.store.chat_text_scale * 100.0).round() as i32
+                        ));
+                    } else {
+                        let next = (self.store.clamped_ui_scale() * factor).clamp(0.65, 2.0);
+                        self.store.ui_scale = (next * 100.0).round() / 100.0;
+                        self.store.save();
+                        self.set_toast(format!(
+                            "UI scale {}%",
+                            (self.store.ui_scale * 100.0).round() as i32
+                        ));
+                    }
+                    ctx.request_redraw();
+                    return;
+                }
                 if contains(layout.sidebar, self.cursor) {
                     self.sidebar_scroll = self.sidebar_motion.scroll(
                         self.sidebar_scroll,
@@ -6929,8 +7060,13 @@ impl ChadApp for VibenetApp {
                 let md_h = if msg.body.trim().is_empty() {
                     0.0
                 } else {
+                    let body_px = if is_emoji_only_message(&msg.body) {
+                        font_px * 1.9
+                    } else {
+                        font_px
+                    };
                     self.renderer
-                        .markdown_height(&msg.id, &msg.body, content_w, font_px, false)
+                        .markdown_height(&msg.id, &msg.body, content_w, body_px, false)
                         + 2.0 * s
                 };
                 let mut att_h = 0.0;
@@ -6960,7 +7096,7 @@ impl ChadApp for VibenetApp {
                 let react_h = if msg.reactions.is_empty() {
                     0.0
                 } else {
-                    28.0 * s
+                    msg.reactions.len() as f32 * 34.0 * s + 4.0 * s
                 };
                 let row_h = (pad_top + reply_h + head_h + md_h + att_h + react_h + pad_bot)
                     .max(if grouped { 22.0 * s } else { avatar_d + 10.0 * s });
@@ -6975,6 +7111,7 @@ impl ChadApp for VibenetApp {
                 });
             }
             total_h += pad_y;
+            self.hovered_reaction_tooltip = None;
 
             let max_scroll = (total_h - body.height).max(0.0);
             self.body_max_scroll = max_scroll;
@@ -7208,14 +7345,51 @@ impl ChadApp for VibenetApp {
                     }
                 }
 
+                // Full reactor list tooltip when a reaction's inline attribution is truncated.
+                if let Some((anchor, tip)) = self.hovered_reaction_tooltip.clone() {
+                    layer.above();
+                    let tip_px = 12.0 * s;
+                    let tw = (self.renderer.measure_text(&tip, tip_px, false).x + 20.0 * s)
+                        .min((content_clip.width - 16.0 * s).max(80.0 * s));
+                    let th = 28.0 * s;
+                    let tx = anchor.x.clamp(
+                        content_clip.x + 8.0 * s,
+                        (content_clip.x + content_clip.width - tw - 8.0 * s)
+                            .max(content_clip.x + 8.0 * s),
+                    );
+                    let ty = if anchor.y - th - 6.0 * s >= content_clip.y + 4.0 * s {
+                        anchor.y - th - 6.0 * s
+                    } else {
+                        anchor.y + anchor.height + 6.0 * s
+                    };
+                    let tr = Rect::new(tx, ty, tw, th);
+                    layer.rounded(tr, [7.0 * s; 4], color(0x30425a), body);
+                    layer.rounded(
+                        Rect::new(tr.x + 1.0, tr.y + 1.0, tr.width - 2.0, tr.height - 2.0),
+                        [6.0 * s; 4],
+                        color(0x111824),
+                        body,
+                    );
+                    self.renderer.centered_label(
+                        &mut layer,
+                        &tip,
+                        Rect::new(tr.x + 10.0 * s, tr.y, tr.width - 20.0 * s, tr.height),
+                        tip_px,
+                        color(0xd8e8fa),
+                        false,
+                        false,
+                        intersect(tr, body),
+                    );
+                }
+
                 // Compact color emoji reaction picker popover.
                 if let Some((msg_id, row_rect)) = picker_anchor {
                     layer.above();
                     let cols = 5usize;
                     let rows = REACTION_PALETTE.len().div_ceil(cols);
-                    let cell = 30.0 * s;
-                    let gap = 3.0 * s;
-                    let pad = 7.0 * s;
+                    let cell = 38.0 * s;
+                    let gap = 4.0 * s;
+                    let pad = 8.0 * s;
                     let pw = pad * 2.0 + cols as f32 * cell + (cols.saturating_sub(1) as f32) * gap;
                     let ph = pad * 2.0 + rows as f32 * cell + (rows.saturating_sub(1) as f32) * gap;
                     let px = (row_rect.x + row_rect.width - pw - 14.0 * s).clamp(
@@ -7255,7 +7429,7 @@ impl ChadApp for VibenetApp {
                             &mut layer,
                             emoji,
                             cr,
-                            16.5 * s,
+                            21.0 * s,
                             color(0xffffff),
                             false,
                             true,
@@ -7298,13 +7472,16 @@ impl ChadApp for VibenetApp {
                         }
                         let row_tex_h = ((lay.row_h * tex_scale).ceil() as u32).max(2);
                         let tiles = row_tex_h.div_ceil(MAX_SLICE_H);
+                        let react_total: usize =
+                            msg.reactions.iter().map(|r| r.member_ids.len()).sum();
                         let tile_key = |t: u32| {
                             format!(
-                                "mini/{}/{}/{}/{}/{}/{}/{}/{}/{}/{tex_w}/{t}",
+                                "mini/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{tex_w}/{t}",
                                 msg.id,
                                 msg.edited_at.unwrap_or(0),
                                 msg.body.len(),
                                 msg.reactions.len(),
+                                react_total,
                                 lay.grouped as u8,
                                 att_stamp,
                                 row_w.to_bits(),
@@ -10118,6 +10295,36 @@ fn editor_for_hit_in<'a>(
 
 fn now_secs() -> f64 {
     Utc::now().timestamp_millis() as f64 / 1000.0
+}
+
+fn is_emoji_only_message(body: &str) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut count = 0usize;
+    for g in trimmed.graphemes(true) {
+        if g.chars().all(char::is_whitespace) {
+            continue;
+        }
+        let has_emoji = g.chars().any(|c| {
+            let u = c as u32;
+            (0x1F000..=0x1FAFF).contains(&u)
+                || (0x2600..=0x27BF).contains(&u)
+                || (0x2300..=0x23FF).contains(&u)
+                || c == '\u{FE0F}'
+                || c == '\u{200D}'
+        });
+        if !has_emoji || g.chars().any(|c| c.is_ascii_alphanumeric()) {
+            return false;
+        }
+        count += 1;
+        if count > 6 {
+            return false;
+        }
+    }
+    count > 0
 }
 
 fn is_text_previewable(att: &Attachment) -> bool {
