@@ -1,182 +1,117 @@
-//! 1-pole exponential wheel smoothing and clamping touch fling physics (ported from Tau).
-//! Uses millisecond timestamps from `chrono::Utc` so it works identically on native and wasm32.
+//! Wheel classification, 1-pole discrete-wheel smoothing, autoscroll, and minimap geometry.
 
+use chad::winit::event::MouseScrollDelta;
 use sanscale::{Rect, Vec2};
-use std::collections::VecDeque;
+use std::time::Duration;
+use web_time::Instant;
+
+/// Classifies discrete mouse-wheel notches vs precision touchpad / high-resolution wheel streams.
+///
+/// Precision streams (including Windows fractional `LineDelta` and web touchpad `PixelDelta`)
+/// pass straight through so platform-delivered touchpad inertia never gets a second synthetic fling.
+#[derive(Default)]
+pub struct WheelDecoder {
+    precision: Option<Instant>,
+}
+
+impl WheelDecoder {
+    pub fn decode(
+        &mut self,
+        delta: &MouseScrollDelta,
+        scale: f32,
+        dpr: f32,
+        now: Instant,
+    ) -> (f32, f32, bool) {
+        let in_burst = self
+            .precision
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_millis(200));
+        let fractional = |v: f32| (v - v.round()).abs() > 0.001;
+        let (dx, dy, precise) = match *delta {
+            MouseScrollDelta::LineDelta(x, y) => {
+                let is_precise =
+                    fractional(x) || fractional(y) || (x != 0.0 && y != 0.0) || in_burst;
+                (x * 48.0 * scale, y * 48.0 * scale, is_precise)
+            }
+            MouseScrollDelta::PixelDelta(p) => {
+                let px = p.x as f32;
+                let py = p.y as f32;
+                let is_precise = if cfg!(target_arch = "wasm32") {
+                    if in_burst || px.abs() > 0.01 {
+                        true
+                    } else {
+                        let ly = (py / dpr.max(0.5)).abs();
+                        let rounded = ly.round() as i32;
+                        let looks_like_notch = ly >= 48.0
+                            && (ly - ly.round()).abs() < 0.02
+                            && (rounded % 10 == 0 || rounded % 12 == 0 || rounded == 53);
+                        !looks_like_notch
+                    }
+                } else {
+                    true
+                };
+                (px, py, is_precise)
+            }
+            _ => (0.0, 0.0, false),
+        };
+        if precise {
+            self.precision = Some(now);
+        }
+        (dx, dy, precise)
+    }
+}
 
 #[derive(Default)]
 pub struct ScrollMotion {
-    pub velocity: f32,
-    wheel: Option<(f32, f64)>,
-    fling: Option<Fling>,
-    samples: VecDeque<(f64, f32)>,
-    direction: f32,
+    wheel: Option<f32>,
 }
 
 impl ScrollMotion {
     pub fn active(&self) -> bool {
-        self.wheel.is_some() || self.fling.is_some()
+        self.wheel.is_some()
     }
 
     pub fn stop(&mut self) {
-        *self = Self::default();
+        self.wheel = None;
     }
 
-    pub fn begin_drag(&mut self, position: f32, now_secs: f64) {
-        self.stop();
-        self.samples.push_back((now_secs, position));
-    }
-
-    pub fn sample(&mut self, position: f32, scale: f32, now_secs: f64) {
-        if let Some(&(last, previous)) = self.samples.back() {
-            if now_secs <= last {
-                return;
-            }
-            let delta = position - previous;
-            if (now_secs - last) > 0.040 || (delta.abs() > 3.0 * scale && self.direction * delta < 0.0) {
-                self.samples.clear();
-                self.samples.push_back((last, previous));
-            }
-            if delta.abs() > 3.0 * scale {
-                self.direction = delta.signum();
-            }
-        }
-        self.samples.push_back((now_secs, position));
-        while self.samples.len() > 20
-            || self
-                .samples
-                .front()
-                .is_some_and(|(t, _)| now_secs - *t > 0.100)
-        {
-            self.samples.pop_front();
-        }
-    }
-
-    pub fn end_drag(&mut self, now_secs: f64, scale: f32) {
-        self.velocity = self
-            .release_velocity(now_secs)
-            .clamp(-8000.0 * scale, 8000.0 * scale);
-        self.fling = Fling::new(self.velocity, scale);
-        if self.fling.is_none() {
-            self.velocity = 0.0;
-        }
-        self.samples.clear();
-    }
-
-    fn release_velocity(&self, now_secs: f64) -> f32 {
-        let (Some(&(first, _)), Some(&(last, _))) = (self.samples.front(), self.samples.back())
-        else {
-            return 0.0;
-        };
-        if (now_secs - last) > 0.080 || (last - first) < 0.008 {
-            return 0.0;
-        }
-        let (mut t, mut p, mut tt, mut tp) = (0.0, 0.0, 0.0, 0.0);
-        for &(at, position) in &self.samples {
-            let time = -(last - at);
-            let position = position as f64;
-            t += time;
-            p += position;
-            tt += time * time;
-            tp += time * position;
-        }
-        let n = self.samples.len() as f64;
-        let denom = tt - t * t / n;
-        if denom.abs() < 1e-12 {
-            return 0.0;
-        }
-        ((tp - t * p / n) / denom) as f32
-    }
-
-    /// Precision touchpad deltas pass straight through; discrete wheel notches target a
-    /// 1-pole exponential filter (`tau = 0.065s`) without inventing extra fling momentum.
-    pub fn scroll(&mut self, value: f32, max: f32, amount: f32, precise: bool, now_secs: f64) -> f32 {
+    /// Precision touchpad deltas pass straight through; discrete wheel notches ease into a
+    /// 1-pole exponential target (`tau = 0.055s`) without inventing extra fling momentum.
+    pub fn scroll(&mut self, value: f32, max: f32, amount: f32, precise: bool) -> f32 {
         if !amount.is_finite() || amount == 0.0 {
             return value;
         }
-        let target = self.wheel.map_or(value, |(t, _)| t);
-        self.stop();
         if precise {
+            self.wheel = None;
             return (value + amount).clamp(0.0, max);
         }
+        let target = self.wheel.unwrap_or(value);
         let base = if (target - value) * amount < 0.0 {
             value
         } else {
             target
         };
-        let target = (base + amount).clamp(0.0, max);
-        if target != value {
-            self.wheel = Some((target, now_secs));
-        }
+        let next_target = (base + amount).clamp(0.0, max);
+        self.wheel = (next_target != value).then_some(next_target);
         value
     }
 
-    pub fn advance(&mut self, value: f32, max: f32, dt: f32, scale: f32, now_secs: f64) -> f32 {
-        let mut next = value;
-        if let Some((target, last)) = self.wheel {
-            let target = target.clamp(0.0, max);
-            let elapsed = ((now_secs - last).max(0.0) as f32).min(0.1);
-            next += (target - value) * (1.0 - (-elapsed / 0.065).exp());
-            let settled = (target - next).abs() < 0.25 * scale;
-            if settled {
-                next = target;
-            }
-            self.wheel = (!settled).then_some((target, now_secs));
+    pub fn advance(&mut self, value: f32, max: f32, dt: f32, scale: f32) -> f32 {
+        let Some(target) = self.wheel else {
+            return value;
+        };
+        let target = target.clamp(0.0, max);
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        let mut next = value + (target - value) * (1.0 - (-dt / 0.055).exp());
+        let settled = (target - next).abs() < 0.25 * scale;
+        if settled {
+            next = target;
         }
-        if let Some(fling) = &mut self.fling {
-            let delta = fling.advance(if dt.is_finite() { dt.max(0.0) } else { 0.0 });
-            next = (next + delta).clamp(0.0, max);
-            self.velocity = fling.velocity();
-            if fling.elapsed >= fling.duration
-                || (next <= 0.0 && self.velocity < 0.0)
-                || (next >= max && self.velocity > 0.0)
-            {
-                self.fling = None;
-                self.velocity = 0.0;
-            }
-        }
+        self.wheel = (!settled).then_some(target);
         next
-    }
-}
-
-struct Fling {
-    initial_velocity: f32,
-    duration: f32,
-    elapsed: f32,
-}
-
-impl Fling {
-    const RATE: f32 = 2.3582018;
-
-    fn new(velocity: f32, scale: f32) -> Option<Self> {
-        let logical_velocity = velocity / scale;
-        if !logical_velocity.is_finite() || logical_velocity.abs() < 50.0 {
-            return None;
-        }
-        let reference_velocity = 0.015 * (9.80665 * 39.37 * 160.0 * 0.84) / 0.35;
-        let duration = Self::RATE
-            * 0.35
-            * (logical_velocity.abs() / reference_velocity).powf(1.0 / (Self::RATE - 1.0));
-        Some(Self {
-            initial_velocity: velocity,
-            duration,
-            elapsed: 0.0,
-        })
-    }
-
-    fn remaining(&self) -> f32 {
-        (1.0 - self.elapsed / self.duration).max(0.0)
-    }
-
-    fn velocity(&self) -> f32 {
-        self.initial_velocity * self.remaining().powf(Self::RATE - 1.0)
-    }
-
-    fn advance(&mut self, dt: f32) -> f32 {
-        let before = self.remaining().powf(Self::RATE);
-        self.elapsed = (self.elapsed + dt).min(self.duration);
-        self.initial_velocity * self.duration / Self::RATE
-            * (before - self.remaining().powf(Self::RATE))
     }
 }
 
@@ -454,16 +389,14 @@ mod tests {
     fn wheel_uses_one_pole_exponential_filter_and_settles() {
         let mut m = ScrollMotion::default();
         let mut y = 0.0;
-        let mut t = 10.0;
-        y = m.scroll(y, 1000.0, 120.0, false, t);
+        y = m.scroll(y, 1000.0, 120.0, false);
         assert_eq!(y, 0.0);
         assert!(m.active());
 
         // Advance at 60 fps and verify monotonic convergence to 120.0.
         let mut prev = y;
         for _ in 0..40 {
-            t += 1.0 / 60.0;
-            y = m.advance(y, 1000.0, 1.0 / 60.0, 1.0, t);
+            y = m.advance(y, 1000.0, 1.0 / 60.0, 1.0);
             assert!(y >= prev && y <= 120.0);
             prev = y;
         }
@@ -475,16 +408,41 @@ mod tests {
     fn wheel_reversal_cancels_remaining_target_immediately() {
         let mut m = ScrollMotion::default();
         let mut y = 200.0;
-        y = m.scroll(y, 1000.0, 120.0, false, 1.0);
-        y = m.advance(y, 1000.0, 0.016, 1.0, 1.016);
+        y = m.scroll(y, 1000.0, 120.0, false);
+        y = m.advance(y, 1000.0, 0.016, 1.0);
         assert!(y > 200.0 && y < 320.0);
         let y_mid = y;
         // Reverse scroll starts from current visual y, not the unreached 320 target.
-        y = m.scroll(y, 1000.0, -100.0, false, 1.020);
-        for i in 1..=40 {
-            y = m.advance(y, 1000.0, 0.016, 1.0, 1.020 + i as f64 * 0.016);
+        y = m.scroll(y, 1000.0, -100.0, false);
+        for _ in 1..=40 {
+            y = m.advance(y, 1000.0, 0.016, 1.0);
         }
         assert!((y - (y_mid - 100.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn wheel_decoder_keeps_windows_touchpad_burst_precision_without_second_fling() {
+        let mut d = WheelDecoder::default();
+        let t0 = Instant::now();
+        let (_, dy0, p0) = d.decode(&MouseScrollDelta::LineDelta(0.0, -0.25), 1.0, 1.0, t0);
+        assert!(p0);
+        assert!((dy0 + 12.0).abs() < 0.01);
+        // Subsequent whole-number LineDelta inside 200ms burst stays precision.
+        let (_, _, p1) = d.decode(
+            &MouseScrollDelta::LineDelta(0.0, -3.0),
+            1.0,
+            1.0,
+            t0 + Duration::from_millis(16),
+        );
+        assert!(p1);
+        // After 200ms idle, integer LineDelta returns to discrete wheel notch smoothing.
+        let (_, _, p2) = d.decode(
+            &MouseScrollDelta::LineDelta(0.0, -3.0),
+            1.0,
+            1.0,
+            t0 + Duration::from_millis(300),
+        );
+        assert!(!p2);
     }
 
     #[test]

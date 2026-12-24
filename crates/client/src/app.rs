@@ -6,7 +6,9 @@ use crate::{
         VoiceBridge, extract_video_poster, open_temp_file, open_url, read_clipboard_png, save_file,
     },
     render::{FontPack, Layer, Renderer, avatar_color, color, color_alpha, contains, intersect},
-    scroll::{Autoscroll, MinimapGeometry, MinimapState, ScrollMotion, minimap_strip_width},
+    scroll::{
+        Autoscroll, MinimapGeometry, MinimapState, ScrollMotion, WheelDecoder, minimap_strip_width,
+    },
     storage::{
         ClientStore, ServerProfile, clear_web_invite_hash, copy_to_clipboard, initial_web_invite,
         initial_web_origin, read_from_clipboard,
@@ -17,8 +19,7 @@ use chad::{
     ChadApp, Ctx, Waker, wgpu,
     winit::{
         event::{
-            ButtonSource, ElementState, Ime, MouseButton, MouseScrollDelta, PointerSource,
-            WindowEvent,
+            ButtonSource, ElementState, Ime, MouseButton, PointerSource, WindowEvent,
         },
         keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     },
@@ -337,6 +338,7 @@ pub struct VibenetApp {
     scroll_y: f32,
     body_max_scroll: f32,
     body_scroll: ScrollMotion,
+    wheel_decoder: WheelDecoder,
     touch_fling: chad::KineticScroll<TouchScrollTarget>,
     autoscroll: Option<Autoscroll>,
     minimap: MinimapState,
@@ -462,6 +464,7 @@ impl VibenetApp {
             scroll_y: 0.0,
             body_max_scroll: 0.0,
             body_scroll: ScrollMotion::default(),
+            wheel_decoder: WheelDecoder::default(),
             touch_fling: chad::KineticScroll::default(),
             autoscroll: None,
             minimap: MinimapState::default(),
@@ -4255,7 +4258,7 @@ impl ChadApp for VibenetApp {
             let prev = self.scroll_y;
             self.scroll_y = self
                 .body_scroll
-                .advance(self.scroll_y, self.body_max_scroll, ctx.dt, scale, now);
+                .advance(self.scroll_y, self.body_max_scroll, ctx.dt, scale);
             if self.scroll_y > prev && self.scroll_y >= self.body_max_scroll - 1.0 {
                 self.stick_to_bottom = true;
             }
@@ -4267,7 +4270,6 @@ impl ChadApp for VibenetApp {
                 self.sidebar_max_scroll,
                 ctx.dt,
                 scale,
-                now,
             );
             animated = true;
         }
@@ -5330,22 +5332,14 @@ impl ChadApp for VibenetApp {
             WindowEvent::MouseWheel { delta, .. } => {
                 self.autoscroll = None;
                 self.minimap.jump_target = None;
+                self.touch_fling.cancel();
                 let scale = self.effective_scale(ctx);
-                let (dx, dy, precise) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x * 64.0 * scale, y * 64.0 * scale, false),
-                    MouseScrollDelta::PixelDelta(p) => {
-                        let px = p.x as f32;
-                        let py = p.y as f32;
-                        // Browser mouse wheels emit discrete ~100px PixelDelta ticks; filter them with the 1-pole filter.
-                        let is_precise = if cfg!(target_arch = "wasm32") {
-                            py.abs() < 40.0 && px.abs() < 40.0
-                        } else {
-                            true
-                        };
-                        (px, py, is_precise)
-                    }
-                    _ => (0.0, 0.0, false),
-                };
+                let (dx, dy, precise) = self.wheel_decoder.decode(
+                    &delta,
+                    scale,
+                    ctx.scale_factor() as f32,
+                    web_time::Instant::now(),
+                );
                 if self.media_viewer.as_ref().is_some_and(|v| !v.web_video_active) {
                     if dy.abs() > 0.0 {
                         let steps = (dy / (80.0 * scale)).clamp(-2.0, 2.0);
@@ -5384,14 +5378,12 @@ impl ChadApp for VibenetApp {
                     self.sidebar_open,
                     68.0 * scale,
                 );
-                let now = now_secs();
                 if contains(layout.sidebar, self.cursor) {
                     self.sidebar_scroll = self.sidebar_motion.scroll(
                         self.sidebar_scroll,
                         self.sidebar_max_scroll,
                         -dy,
                         precise,
-                        now,
                     );
                 } else if contains(layout.body, self.cursor) {
                     if dy > 0.0 {
@@ -5403,7 +5395,6 @@ impl ChadApp for VibenetApp {
                         self.body_max_scroll,
                         -dy,
                         precise,
-                        now,
                     );
                     if self.scroll_y > prev && self.scroll_y >= self.body_max_scroll - 1.0 {
                         self.stick_to_bottom = true;
