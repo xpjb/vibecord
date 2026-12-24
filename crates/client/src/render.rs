@@ -158,6 +158,29 @@ impl Layer {
         self.image_sub(id, rect, uv, corners, 0, clip);
     }
 
+    pub fn image_contain(
+        &mut self,
+        id: String,
+        rect: Rect,
+        img_size: (u32, u32),
+        corners: [f32; 4],
+        clip: Rect,
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 || img_size.0 == 0 || img_size.1 == 0 {
+            return;
+        }
+        let scale = (rect.width / img_size.0 as f32).min(rect.height / img_size.1 as f32);
+        let dw = (img_size.0 as f32 * scale).max(1.0);
+        let dh = (img_size.1 as f32 * scale).max(1.0);
+        let dst = Rect::new(
+            rect.x + (rect.width - dw) * 0.5,
+            rect.y + (rect.height - dh) * 0.5,
+            dw,
+            dh,
+        );
+        self.image_rounded(id, dst, corners, clip);
+    }
+
     pub fn image_sub(
         &mut self,
         id: String,
@@ -406,9 +429,13 @@ pub struct Selection {
     pub focus: TextPoint,
 }
 
+const INLINE_EMOJI_PLACEHOLDER: &str = "\u{00A0}\u{00A0}\u{00A0}\u{00A0}";
+
 struct CachedMarkdown {
     source_hash: u64,
+    emoji_version: u64,
     source: String,
+    inline_emojis: Vec<(std::ops::Range<usize>, String, String)>,
     doc: Document,
     preview: Preview,
 }
@@ -429,6 +456,8 @@ pub struct Renderer {
     pub mono: FontChainHandle,
     images: HashMap<String, CachedImage>,
     gifs: HashMap<String, AnimatedGif>,
+    custom_emojis: HashMap<String, String>,
+    custom_emoji_version: u64,
     minimap: HashMap<String, CachedMinimapImage>,
     minimap_bytes: usize,
     minimap_clock: u64,
@@ -766,6 +795,8 @@ impl Renderer {
             mono,
             images: HashMap::new(),
             gifs: HashMap::new(),
+            custom_emojis: HashMap::new(),
+            custom_emoji_version: 0,
             minimap: HashMap::new(),
             minimap_bytes: 0,
             minimap_clock: 0,
@@ -1525,6 +1556,13 @@ impl Renderer {
         rect.y + rect.height * 0.5 - (baseline - 0.36) * size
     }
 
+    pub fn set_custom_emojis(&mut self, map: HashMap<String, String>) {
+        if self.custom_emojis != map {
+            self.custom_emojis = map;
+            self.custom_emoji_version = self.custom_emoji_version.wrapping_add(1);
+        }
+    }
+
     pub fn markdown_height(
         &mut self,
         key: &str,
@@ -1535,30 +1573,102 @@ impl Renderer {
     ) -> f32 {
         let width = width.max(32.0);
         let hash = fnv1a(body.as_bytes());
+        let emoji_ver = self.custom_emoji_version;
         let theme = Theme {
             alternate: alternate_theme,
             italic: true,
         };
-        if !self.markdown.contains_key(key) {
-            let ns = self.next_namespace;
-            self.next_namespace = self.next_namespace.wrapping_add(1).max(1);
-            self.markdown.insert(
-                key.to_owned(),
-                CachedMarkdown {
-                    source_hash: hash,
-                    source: body.to_owned(),
-                    doc: Document::new(body),
-                    preview: Preview::new(ns),
-                },
-            );
+        let needs_rebuild = match self.markdown.get(key) {
+            Some(entry) => entry.source_hash != hash || entry.emoji_version != emoji_ver,
+            None => true,
+        };
+        if needs_rebuild {
+            let mut display = String::with_capacity(body.len());
+            let mut inline_emojis: Vec<(std::ops::Range<usize>, String, String)> = Vec::new();
+            if self.custom_emojis.is_empty() || !body.contains(':') {
+                display.push_str(body);
+            } else {
+                let bytes = body.as_bytes();
+                let mut i = 0usize;
+                let mut in_fence = false;
+                let mut in_inline_code = false;
+                while i < bytes.len() {
+                    if !in_inline_code && bytes[i..].starts_with(b"```") {
+                        in_fence = !in_fence;
+                        display.push_str("```");
+                        i += 3;
+                        continue;
+                    }
+                    if !in_fence && bytes[i] == b'`' {
+                        in_inline_code = !in_inline_code;
+                        display.push('`');
+                        i += 1;
+                        continue;
+                    }
+                    if !in_fence
+                        && !in_inline_code
+                        && (bytes[i..].starts_with(b"https://") || bytes[i..].starts_with(b"http://"))
+                    {
+                        let start = i;
+                        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        display.push_str(&body[start..i]);
+                        continue;
+                    }
+                    if !in_fence && !in_inline_code && bytes[i] == b':' {
+                        let start = i + 1;
+                        let mut end = start;
+                        while end < bytes.len()
+                            && end - start < 32
+                            && (bytes[end].is_ascii_alphanumeric()
+                                || bytes[end] == b'_'
+                                || bytes[end] == b'-')
+                        {
+                            end += 1;
+                        }
+                        if end - start >= 2 && end < bytes.len() && bytes[end] == b':' {
+                            let lower = body[start..end].to_ascii_lowercase();
+                            if let Some(att_id) = self.custom_emojis.get(&lower) {
+                                let d_start = display.len();
+                                display.push_str(INLINE_EMOJI_PLACEHOLDER);
+                                let d_end = display.len();
+                                inline_emojis.push((d_start..d_end, att_id.clone(), lower));
+                                i = end + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    let ch = body[i..].chars().next().unwrap();
+                    display.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if let Some(entry) = self.markdown.get_mut(key) {
+                entry.preview.release(&mut self.text);
+                entry.doc = Document::new(&display);
+                entry.source = display;
+                entry.inline_emojis = inline_emojis;
+                entry.source_hash = hash;
+                entry.emoji_version = emoji_ver;
+            } else {
+                let ns = self.next_namespace;
+                self.next_namespace = self.next_namespace.wrapping_add(1).max(1);
+                let doc = Document::new(&display);
+                self.markdown.insert(
+                    key.to_owned(),
+                    CachedMarkdown {
+                        source_hash: hash,
+                        emoji_version: emoji_ver,
+                        source: display,
+                        inline_emojis,
+                        doc,
+                        preview: Preview::new(ns),
+                    },
+                );
+            }
         }
         let entry = self.markdown.get_mut(key).unwrap();
-        if entry.source_hash != hash {
-            entry.preview.release(&mut self.text);
-            entry.source = body.to_owned();
-            entry.doc = Document::new(body);
-            entry.source_hash = hash;
-        }
         entry
             .preview
             .sync(&entry.doc, &mut self.text, self.faces, theme, width, size);
@@ -1738,7 +1848,21 @@ impl Renderer {
             .filter_map(|key| {
                 let range = self.selection_range(key)?;
                 let m = self.markdown.get(key)?;
-                Some(m.preview.copy_selection(&m.doc, range))
+                let mut text = m.preview.copy_selection(&m.doc, range.clone());
+                if !m.inline_emojis.is_empty() {
+                    let mut search_from = 0usize;
+                    for (r, _, name) in &m.inline_emojis {
+                        if r.start < range.end && r.end > range.start
+                            && let Some(pos) = text[search_from..].find(INLINE_EMOJI_PLACEHOLDER)
+                        {
+                            let at = search_from + pos;
+                            let rep = format!(":{name}:");
+                            text.replace_range(at..at + INLINE_EMOJI_PLACEHOLDER.len(), &rep);
+                            search_from = at + rep.len();
+                        }
+                    }
+                }
+                Some(text)
             })
             .collect();
         (!parts.is_empty()).then(|| parts.join("\n\n"))
@@ -1878,6 +2002,34 @@ impl Renderer {
         }
         for d in &scene.over {
             layer.rect(d.rect, d.color, clip);
+        }
+        for (range, att_id, _) in &entry.inline_emojis {
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for d in entry
+                .preview
+                .selection(&scene, &self.text, &entry.doc, range.clone())
+            {
+                if d.rect.width > 0.0 && d.rect.height > 0.0 {
+                    min_x = min_x.min(d.rect.x);
+                    min_y = min_y.min(d.rect.y);
+                    max_x = max_x.max(d.rect.x + d.rect.width);
+                    max_y = max_y.max(d.rect.y + d.rect.height);
+                }
+            }
+            if max_x > min_x && max_y > min_y {
+                let cx = (min_x + max_x) * 0.5;
+                let cy = (min_y + max_y) * 0.5;
+                let side = ((max_y - min_y) * 1.15).max(max_x - min_x);
+                let box_rect = Rect::new(cx - side * 0.5, cy - side * 0.5, side, side);
+                if let Some(img_size) = self.images.get(att_id).map(|i| i.size) {
+                    layer.image_contain(att_id.clone(), box_rect, img_size, [2.0; 4], clip);
+                } else {
+                    layer.rounded(box_rect, [4.0; 4], color(0x253041), clip);
+                }
+            }
         }
         if !offscreen {
             self.scenes.insert(key.to_owned(), (scene, clip));

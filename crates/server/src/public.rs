@@ -333,6 +333,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
         .store
         .list_pinned_thread_ids(&member.id)
         .unwrap_or_default();
+    let custom_emojis = state.store.list_custom_emojis().unwrap_or_default();
 
     if send_ws_frame(
         &mut ws_tx,
@@ -347,6 +348,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
             ice_servers: state.ice_servers.clone(),
             recent_threads,
             pinned_thread_ids,
+            custom_emojis,
         },
     )
     .await
@@ -720,6 +722,36 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                         ) {
                             Ok(thread) => {
                                 state.hub.broadcast(ServerFrame::ThreadUpdated { thread });
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
+                    ClientFrame::CreateEmoji {
+                        name,
+                        attachment_id,
+                    } => match state
+                        .store
+                        .create_custom_emoji(&member.id, &name, &attachment_id)
+                    {
+                        Ok(emoji) => {
+                            state.hub.broadcast(ServerFrame::EmojiCreated { emoji });
+                        }
+                        Err(err) => {
+                            let (code, message) = error_code_msg(err);
+                            state
+                                .hub
+                                .send_to(session_id, ServerFrame::Error { code, message });
+                        }
+                    },
+                    ClientFrame::DeleteEmoji { emoji_id } => {
+                        match state.store.delete_custom_emoji(&emoji_id, &member.id) {
+                            Ok(()) => {
+                                state.hub.broadcast(ServerFrame::EmojiDeleted { emoji_id });
                             }
                             Err(err) => {
                                 let (code, message) = error_code_msg(err);

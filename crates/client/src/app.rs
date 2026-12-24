@@ -39,8 +39,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 use vibenet_proto::{
-    Attachment, Channel, ChannelKind, ClientFrame, IceServer, Member, MemberKind, Message,
-    PairDeviceResponse, ServerFrame, Thread, VoiceParticipant, normalize_handle,
+    Attachment, Channel, ChannelKind, ClientFrame, CustomEmoji, IceServer, Member, MemberKind,
+    Message, PairDeviceResponse, ServerFrame, Thread, VoiceParticipant, normalize_emoji_name,
+    normalize_handle,
 };
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -117,6 +118,7 @@ enum UploadTarget {
     Avatar,
     ForumThumbnail,
     ForumAttachment,
+    CustomEmoji,
 }
 
 struct MediaViewer {
@@ -245,6 +247,11 @@ enum Modal {
         error: Option<String>,
         busy: bool,
     },
+    EmojiManager {
+        name: Editor,
+        attachment: Option<Attachment>,
+        error: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -278,6 +285,7 @@ pub struct VibenetApp {
     self_device_id: Option<String>,
     ice_servers: Vec<IceServer>,
     channels: Vec<Channel>,
+    custom_emojis: Vec<CustomEmoji>,
     members: HashMap<String, Member>,
     online_members: HashSet<String>,
     voice_participants: Vec<VoiceParticipant>,
@@ -408,6 +416,7 @@ impl VibenetApp {
             self_device_id: None,
             ice_servers: Vec::new(),
             channels: Vec::new(),
+            custom_emojis: Vec::new(),
             members: HashMap::new(),
             online_members: HashSet::new(),
             voice_participants: Vec::new(),
@@ -803,6 +812,8 @@ impl VibenetApp {
         self.conn_state = ConnState::Connecting;
         self.status_line = format!("Connecting to {}...", profile.name);
         self.channels.clear();
+        self.custom_emojis.clear();
+        self.renderer.set_custom_emojis(HashMap::new());
         self.members.clear();
         self.online_members.clear();
         self.voice_participants.clear();
@@ -1199,7 +1210,10 @@ impl VibenetApp {
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         {
             let mut dialog = rfd::FileDialog::new();
-            if matches!(target, UploadTarget::Avatar | UploadTarget::ForumThumbnail) {
+            if matches!(
+                target,
+                UploadTarget::Avatar | UploadTarget::ForumThumbnail | UploadTarget::CustomEmoji
+            ) {
                 dialog = dialog.add_filter(
                     "Images",
                     &["png", "jpg", "jpeg", "webp", "gif", "avif", "bmp"],
@@ -1227,6 +1241,7 @@ impl VibenetApp {
                     self.set_toast(match target {
                         UploadTarget::Avatar => "Uploading profile picture...".into(),
                         UploadTarget::ForumThumbnail => "Uploading thumbnail...".into(),
+                        UploadTarget::CustomEmoji => "Uploading custom emoji...".into(),
                         _ => "Uploading attachment...".into(),
                     });
                 }
@@ -1236,7 +1251,9 @@ impl VibenetApp {
         {
             let _ = profile;
             let mime_filter = match target {
-                UploadTarget::Avatar | UploadTarget::ForumThumbnail => "image/*",
+                UploadTarget::Avatar | UploadTarget::ForumThumbnail | UploadTarget::CustomEmoji => {
+                    "image/*"
+                }
                 _ => "*/*",
             };
             let actions = self.local_actions.clone();
@@ -1551,6 +1568,8 @@ impl VibenetApp {
                         Some(UploadTarget::Feedback)
                     } else if matches!(self.modal, Some(Modal::Settings { .. })) {
                         Some(UploadTarget::Avatar)
+                    } else if matches!(self.modal, Some(Modal::EmojiManager { .. })) {
+                        Some(UploadTarget::CustomEmoji)
                     } else if self.modal.is_none()
                         && self.forum_compose_open
                         && self.active_thread_id.is_none()
@@ -1579,6 +1598,7 @@ impl VibenetApp {
                             self.set_toast(match target {
                                 UploadTarget::Avatar => "Uploading pasted avatar...".into(),
                                 UploadTarget::ForumThumbnail => "Uploading pasted thumbnail...".into(),
+                                UploadTarget::CustomEmoji => "Uploading pasted emoji...".into(),
                                 _ => "Uploading pasted image...".into(),
                             });
                         } else if let Some(Modal::Feedback { error, .. }) = &mut self.modal {
@@ -1610,6 +1630,7 @@ impl VibenetApp {
                         self.set_toast(match self.upload_target {
                             UploadTarget::Avatar => "Uploading profile picture...".into(),
                             UploadTarget::ForumThumbnail => "Uploading thumbnail...".into(),
+                            UploadTarget::CustomEmoji => "Uploading custom emoji...".into(),
                             _ => "Uploading attachment...".into(),
                         });
                     }
@@ -1808,6 +1829,45 @@ impl VibenetApp {
                         self.ensure_attachment_download(&att);
                         self.set_toast(format!("Attached {}", att.filename));
                         self.forum_attachments.push(att);
+                    } else if self.upload_target == UploadTarget::CustomEmoji
+                        && matches!(self.modal, Some(Modal::EmojiManager { .. }))
+                    {
+                        self.upload_target = UploadTarget::Composer;
+                        if !att.is_image() {
+                            if let Some(Modal::EmojiManager { error, .. }) = &mut self.modal {
+                                *error = Some("Custom emoji must be an image or GIF".into());
+                            }
+                        } else {
+                            self.ensure_attachment_download(&att);
+                            let stem: String = att
+                                .filename
+                                .rsplit_once('.')
+                                .map(|(s, _)| s)
+                                .unwrap_or(&att.filename)
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                        c.to_ascii_lowercase()
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .take(32)
+                                .collect();
+                            if let Some(Modal::EmojiManager {
+                                name,
+                                attachment,
+                                error,
+                            }) = &mut self.modal
+                            {
+                                if name.text.trim().is_empty() && stem.len() >= 2 {
+                                    name.set(stem);
+                                }
+                                *attachment = Some(att);
+                                *error = None;
+                            }
+                            self.set_toast("Emoji image ready".into());
+                        }
                     } else if let Some(Modal::Feedback {
                         attachments, error, ..
                     }) = &mut self.modal
@@ -1972,6 +2032,8 @@ impl VibenetApp {
                         *busy = false;
                     } else if let Some(Modal::Settings { pair_status, .. }) = &mut self.modal {
                         *pair_status = Some(msg);
+                    } else if let Some(Modal::EmojiManager { error, .. }) = &mut self.modal {
+                        *error = Some(msg);
                     } else {
                         self.set_toast(msg);
                     }
@@ -1997,6 +2059,7 @@ impl VibenetApp {
                 ice_servers,
                 recent_threads,
                 pinned_thread_ids,
+                custom_emojis,
             } => {
                 self.connected = true;
                 if self.pending_web_invite.take().is_some() {
@@ -2055,6 +2118,8 @@ impl VibenetApp {
                 );
 
                 self.channels = channels;
+                self.custom_emojis = custom_emojis;
+                self.sync_custom_emojis();
                 let avatar_ids: Vec<String> = members
                     .iter()
                     .filter_map(|m| m.avatar_attachment_id.clone())
@@ -2432,6 +2497,35 @@ impl VibenetApp {
             } => {
                 self.voice.handle_signal(&from_device_id, &payload);
             }
+            ServerFrame::EmojiCreated { emoji } => {
+                let is_mine = self
+                    .self_member
+                    .as_ref()
+                    .is_some_and(|m| m.id == emoji.creator_id);
+                let name_label = emoji.name.clone();
+                if let Some(pos) = self.custom_emojis.iter().position(|e| e.id == emoji.id) {
+                    self.custom_emojis[pos] = emoji;
+                } else {
+                    self.custom_emojis.push(emoji);
+                }
+                self.sync_custom_emojis();
+                if is_mine
+                    && let Some(Modal::EmojiManager {
+                        name,
+                        attachment,
+                        error,
+                    }) = &mut self.modal
+                {
+                    name.clear();
+                    *attachment = None;
+                    *error = None;
+                    self.set_toast(format!("Added :{name_label}:"));
+                }
+            }
+            ServerFrame::EmojiDeleted { emoji_id } => {
+                self.custom_emojis.retain(|e| e.id != emoji_id);
+                self.sync_custom_emojis();
+            }
             ServerFrame::Error { code, message } => {
                 if !self.connected
                     && matches!(
@@ -2458,12 +2552,63 @@ impl VibenetApp {
                     if let Some(Modal::Settings { handle_status, .. }) = &mut self.modal {
                         *handle_status = Some(message);
                     }
+                } else if matches!(self.modal, Some(Modal::EmojiManager { .. })) {
+                    if let Some(Modal::EmojiManager { error, .. }) = &mut self.modal {
+                        *error = Some(message);
+                    }
                 } else {
                     self.set_toast(message);
                 }
             }
             ServerFrame::Pong => {}
         }
+    }
+
+    fn sync_custom_emojis(&mut self) {
+        self.custom_emojis.sort_by(|a, b| a.name.cmp(&b.name));
+        let ids: Vec<String> = self
+            .custom_emojis
+            .iter()
+            .map(|e| e.attachment_id.clone())
+            .collect();
+        for id in ids {
+            self.ensure_attachment_id_download(&id);
+        }
+        let map: HashMap<String, String> = self
+            .custom_emojis
+            .iter()
+            .map(|e| (e.name.clone(), e.attachment_id.clone()))
+            .collect();
+        self.renderer.set_custom_emojis(map);
+    }
+
+    fn composer_emoji_prefix(&self) -> Option<(usize, String)> {
+        if self.modal.is_some()
+            || self.focus != Focus::Composer
+            || self.custom_emojis.is_empty()
+            || self.active_stream_key().is_none()
+        {
+            return None;
+        }
+        let caret = self.composer.caret_byte().min(self.composer.text.len());
+        let before = self.composer.text.get(..caret)?;
+        let colon = before.rfind(':')?;
+        if colon > 0 {
+            let prev = before[..colon].chars().next_back()?;
+            if !prev.is_whitespace() && !matches!(prev, '(' | '[' | '{' | '*' | '_' | '~') {
+                return None;
+            }
+        }
+        let query = &before[colon + 1..];
+        if query.is_empty()
+            || query.len() > 32
+            || !query
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        Some((colon, query.to_ascii_lowercase()))
     }
 
     fn ensure_image_downloads(&mut self, attachments: &[Attachment]) {
@@ -2527,6 +2672,10 @@ impl VibenetApp {
                 bytes: Vec<u8>,
                 stream_key: StreamKey,
                 caption: String,
+            },
+            CreateEmoji {
+                name: String,
+                attachment_id: String,
             },
         }
         let mut action = Action::None;
@@ -2681,6 +2830,28 @@ impl VibenetApp {
                         caption: caption.text.trim().to_owned(),
                     };
                 }
+                Modal::EmojiManager {
+                    name,
+                    attachment,
+                    error,
+                } => {
+                    let Some(att) = attachment.as_ref() else {
+                        *error = Some("Pick or paste an image or GIF first".into());
+                        return;
+                    };
+                    match normalize_emoji_name(&name.text) {
+                        Ok(normalized) => {
+                            *error = None;
+                            action = Action::CreateEmoji {
+                                name: normalized,
+                                attachment_id: att.id.clone(),
+                            };
+                        }
+                        Err(msg) => {
+                            *error = Some(msg.into());
+                        }
+                    }
+                }
             }
         }
         match action {
@@ -2744,6 +2915,16 @@ impl VibenetApp {
                     mime,
                     bytes,
                 });
+            }
+            Action::CreateEmoji {
+                name,
+                attachment_id,
+            } => {
+                self.net
+                    .send(NetCommand::Send(ClientFrame::CreateEmoji {
+                        name,
+                        attachment_id,
+                    }));
             }
         }
     }
@@ -3065,6 +3246,48 @@ impl VibenetApp {
                         message_id,
                         emoji,
                     }));
+            }
+            Hit::OpenEmojiManager => {
+                self.reaction_picker_msg = None;
+                self.mobile_action_msg = None;
+                self.modal = Some(Modal::EmojiManager {
+                    name: Editor::single(""),
+                    attachment: None,
+                    error: None,
+                });
+                self.focus = Focus::ModalField;
+            }
+            Hit::EmojiPickImage => {
+                self.pick_and_upload_file(UploadTarget::CustomEmoji);
+            }
+            Hit::EmojiCreateSubmit => {
+                self.submit_modal();
+            }
+            Hit::DeleteCustomEmoji(emoji_id) => {
+                self.net
+                    .send(NetCommand::Send(ClientFrame::DeleteEmoji { emoji_id }));
+            }
+            Hit::InsertEmojiShortcode(name) => {
+                if let Some((colon, _)) = self.composer_emoji_prefix() {
+                    let caret = self.composer.caret_byte().min(self.composer.text.len());
+                    let mut next = String::with_capacity(self.composer.text.len() + name.len() + 3);
+                    next.push_str(&self.composer.text[..colon]);
+                    let insert = format!(":{name}: ");
+                    next.push_str(&insert);
+                    let next_caret = colon + insert.len();
+                    next.push_str(&self.composer.text[caret..]);
+                    self.composer.set(next);
+                    self.composer.0.state.caret.byte_index = next_caret;
+                    self.composer.0.state.anchor = None;
+                } else {
+                    if matches!(self.modal, Some(Modal::EmojiManager { .. })) {
+                        self.modal = None;
+                    }
+                    self.focus = Focus::Composer;
+                    self.composer.replace(&format!(":{name}: "));
+                }
+                #[cfg(target_arch = "wasm32")]
+                self.sync_web_ime_from_active();
             }
             Hit::OpenAttachment(att_id) => {
                 self.open_media_viewer(&att_id);
@@ -3429,6 +3652,7 @@ impl VibenetApp {
                 Modal::Feedback { .. } => Some((20, true)),
                 Modal::ConfirmUpload { .. } => Some((21, true)),
                 Modal::Settings { .. } => Some((25, false)),
+                Modal::EmojiManager { .. } => Some((26, false)),
             };
         }
         if in_forum_compose {
@@ -3863,7 +4087,7 @@ impl VibenetApp {
         }
 
         if !msg.body.trim().is_empty() {
-            let body_px = if is_emoji_only_message(&msg.body) {
+            let body_px = if is_emoji_only_message(&msg.body, &self.custom_emojis) {
                 font_px * 1.9
             } else {
                 font_px
@@ -4162,11 +4386,25 @@ impl VibenetApp {
             for (r_idx, grp) in msg.reactions.iter().enumerate() {
                 let mine = grp.member_ids.iter().any(|id| id == self_id);
                 let count_str = grp.member_ids.len().to_string();
-                let emoji_w = self
-                    .renderer
-                    .measure_text(&grp.emoji, emoji_px, false)
-                    .x
-                    .max(emoji_px);
+                let custom_att = grp
+                    .emoji
+                    .strip_prefix(':')
+                    .and_then(|s| s.strip_suffix(':'))
+                    .and_then(|inner| {
+                        self.custom_emojis
+                            .iter()
+                            .find(|e| e.name.eq_ignore_ascii_case(inner))
+                            .map(|e| e.attachment_id.clone())
+                    });
+                let custom_sz = 22.0 * s;
+                let emoji_w = if custom_att.is_some() {
+                    custom_sz
+                } else {
+                    self.renderer
+                        .measure_text(&grp.emoji, emoji_px, false)
+                        .x
+                        .max(emoji_px)
+                };
                 let count_w = self.renderer.measure_text(&count_str, count_px, mine).x;
                 let pill_w = emoji_w + count_w + 22.0 * s;
                 let pill = Rect::new(content_x, cy, pill_w, row_h);
@@ -4194,16 +4432,36 @@ impl VibenetApp {
                     color(pill_bg),
                     clip,
                 );
-                self.renderer.centered_label(
-                    layer,
-                    &grp.emoji,
-                    Rect::new(pill.x + 8.0 * s, pill.y, emoji_w, row_h),
-                    emoji_px,
-                    color(0xffffff),
-                    false,
-                    true,
-                    intersect(pill, clip),
-                );
+                if let Some(att_id) = &custom_att {
+                    let img_rect = Rect::new(
+                        pill.x + 8.0 * s,
+                        pill.y + (row_h - custom_sz) * 0.5,
+                        custom_sz,
+                        custom_sz,
+                    );
+                    if let Some(sz) = self.renderer.image_size(att_id) {
+                        layer.image_contain(
+                            att_id.clone(),
+                            img_rect,
+                            sz,
+                            [3.0 * s; 4],
+                            intersect(pill, clip),
+                        );
+                    } else {
+                        layer.rounded(img_rect, [4.0 * s; 4], color(0x283548), intersect(pill, clip));
+                    }
+                } else {
+                    self.renderer.centered_label(
+                        layer,
+                        &grp.emoji,
+                        Rect::new(pill.x + 8.0 * s, pill.y, emoji_w, row_h),
+                        emoji_px,
+                        color(0xffffff),
+                        false,
+                        true,
+                        intersect(pill, clip),
+                    );
+                }
                 self.renderer.centered_label(
                     layer,
                     &count_str,
@@ -4284,7 +4542,7 @@ impl VibenetApp {
                 );
                 if !offscreen {
                     self.hit_rects.push((hit, intersect(row_hit_rect, clip)));
-                    if hovered && truncated {
+                    if hovered && (truncated || custom_att.is_some()) {
                         self.hovered_reaction_tooltip = Some((
                             row_hit_rect,
                             format!("{}  {}", grp.emoji, names.join(", ")),
@@ -4427,6 +4685,7 @@ impl ChadApp for VibenetApp {
                         };
                         let chain = self.renderer.ui_regular;
                         let mut empty_editor = false;
+                        let mut has_sel = false;
                         if let Some(ed) = editor_for_hit_in(
                             h,
                             &mut self.modal,
@@ -4436,9 +4695,15 @@ impl ChadApp for VibenetApp {
                         ) {
                             empty_editor = ed.text.is_empty();
                             ed.mouse_down(&mut self.renderer.text, chain, start, 2, false);
+                            has_sel = !ed.selected().is_empty();
                         }
-                        t.selection = Some(TouchSelectionDrag::EditorLongPress { hit: h.clone() });
-                        self.touch_selection_active = true;
+                        if empty_editor {
+                            self.touch_selection_active = false;
+                        } else {
+                            t.selection =
+                                Some(TouchSelectionDrag::EditorLongPress { hit: h.clone() });
+                            self.touch_selection_active = has_sel;
+                        }
                         #[cfg(target_os = "android")]
                         {
                             ctx.selection_haptic();
@@ -4449,7 +4714,7 @@ impl ChadApp for VibenetApp {
                             }
                         }
                         #[cfg(not(target_os = "android"))]
-                        let _ = empty_editor;
+                        let _ = (empty_editor, has_sel);
                         animated = true;
                     } else if self.modal.is_none() && contains(self.last_body_rect, start) {
                         self.body_scroll.stop();
@@ -4536,7 +4801,14 @@ impl ChadApp for VibenetApp {
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
         match event {
             WindowEvent::CloseRequested => ctx.exit(),
-            WindowEvent::Focused(_) => ctx.request_redraw(),
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.touch = None;
+                    self.touch_fling.cancel();
+                    self.controls.press(None);
+                }
+                ctx.request_redraw();
+            }
             #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             WindowEvent::DragEntered { id, .. } => {
                 use chad::winit::{data_transfer::TypeHint, event_loop::DndAction};
@@ -4797,7 +5069,18 @@ impl ChadApp for VibenetApp {
                     ctx.request_redraw();
                 }
             }
-            WindowEvent::PointerLeft { .. } => {
+            WindowEvent::PointerLeft { kind, .. } => {
+                if let chad::winit::event::PointerKind::Touch(finger_id) = kind {
+                    let fid = finger_id.into_raw();
+                    if self.touch.as_ref().is_some_and(|t| t.finger_id == fid) {
+                        self.touch = None;
+                        self.touch_fling.cancel();
+                        self.controls.press(None);
+                    }
+                    if self.minimap.touch_finger == Some(fid) {
+                        self.minimap.cancel();
+                    }
+                }
                 self.controls.move_pointer(None);
                 ctx.request_redraw();
             }
@@ -5082,6 +5365,7 @@ impl ChadApp for VibenetApp {
                                     Hit::Composer | Hit::ModalField(_) | Hit::ForumPostField(_)
                                 ) {
                                     let chain = self.renderer.ui_regular;
+                                    let mut has_sel = false;
                                     if let Some(ed) = editor_for_hit_in(
                                         &other,
                                         &mut self.modal,
@@ -5090,10 +5374,11 @@ impl ChadApp for VibenetApp {
                                         &mut self.composer,
                                     ) {
                                         ed.mouse_down(&mut self.renderer.text, chain, pos, taps, false);
+                                        has_sel = !ed.selected().is_empty();
                                     }
-                                    self.touch_selection_active = taps >= 2;
+                                    self.touch_selection_active = taps >= 2 && has_sel;
                                     #[cfg(target_os = "android")]
-                                    if taps >= 2 {
+                                    if taps >= 2 && has_sel {
                                         self.android_input_revision =
                                             self.android_input_revision.wrapping_add(1).max(1);
                                         self.android_text_menu_request = true;
@@ -5735,6 +6020,8 @@ impl ChadApp for VibenetApp {
                                 Some(UploadTarget::Feedback)
                             } else if matches!(self.modal, Some(Modal::Settings { .. })) {
                                 Some(UploadTarget::Avatar)
+                            } else if matches!(self.modal, Some(Modal::EmojiManager { .. })) {
+                                Some(UploadTarget::CustomEmoji)
                             } else if self.modal.is_none()
                                 && self.forum_compose_open
                                 && self.active_thread_id.is_none()
@@ -5763,6 +6050,9 @@ impl ChadApp for VibenetApp {
                                             UploadTarget::Avatar => "Uploading pasted avatar...".into(),
                                             UploadTarget::ForumThumbnail => {
                                                 "Uploading pasted thumbnail...".into()
+                                            }
+                                            UploadTarget::CustomEmoji => {
+                                                "Uploading pasted emoji...".into()
                                             }
                                             _ => "Uploading pasted image...".into(),
                                         });
@@ -5815,6 +6105,19 @@ impl ChadApp for VibenetApp {
                         ctx.request_redraw();
                         return;
                     }
+                }
+
+                if event.logical_key == Key::Named(NamedKey::Tab)
+                    && let Some((_, query)) = self.composer_emoji_prefix()
+                    && let Some(first) = self
+                        .custom_emojis
+                        .iter()
+                        .find(|e| e.name.contains(&query))
+                        .map(|e| e.name.clone())
+                {
+                    self.activate_hit(Hit::InsertEmojiShortcode(first), ctx);
+                    ctx.request_redraw();
+                    return;
                 }
 
                 if event.logical_key == Key::Named(NamedKey::Enter) {
@@ -7060,7 +7363,7 @@ impl ChadApp for VibenetApp {
                 let md_h = if msg.body.trim().is_empty() {
                     0.0
                 } else {
-                    let body_px = if is_emoji_only_message(&msg.body) {
+                    let body_px = if is_emoji_only_message(&msg.body, &self.custom_emojis) {
                         font_px * 1.9
                     } else {
                         font_px
@@ -7382,16 +7685,32 @@ impl ChadApp for VibenetApp {
                     );
                 }
 
-                // Compact color emoji reaction picker popover.
+                // Compact color + server custom emoji reaction picker popover.
                 if let Some((msg_id, row_rect)) = picker_anchor {
                     layer.above();
                     let cols = 5usize;
-                    let rows = REACTION_PALETTE.len().div_ceil(cols);
                     let cell = 38.0 * s;
                     let gap = 4.0 * s;
                     let pad = 8.0 * s;
+                    let custom_shown = self.custom_emojis.len().min(20);
+                    let custom_rows = if custom_shown > 0 {
+                        custom_shown.div_ceil(cols)
+                    } else {
+                        0
+                    };
+                    let custom_h = if custom_rows > 0 {
+                        18.0 * s
+                            + custom_rows as f32 * cell
+                            + (custom_rows.saturating_sub(1) as f32) * gap
+                            + 8.0 * s
+                    } else {
+                        0.0
+                    };
+                    let rows = REACTION_PALETTE.len().div_ceil(cols);
+                    let std_h = rows as f32 * cell + (rows.saturating_sub(1) as f32) * gap;
+                    let foot_h = 30.0 * s;
                     let pw = pad * 2.0 + cols as f32 * cell + (cols.saturating_sub(1) as f32) * gap;
-                    let ph = pad * 2.0 + rows as f32 * cell + (rows.saturating_sub(1) as f32) * gap;
+                    let ph = pad * 2.0 + custom_h + std_h + 8.0 * s + foot_h;
                     let px = (row_rect.x + row_rect.width - pw - 14.0 * s).clamp(
                         content_clip.x + 8.0 * s,
                         (content_clip.x + content_clip.width - pw - 8.0 * s).max(content_clip.x + 8.0 * s),
@@ -7409,12 +7728,64 @@ impl ChadApp for VibenetApp {
                         color(0x131a26),
                         body,
                     );
+                    let mut y_cur = pop.y + pad;
+                    if custom_shown > 0 {
+                        self.renderer.centered_label(
+                            &mut layer,
+                            "SERVER EMOJIS",
+                            Rect::new(pop.x + pad, y_cur, pw - pad * 2.0, 14.0 * s),
+                            9.5 * s,
+                            color(0x7c90a8),
+                            true,
+                            false,
+                            body,
+                        );
+                        y_cur += 18.0 * s;
+                        let emojis_snap: Vec<(String, String)> = self
+                            .custom_emojis
+                            .iter()
+                            .take(custom_shown)
+                            .map(|e| (e.name.clone(), e.attachment_id.clone()))
+                            .collect();
+                        for (idx, (em_name, att_id)) in emojis_snap.into_iter().enumerate() {
+                            let c = idx % cols;
+                            let r = idx / cols;
+                            let cr = Rect::new(
+                                pop.x + pad + c as f32 * (cell + gap),
+                                y_cur + r as f32 * (cell + gap),
+                                cell,
+                                cell,
+                            );
+                            let hit = Hit::ToggleReaction {
+                                message_id: msg_id.clone(),
+                                emoji: format!(":{em_name}:"),
+                            };
+                            if self.controls.is_hovered(&hit) {
+                                layer.rounded(cr, [6.0 * s; 4], color(0x253449), body);
+                            }
+                            let inner = Rect::new(
+                                cr.x + 5.0 * s,
+                                cr.y + 5.0 * s,
+                                cr.width - 10.0 * s,
+                                cr.height - 10.0 * s,
+                            );
+                            if let Some(sz) = self.renderer.image_size(&att_id) {
+                                layer.image_contain(att_id, inner, sz, [3.0 * s; 4], body);
+                            } else {
+                                layer.rounded(inner, [4.0 * s; 4], color(0x253041), body);
+                            }
+                            self.hit_rects.push((hit, intersect(cr, body)));
+                        }
+                        y_cur += custom_rows as f32 * cell
+                            + (custom_rows.saturating_sub(1) as f32) * gap
+                            + 8.0 * s;
+                    }
                     for (idx, emoji) in REACTION_PALETTE.iter().enumerate() {
                         let c = idx % cols;
                         let r = idx / cols;
                         let cr = Rect::new(
                             pop.x + pad + c as f32 * (cell + gap),
-                            pop.y + pad + r as f32 * (cell + gap),
+                            y_cur + r as f32 * (cell + gap),
                             cell,
                             cell,
                         );
@@ -7437,6 +7808,21 @@ impl ChadApp for VibenetApp {
                         );
                         self.hit_rects.push((hit, intersect(cr, body)));
                     }
+                    let foot_rect = Rect::new(
+                        pop.x + pad,
+                        y_cur + std_h + 8.0 * s,
+                        pw - pad * 2.0,
+                        foot_h,
+                    );
+                    self.paint_button(
+                        &mut layer,
+                        Hit::OpenEmojiManager,
+                        foot_rect,
+                        "+ Custom Emojis",
+                        11.5 * s,
+                        false,
+                        body,
+                    );
                 }
 
                 // Real GPU offscreen-rendered minimap (Tau architecture: baked per-row textures).
@@ -7474,14 +7860,16 @@ impl ChadApp for VibenetApp {
                         let tiles = row_tex_h.div_ceil(MAX_SLICE_H);
                         let react_total: usize =
                             msg.reactions.iter().map(|r| r.member_ids.len()).sum();
+                        let emoji_count = self.custom_emojis.len();
                         let tile_key = |t: u32| {
                             format!(
-                                "mini/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{tex_w}/{t}",
+                                "mini/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{tex_w}/{t}",
                                 msg.id,
                                 msg.edited_at.unwrap_or(0),
                                 msg.body.len(),
                                 msg.reactions.len(),
                                 react_total,
+                                emoji_count,
                                 lay.grouped as u8,
                                 att_stamp,
                                 row_w.to_bits(),
@@ -7763,6 +8151,25 @@ impl ChadApp for VibenetApp {
                 layout.composer,
             );
 
+            let emoji_rect = Rect::new(
+                attach_rect.x + attach_rect.width + 6.0 * s,
+                btn_y,
+                btn_h,
+                btn_h,
+            );
+            self.paint_icon_button(
+                &mut layer,
+                Hit::OpenEmojiManager,
+                emoji_rect,
+                Icon::Smile,
+                19.0 * s,
+                true,
+                false,
+                false,
+                false,
+                layout.composer,
+            );
+
             let send_w = 42.0 * s;
             let send_rect = Rect::new(
                 layout.composer.x + layout.composer.width - send_w - 14.0 * s,
@@ -7770,7 +8177,7 @@ impl ChadApp for VibenetApp {
                 send_w,
                 btn_h,
             );
-            let field_x = attach_rect.x + attach_rect.width + 10.0 * s;
+            let field_x = emoji_rect.x + emoji_rect.width + 8.0 * s;
             let field_w = (send_rect.x - field_x - 10.0 * s).max(60.0);
             let field_rect = Rect::new(field_x, cy, field_w, row_h);
             let can_send =
@@ -7781,7 +8188,7 @@ impl ChadApp for VibenetApp {
                 field_rect,
                 13.5 * s * chat_scale,
                 app_focused && self.modal.is_none() && self.focus == Focus::Composer,
-                "Message (Markdown, Shift+Enter newline, Ctrl+V image)...",
+                "Message (Markdown, :emoji:, Shift+Enter newline)...",
                 layout.composer,
             );
             self.hit_rects
@@ -7798,6 +8205,87 @@ impl ChadApp for VibenetApp {
                 false,
                 layout.composer,
             );
+
+            // Floating :emoji: autocomplete above the composer while typing a shortcode.
+            if let Some((_, query)) = self.composer_emoji_prefix() {
+                let matches: Vec<(String, String)> = self
+                    .custom_emojis
+                    .iter()
+                    .filter(|e| e.name.contains(&query))
+                    .take(6)
+                    .map(|e| (e.name.clone(), e.attachment_id.clone()))
+                    .collect();
+                if !matches.is_empty() {
+                    layer.above();
+                    let item_h = 34.0 * s;
+                    let pad = 6.0 * s;
+                    let pop_w = (260.0 * s).min(field_w);
+                    let pop_h = pad * 2.0 + matches.len() as f32 * item_h;
+                    let pop = Rect::new(
+                        field_x,
+                        (layout.composer.y - pop_h - 6.0 * s).max(layout.header.y + layout.header.height + 4.0 * s),
+                        pop_w,
+                        pop_h,
+                    );
+                    layer.rounded(pop, [10.0 * s; 4], color(0x30425a), layout.screen);
+                    layer.rounded(
+                        Rect::new(pop.x + 1.0, pop.y + 1.0, pop.width - 2.0, pop.height - 2.0),
+                        [9.0 * s; 4],
+                        color(0x131a26),
+                        layout.screen,
+                    );
+                    for (i, (em_name, att_id)) in matches.into_iter().enumerate() {
+                        let rr = Rect::new(
+                            pop.x + pad,
+                            pop.y + pad + i as f32 * item_h,
+                            pop.width - pad * 2.0,
+                            item_h,
+                        );
+                        let hit = Hit::InsertEmojiShortcode(em_name.clone());
+                        if i == 0 || self.controls.is_hovered(&hit) {
+                            layer.rounded(
+                                rr,
+                                [6.0 * s; 4],
+                                color(if self.controls.is_hovered(&hit) {
+                                    0x25374e
+                                } else {
+                                    0x1c2736
+                                }),
+                                layout.screen,
+                            );
+                        }
+                        let icon_sz = 22.0 * s;
+                        let icon_r = Rect::new(
+                            rr.x + 6.0 * s,
+                            rr.y + (rr.height - icon_sz) * 0.5,
+                            icon_sz,
+                            icon_sz,
+                        );
+                        if let Some(sz) = self.renderer.image_size(&att_id) {
+                            layer.image_contain(att_id, icon_r, sz, [3.0 * s; 4], layout.screen);
+                        } else {
+                            layer.rounded(icon_r, [4.0 * s; 4], color(0x253041), layout.screen);
+                        }
+                        let label = format!(":{em_name}:");
+                        self.renderer.centered_label(
+                            &mut layer,
+                            &label,
+                            Rect::new(
+                                icon_r.x + icon_r.width + 8.0 * s,
+                                rr.y,
+                                rr.width - icon_sz - 20.0 * s,
+                                rr.height,
+                            ),
+                            13.0 * s,
+                            color(0xe4effc),
+                            false,
+                            false,
+                            layout.screen,
+                        );
+                        self.hit_rects.push((hit, rr));
+                    }
+                }
+            }
         }
 
         // 5. Sidebar (Channels + Forums + Voice + Members + Voice Bar + Pair footer)
@@ -8566,6 +9054,7 @@ impl ChadApp for VibenetApp {
                         260.0 * s
                     }
                 }
+                Modal::EmojiManager { .. } => 476.0 * s.min((layout.screen.height - 40.0 * s) / 476.0),
             };
             let card = Rect::new(
                 layout.screen.x + (layout.screen.width - cw) * 0.5,
@@ -9420,6 +9909,259 @@ impl ChadApp for VibenetApp {
                         card,
                     );
                 }
+                Modal::EmojiManager {
+                    name,
+                    attachment,
+                    error,
+                } => {
+                    self.renderer.label(
+                        &mut layer,
+                        "Server Emojis",
+                        Vec2::new(card.x + pad, card.y + pad),
+                        17.0 * s,
+                        color(0xeff5fc),
+                        true,
+                        card,
+                    );
+                    self.renderer.label(
+                        &mut layer,
+                        "Add PNG, WebP, JPG, or animated GIF (use :name: or react)",
+                        Vec2::new(card.x + pad, card.y + 46.0 * s),
+                        11.5 * s,
+                        color(0x8e9fb6),
+                        false,
+                        card,
+                    );
+
+                    // Create custom emoji section
+                    let prev_sz = 48.0 * s;
+                    let prev_y = card.y + 72.0 * s;
+                    let prev_rect = Rect::new(card.x + pad, prev_y, prev_sz, prev_sz);
+                    layer.rounded(prev_rect, [8.0 * s; 4], color(0x283446), card);
+                    let prev_in = Rect::new(
+                        prev_rect.x + 1.0,
+                        prev_rect.y + 1.0,
+                        prev_rect.width - 2.0,
+                        prev_rect.height - 2.0,
+                    );
+                    layer.rounded(prev_in, [7.0 * s; 4], color(0x101620), card);
+                    if let Some(att) = attachment.as_ref() {
+                        if let Some(sz) = self.renderer.image_size(&att.id) {
+                            let img_box = Rect::new(
+                                prev_in.x + 4.0 * s,
+                                prev_in.y + 4.0 * s,
+                                prev_in.width - 8.0 * s,
+                                prev_in.height - 8.0 * s,
+                            );
+                            layer.image_contain(att.id.clone(), img_box, sz, [4.0 * s; 4], card);
+                        }
+                    } else {
+                        let isz = 22.0 * s;
+                        layer.icon(
+                            Icon::Image,
+                            0x5c6f88,
+                            Rect::new(
+                                prev_in.x + (prev_in.width - isz) * 0.5,
+                                prev_in.y + (prev_in.height - isz) * 0.5,
+                                isz,
+                                isz,
+                            ),
+                            card,
+                        );
+                    }
+                    self.hit_rects.push((Hit::EmojiPickImage, prev_rect));
+
+                    let field_x = prev_rect.x + prev_rect.width + 10.0 * s;
+                    let field_w = (card.x + card.width - pad - field_x).max(120.0 * s);
+                    let name_rect = Rect::new(field_x, prev_y, field_w, 34.0 * s);
+                    name.draw(
+                        &mut self.renderer,
+                        &mut layer,
+                        name_rect,
+                        13.5 * s,
+                        app_focused && self.focus == Focus::ModalField,
+                        "emoji_name (e.g. party_parrot)",
+                        card,
+                    );
+                    self.hit_rects.push((Hit::ModalField(0), name_rect));
+
+                    let act_y = prev_y + 42.0 * s;
+                    let pick_w = (field_w - 92.0 * s).max(100.0 * s);
+                    self.paint_button(
+                        &mut layer,
+                        Hit::EmojiPickImage,
+                        Rect::new(field_x, act_y, pick_w, 30.0 * s),
+                        if attachment.is_some() {
+                            "Change Image / GIF"
+                        } else {
+                            "Pick Image / GIF (or Ctrl+V)"
+                        },
+                        11.5 * s,
+                        false,
+                        card,
+                    );
+                    let can_create = attachment.is_some() && !name.text.trim().is_empty();
+                    self.paint_button_styled(
+                        &mut layer,
+                        Hit::EmojiCreateSubmit,
+                        Rect::new(field_x + pick_w + 8.0 * s, act_y, 84.0 * s, 30.0 * s),
+                        "Create",
+                        12.5 * s,
+                        can_create,
+                        true,
+                        card,
+                    );
+
+                    let mut list_y = act_y + 38.0 * s;
+                    if let Some(err) = error.as_deref() {
+                        self.renderer.label(
+                            &mut layer,
+                            err,
+                            Vec2::new(card.x + pad, list_y),
+                            11.5 * s,
+                            color(0xeb7882),
+                            false,
+                            card,
+                        );
+                        list_y += 20.0 * s;
+                    }
+                    layer.rect(
+                        Rect::new(card.x + pad, list_y, fw, 1.0),
+                        color(0x253041),
+                        card,
+                    );
+                    list_y += 10.0 * s;
+
+                    let count_hdr = format!("AVAILABLE ({}) — click to insert", self.custom_emojis.len());
+                    self.renderer.label(
+                        &mut layer,
+                        &count_hdr,
+                        Vec2::new(card.x + pad, list_y),
+                        10.5 * s,
+                        color(0x7c90a8),
+                        true,
+                        card,
+                    );
+                    list_y += 20.0 * s;
+
+                    let foot_y = card.y + card.height - pad - 32.0 * s;
+                    let list_h = (foot_y - list_y - 10.0 * s).max(40.0 * s);
+                    let list_clip = Rect::new(card.x + pad, list_y, fw, list_h);
+                    if self.custom_emojis.is_empty() {
+                        self.renderer.centered_label(
+                            &mut layer,
+                            "No server emojis yet — add the first one above!",
+                            list_clip,
+                            12.5 * s,
+                            color(0x6e8098),
+                            false,
+                            true,
+                            list_clip,
+                        );
+                    } else {
+                        let my_id = self
+                            .self_member
+                            .as_ref()
+                            .map(|m| m.id.clone())
+                            .unwrap_or_default();
+                        let emojis_snap = self.custom_emojis.clone();
+                        let cols = 2usize;
+                        let gap = 8.0 * s;
+                        let col_w = (fw - gap) * 0.5;
+                        let item_h = 36.0 * s;
+                        for (idx, em) in emojis_snap.into_iter().enumerate() {
+                            let c = idx % cols;
+                            let r = idx / cols;
+                            let iy = list_y + r as f32 * (item_h + 6.0 * s);
+                            if iy + item_h > list_clip.y + list_clip.height {
+                                break;
+                            }
+                            let ix = card.x + pad + c as f32 * (col_w + gap);
+                            let row_r = Rect::new(ix, iy, col_w, item_h);
+                            let ins_hit = Hit::InsertEmojiShortcode(em.name.clone());
+                            let hov = self.controls.is_hovered(&ins_hit);
+                            layer.rounded(
+                                row_r,
+                                [7.0 * s; 4],
+                                color(if hov { 0x223044 } else { 0x131a26 }),
+                                list_clip,
+                            );
+                            let thumb_sz = 24.0 * s;
+                            let thumb_r = Rect::new(
+                                row_r.x + 6.0 * s,
+                                row_r.y + (row_r.height - thumb_sz) * 0.5,
+                                thumb_sz,
+                                thumb_sz,
+                            );
+                            if let Some(sz) = self.renderer.image_size(&em.attachment_id) {
+                                layer.image_contain(
+                                    em.attachment_id,
+                                    thumb_r,
+                                    sz,
+                                    [3.0 * s; 4],
+                                    list_clip,
+                                );
+                            } else {
+                                layer.rounded(thumb_r, [4.0 * s; 4], color(0x253041), list_clip);
+                            }
+                            let mine = em.creator_id == my_id;
+                            let del_w = if mine { 28.0 * s } else { 0.0 };
+                            let ins_rect = Rect::new(
+                                row_r.x,
+                                row_r.y,
+                                (row_r.width - del_w).max(20.0),
+                                row_r.height,
+                            );
+                            let short = format!(":{}:", em.name);
+                            self.renderer.centered_label(
+                                &mut layer,
+                                &short,
+                                Rect::new(
+                                    thumb_r.x + thumb_r.width + 6.0 * s,
+                                    row_r.y,
+                                    (ins_rect.width - thumb_sz - 16.0 * s).max(16.0),
+                                    row_r.height,
+                                ),
+                                12.0 * s,
+                                color(0xdce8f8),
+                                false,
+                                false,
+                                intersect(ins_rect, list_clip),
+                            );
+                            self.hit_rects.push((ins_hit, intersect(ins_rect, list_clip)));
+                            if mine {
+                                let del_r = Rect::new(
+                                    row_r.x + row_r.width - 26.0 * s,
+                                    row_r.y + (row_r.height - 24.0 * s) * 0.5,
+                                    24.0 * s,
+                                    24.0 * s,
+                                );
+                                self.paint_icon_button(
+                                    &mut layer,
+                                    Hit::DeleteCustomEmoji(em.id),
+                                    del_r,
+                                    Icon::Trash,
+                                    13.0 * s,
+                                    true,
+                                    false,
+                                    true,
+                                    false,
+                                    list_clip,
+                                );
+                            }
+                        }
+                    }
+
+                    self.paint_button(
+                        &mut layer,
+                        Hit::ModalCancel,
+                        Rect::new(card.x + card.width - pad - 88.0 * s, foot_y, 88.0 * s, 32.0 * s),
+                        "Close",
+                        12.5 * s,
+                        false,
+                        card,
+                    );
+                }
             }
             self.modal = Some(modal);
         }
@@ -10218,6 +10960,9 @@ impl ChadApp for VibenetApp {
                     return TextInputResponse::Applied(TextInputApplyResult::Rejected(current));
                 }
                 let state = to_platform_state(field);
+                if selection.anchor == selection.focus {
+                    self.touch_selection_active = false;
+                }
                 self.android_input_revision = self.android_input_revision.wrapping_add(1).max(1);
                 if in_composer {
                     self.maybe_send_typing();
@@ -10254,6 +10999,7 @@ fn active_input_in<'a>(
             Modal::Feedback { body, .. } => Some(body),
             Modal::ConfirmUpload { caption, .. } => Some(caption),
             Modal::Settings { handle, .. } => Some(handle),
+            Modal::EmojiManager { name, .. } => Some(name),
         };
     }
     if forum_compose_open && no_active_thread && is_forum_channel {
@@ -10287,6 +11033,7 @@ fn editor_for_hit_in<'a>(
             Modal::Settings { handle, .. } => Some(handle),
             Modal::Feedback { body, .. } => Some(body),
             Modal::ConfirmUpload { caption, .. } => Some(caption),
+            Modal::EmojiManager { name, .. } => Some(name),
             _ => None,
         },
         _ => None,
@@ -10297,17 +11044,48 @@ fn now_secs() -> f64 {
     Utc::now().timestamp_millis() as f64 / 1000.0
 }
 
-fn is_emoji_only_message(body: &str) -> bool {
+fn is_emoji_only_message(body: &str, custom_emojis: &[CustomEmoji]) -> bool {
     use unicode_segmentation::UnicodeSegmentation;
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return false;
     }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
     let mut count = 0usize;
-    for g in trimmed.graphemes(true) {
-        if g.chars().all(char::is_whitespace) {
+    while i < bytes.len() {
+        let rest = &trimmed[i..];
+        let first_ch = rest.chars().next().unwrap();
+        if first_ch.is_whitespace() {
+            i += first_ch.len_utf8();
             continue;
         }
+        if bytes[i] == b':' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len()
+                && end - start < 32
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+            {
+                end += 1;
+            }
+            if end - start >= 2
+                && end < bytes.len()
+                && bytes[end] == b':'
+                && custom_emojis
+                    .iter()
+                    .any(|e| e.name.eq_ignore_ascii_case(&trimmed[start..end]))
+            {
+                count += 1;
+                if count > 6 {
+                    return false;
+                }
+                i = end + 1;
+                continue;
+            }
+            return false;
+        }
+        let g = rest.graphemes(true).next().unwrap();
         let has_emoji = g.chars().any(|c| {
             let u = c as u32;
             (0x1F000..=0x1FAFF).contains(&u)
@@ -10323,6 +11101,7 @@ fn is_emoji_only_message(body: &str) -> bool {
         if count > 6 {
             return false;
         }
+        i += g.len();
     }
     count > 0
 }

@@ -813,6 +813,101 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     }
     let _ = recv_frame(&mut stream_b).await;
 
+    // 7d. Custom emojis (including GIFs): any member can create, react with :name:, see in Hello, and delete.
+    let emoji_att: vibenet_proto::UploadAttachmentResponse = http
+        .post(format!("{pub_url}/api/attachments"))
+        .bearer_auth(&alice.access_token)
+        .multipart(
+            reqwest::multipart::Form::new().part(
+                "file",
+                reqwest::multipart::Part::bytes(b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec())
+                    .file_name("party.gif")
+                    .mime_str("image/gif")
+                    .unwrap(),
+            ),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::CreateEmoji {
+                name: ":Party_Parrot:".into(),
+                attachment_id: emoji_att.attachment.id.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let created_emoji = match recv_frame(&mut stream_a).await {
+        ServerFrame::EmojiCreated { emoji } => {
+            assert_eq!(emoji.name, "party_parrot");
+            assert_eq!(emoji.attachment_id, emoji_att.attachment.id);
+            emoji
+        }
+        other => panic!("expected EmojiCreated on alice, got {other:?}"),
+    };
+    match recv_frame(&mut stream_b).await {
+        ServerFrame::EmojiCreated { emoji } => assert_eq!(emoji.id, created_emoji.id),
+        other => panic!("expected EmojiCreated on bob, got {other:?}"),
+    }
+    // React with custom emoji :party_parrot:
+    sink_b
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::ToggleReaction {
+                message_id: first_msg_id.clone(),
+                emoji: ":party_parrot:".into(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_a).await {
+        ServerFrame::ReactionUpdated { reactions, .. } => {
+            assert!(reactions.iter().any(|r| r.emoji == ":party_parrot:"));
+        }
+        other => panic!("expected ReactionUpdated, got {other:?}"),
+    }
+    let _ = recv_frame(&mut stream_b).await;
+    // Creator can delete; non-creator is rejected.
+    sink_b
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::DeleteEmoji {
+                emoji_id: created_emoji.id.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_b).await {
+        ServerFrame::Error { code, .. } => assert_eq!(code, "not_emoji_creator"),
+        other => panic!("expected not_emoji_creator error, got {other:?}"),
+    }
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::DeleteEmoji {
+                emoji_id: created_emoji.id.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_a).await {
+        ServerFrame::EmojiDeleted { emoji_id } => assert_eq!(emoji_id, created_emoji.id),
+        other => panic!("expected EmojiDeleted on alice, got {other:?}"),
+    }
+    match recv_frame(&mut stream_b).await {
+        ServerFrame::EmojiDeleted { emoji_id } => assert_eq!(emoji_id, created_emoji.id),
+        other => panic!("expected EmojiDeleted on bob, got {other:?}"),
+    }
+
     // 8. Admin status & member revocation disconnects active sessions and blocks reconnect.
     let status: AdminStatus = http
         .get(format!("{adm_url}/admin/api/status"))

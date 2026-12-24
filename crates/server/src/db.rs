@@ -9,8 +9,8 @@ use std::{
 use uuid::Uuid;
 use vibenet_proto::{
     AdminDeviceSummary, AdminInviteSummary, AdminMemberSummary, Attachment, Channel, ChannelKind,
-    FeedbackEntry, Member, MemberKind, Message, ReactionGroup, Thread, normalize_channel_name,
-    normalize_handle,
+    CustomEmoji, FeedbackEntry, Member, MemberKind, Message, ReactionGroup, Thread,
+    normalize_channel_name, normalize_emoji_name, normalize_handle,
 };
 
 #[derive(Debug)]
@@ -164,6 +164,13 @@ impl Store {
                 handle TEXT NOT NULL,
                 body TEXT NOT NULL,
                 context TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS custom_emojis (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+                creator_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
                 created_at INTEGER NOT NULL
             );
             ",
@@ -1528,7 +1535,7 @@ impl Store {
         raw_emoji: &str,
     ) -> Result<(String, Option<String>, Vec<ReactionGroup>), StoreError> {
         let emoji = raw_emoji.trim();
-        if emoji.is_empty() || emoji.len() > 32 {
+        if emoji.is_empty() || emoji.len() > 40 {
             return Err(StoreError::BadRequest("invalid_emoji", "invalid reaction".into()));
         }
         let conn = self.conn.lock().unwrap();
@@ -1888,6 +1895,129 @@ impl Store {
             ));
         }
         Ok(done_at)
+    }
+
+    pub fn list_custom_emojis(&self) -> Result<Vec<CustomEmoji>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, attachment_id, creator_id, created_at \
+             FROM custom_emojis ORDER BY name ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(CustomEmoji {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    attachment_id: r.get(2)?,
+                    creator_id: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn create_custom_emoji(
+        &self,
+        creator_id: &str,
+        raw_name: &str,
+        attachment_id: &str,
+    ) -> Result<CustomEmoji, StoreError> {
+        let name = normalize_emoji_name(raw_name)
+            .map_err(|msg| StoreError::BadRequest("invalid_emoji_name", msg.into()))?;
+        let conn = self.conn.lock().unwrap();
+        let att: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT filename, mime, size FROM attachments WHERE id = ?1",
+                params![attachment_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((filename, mime, size)) = att else {
+            return Err(StoreError::NotFound(
+                "attachment_not_found",
+                "emoji image attachment not found".into(),
+            ));
+        };
+        let is_img = mime.starts_with("image/")
+            || matches!(
+                filename
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp"
+            );
+        if !is_img {
+            return Err(StoreError::BadRequest(
+                "invalid_emoji_image",
+                "custom emoji must be an image or GIF".into(),
+            ));
+        }
+        if size > 8 * 1024 * 1024 {
+            return Err(StoreError::BadRequest(
+                "emoji_too_large",
+                "custom emoji image exceeds 8 MiB".into(),
+            ));
+        }
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM custom_emojis WHERE name = ?1",
+                params![name],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if exists {
+            return Err(StoreError::Conflict(
+                "emoji_exists",
+                format!(":{name}: already exists"),
+            ));
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO custom_emojis (id, name, attachment_id, creator_id, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, attachment_id, creator_id, now],
+        )?;
+        Ok(CustomEmoji {
+            id,
+            name,
+            attachment_id: attachment_id.to_owned(),
+            creator_id: creator_id.to_owned(),
+            created_at: now,
+        })
+    }
+
+    pub fn delete_custom_emoji(
+        &self,
+        emoji_id: &str,
+        requester_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let creator_id: Option<String> = conn
+            .query_row(
+                "SELECT creator_id FROM custom_emojis WHERE id = ?1",
+                params![emoji_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(creator_id) = creator_id else {
+            return Err(StoreError::NotFound(
+                "emoji_not_found",
+                "custom emoji not found".into(),
+            ));
+        };
+        if creator_id != requester_id {
+            return Err(StoreError::Forbidden(
+                "not_emoji_creator",
+                "only the creator can delete this custom emoji".into(),
+            ));
+        }
+        conn.execute("DELETE FROM custom_emojis WHERE id = ?1", params![emoji_id])?;
+        Ok(())
     }
 }
 

@@ -150,6 +150,15 @@ pub struct ReactionGroup {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CustomEmoji {
+    pub id: String,
+    pub name: String,
+    pub attachment_id: String,
+    pub creator_id: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
     pub channel_id: String,
@@ -426,6 +435,13 @@ pub enum ClientFrame {
         #[serde(default)]
         thumbnail_attachment_id: Option<String>,
     },
+    CreateEmoji {
+        name: String,
+        attachment_id: String,
+    },
+    DeleteEmoji {
+        emoji_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -447,6 +463,8 @@ pub enum ServerFrame {
         recent_threads: Vec<Thread>,
         #[serde(default)]
         pinned_thread_ids: Vec<String>,
+        #[serde(default)]
+        custom_emojis: Vec<CustomEmoji>,
     },
     History {
         channel_id: String,
@@ -522,6 +540,12 @@ pub enum ServerFrame {
     MemberRevoked {
         member_id: String,
     },
+    EmojiCreated {
+        emoji: CustomEmoji,
+    },
+    EmojiDeleted {
+        emoji_id: String,
+    },
     VoiceUpdated {
         participants: Vec<VoiceParticipant>,
     },
@@ -561,6 +585,20 @@ pub fn normalize_channel_name(raw: &str) -> Result<String, &'static str> {
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
     {
         return Err("channel name may use lowercase letters, digits, '-' and '_'");
+    }
+    Ok(trimmed)
+}
+
+pub fn normalize_emoji_name(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim().trim_matches(':').to_ascii_lowercase();
+    if trimmed.len() < 2 || trimmed.len() > 32 {
+        return Err("emoji name must be 2 to 32 characters");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return Err("emoji name may use letters, digits, '_' and '-'");
     }
     Ok(trimmed)
 }
