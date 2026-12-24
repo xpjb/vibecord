@@ -316,6 +316,10 @@ pub struct VibenetApp {
     text_previews: HashMap<String, String>,
     expanded_previews: HashSet<String>,
     media_viewer: Option<MediaViewer>,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    video_player: Option<crate::video::DesktopVideoPlayer>,
+    video_seek_rect: Rect,
+    video_dragging_seek: bool,
     composer: Editor,
     focus: Focus,
     #[cfg(target_arch = "wasm32")]
@@ -433,6 +437,10 @@ impl VibenetApp {
             text_previews: HashMap::new(),
             expanded_previews: HashSet::new(),
             media_viewer: None,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            video_player: None,
+            video_seek_rect: Rect::new(0.0, 0.0, 1.0, 1.0),
+            video_dragging_seek: false,
             composer: Editor::composer(""),
             focus: Focus::None,
             #[cfg(target_arch = "wasm32")]
@@ -587,9 +595,61 @@ impl VibenetApp {
 
     #[cfg(target_os = "android")]
     pub fn init_android(ctx: &mut Ctx) -> Result<Self, String> {
-        crate::storage::set_android_files_dir(ctx.files_dir().to_path_buf());
+        let files_dir = ctx.files_dir().to_path_buf();
+        crate::storage::set_android_files_dir(files_dir.clone());
+        let crash_path = files_dir.join("last_crash.log");
+        let prev_crash = std::fs::read_to_string(&crash_path).ok().filter(|s| !s.trim().is_empty());
+        if prev_crash.is_some() {
+            let _ = std::fs::remove_file(&crash_path);
+        }
+        let panic_path = crash_path.clone();
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            use std::io::Write;
+            let bt = std::backtrace::Backtrace::force_capture();
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&panic_path)
+            {
+                let _ = writeln!(f, "[panic] {info}\n{bt}\n---");
+            }
+            prev_hook(info);
+        }));
+        let gpu_err_path = crash_path;
+        ctx.device.on_uncaptured_error(Arc::new(move |err| {
+            use std::io::Write;
+            log::error!("[wgpu uncaptured] {err}");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&gpu_err_path)
+            {
+                let _ = writeln!(f, "[wgpu] {err}\n---");
+            }
+        }));
         let fonts = FontPack::load_native()?;
-        Self::new(ctx, fonts)
+        let mut app = Self::new(ctx, fonts)?;
+        if let Some(report) = prev_crash {
+            let trimmed: String = report.chars().take(3800).collect();
+            let (server_url, token) = app
+                .store
+                .active_profile()
+                .map(|p| (p.url.clone(), Some(p.access_token.clone())))
+                .unwrap_or_else(|| ("https://pburke.dev/vibecord".into(), None));
+            app.net.send(NetCommand::SubmitFeedback {
+                server_url,
+                token,
+                body: trimmed,
+                context: Some(format!(
+                    "android-crash-report v{}",
+                    env!("CARGO_PKG_VERSION")
+                )),
+                attachment_ids: Vec::new(),
+            });
+            app.toast = Some("Sent previous crash log to server".into());
+        }
+        Ok(app)
     }
 
     fn effective_scale(&self, ctx: &Ctx) -> f32 {
@@ -944,6 +1004,10 @@ impl VibenetApp {
         if let Some(edit_id) = self.editing_message_id.take() {
             if !body.is_empty() {
                 self.composer.clear();
+                #[cfg(target_os = "android")]
+                {
+                    self.android_input_revision = self.android_input_revision.wrapping_add(1).max(1);
+                }
                 let now = now_secs();
                 self.pending_edits.retain(|(id, _, _)| id != &edit_id);
                 self.pending_edits.push((edit_id.clone(), body.clone(), now));
@@ -973,6 +1037,10 @@ impl VibenetApp {
             .collect();
         let reply_to = self.replying_to.take();
         self.composer.clear();
+        #[cfg(target_os = "android")]
+        {
+            self.android_input_revision = self.android_input_revision.wrapping_add(1).max(1);
+        }
         self.body_scroll.stop();
         self.stick_to_bottom = true;
         self.enqueue_send_message(key, reply_to, body, attachment_ids);
@@ -1205,6 +1273,12 @@ impl VibenetApp {
         if self.media_viewer.as_ref().is_some_and(|v| v.web_video_active) {
             crate::platform::close_web_video_viewer();
         }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        {
+            self.video_player = None;
+            self.renderer.remove_yuv("video:player");
+        }
+        self.video_dragging_seek = false;
         self.media_viewer = None;
     }
 
@@ -1217,6 +1291,27 @@ impl VibenetApp {
             return;
         };
         self.ensure_attachment_download(&att);
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        {
+            self.video_player = None;
+            self.renderer.remove_yuv("video:player");
+            if att.is_video()
+                && let Some(bytes) = self.attachment_bytes.get(&att.id)
+            {
+                if let Ok(player) = crate::video::DesktopVideoPlayer::open(
+                    &att.id,
+                    &att.filename,
+                    bytes,
+                    self.waker.clone(),
+                ) {
+                    if player.duration_secs() > 0.0 {
+                        self.video_durations
+                            .insert(att.id.clone(), player.duration_secs());
+                    }
+                    self.video_player = Some(player);
+                }
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         {
             if att.is_video() {
@@ -2942,10 +3037,16 @@ impl VibenetApp {
                             };
                             self.zoom_viewer_at(target_zoom, cursor);
                         }
-                    } else if let Some(att) = v.current().cloned()
-                        && let Some(bytes) = self.attachment_bytes.get(&att.id)
-                    {
-                        let _ = open_temp_file(&att.id, &att.filename, &att.mime, bytes);
+                    } else if let Some(att) = v.current().cloned() {
+                        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                        if let Some(player) = &mut self.video_player {
+                            player.toggle_pause();
+                            ctx.request_redraw();
+                            return;
+                        }
+                        if let Some(bytes) = self.attachment_bytes.get(&att.id) {
+                            let _ = open_temp_file(&att.id, &att.filename, &att.mime, bytes);
+                        }
                     }
                 }
             }
@@ -3017,6 +3118,54 @@ impl VibenetApp {
                 {
                     if let Err(e) = open_temp_file(&att.id, &att.filename, &att.mime, &bytes) {
                         self.toast = Some(e);
+                    }
+                }
+            }
+            Hit::VideoPlayPause => {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                if let Some(p) = &mut self.video_player {
+                    p.toggle_pause();
+                }
+            }
+            Hit::VideoMute => {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                if let Some(p) = &mut self.video_player {
+                    p.toggle_mute();
+                }
+            }
+            Hit::VideoLoop => {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                if let Some(p) = &mut self.video_player {
+                    p.toggle_loop();
+                }
+            }
+            Hit::VideoSpeed => {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                if let Some(p) = &mut self.video_player {
+                    p.cycle_speed();
+                }
+            }
+            Hit::VideoVolDown => {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                if let Some(p) = &mut self.video_player {
+                    p.adjust_volume(-0.15);
+                }
+            }
+            Hit::VideoVolUp => {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                if let Some(p) = &mut self.video_player {
+                    p.adjust_volume(0.15);
+                }
+            }
+            Hit::VideoSeek => {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                if let Some(p) = &mut self.video_player {
+                    let dur = p.duration_secs();
+                    if dur > 0.0 && self.video_seek_rect.width > 1.0 {
+                        let frac = ((self.cursor.x - self.video_seek_rect.x)
+                            / self.video_seek_rect.width)
+                            .clamp(0.0, 1.0);
+                        p.seek(frac * dur);
                     }
                 }
             }
@@ -3217,7 +3366,10 @@ impl VibenetApp {
         #[cfg(target_os = "android")]
         {
             if is_text_hit {
-                self.android_keyboard_request = true;
+                let already_composer = matches!(hit, Hit::SendMessage) && self.android_last_focus_key == 1;
+                if !already_composer {
+                    self.android_keyboard_request = true;
+                }
             }
         }
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -3945,6 +4097,21 @@ impl ChadApp for VibenetApp {
         if self.renderer.has_animations() {
             animated = true;
         }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        if let Some(player) = &mut self.video_player {
+            if let Some(f) = player.take_frame() {
+                self.renderer.update_yuv420_frame(
+                    ctx,
+                    "video:player",
+                    f.width,
+                    f.height,
+                    &f.y,
+                    &f.u,
+                    &f.v,
+                );
+                animated = true;
+            }
+        }
         if let Some(auto) = &self.autoscroll {
             let speed = auto.speed(scale);
             if speed != 0.0 && self.body_max_scroll > 0.0 {
@@ -4270,6 +4437,20 @@ impl ChadApp for VibenetApp {
                 if let Some(v) = &mut self.media_viewer
                     && !v.web_video_active
                 {
+                    if self.video_dragging_seek {
+                        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                        if let Some(p) = &mut self.video_player {
+                            let dur = p.duration_secs();
+                            if dur > 0.0 && self.video_seek_rect.width > 1.0 {
+                                let frac = ((self.cursor.x - self.video_seek_rect.x)
+                                    / self.video_seek_rect.width)
+                                    .clamp(0.0, 1.0);
+                                p.seek(frac * dur);
+                            }
+                        }
+                        ctx.request_redraw();
+                        return;
+                    }
                     if v.dragging {
                         let dx = self.cursor.x - v.drag_start.x;
                         let dy = self.cursor.y - v.drag_start.y;
@@ -4405,21 +4586,16 @@ impl ChadApp for VibenetApp {
                     && self.touch_selection_active
                     && let Some((start_c, end_c)) = self.renderer.selection_endpoints()
                 {
-                    let knob_d = 16.0 * scale;
-                    let radius = 30.0 * scale;
-                    let sc = Vec2::new(start_c.x - knob_d * 0.5, start_c.y + start_c.height + knob_d * 0.5);
-                    let ec = Vec2::new(end_c.x + knob_d * 0.5, end_c.y + end_c.height + knob_d * 0.5);
-                    let ds = (sc.x - pos.x).powi(2) + (sc.y - pos.y).powi(2);
-                    let de = (ec.x - pos.x).powi(2) + (ec.y - pos.y).powi(2);
-                    let picked = if ds <= radius * radius && ds <= de {
-                        Some(true)
-                    } else if de <= radius * radius {
-                        Some(false)
-                    } else {
-                        None
-                    };
-                    if let Some(drag_start) = picked {
-                        self.renderer.grab_selection_endpoint(drag_start);
+                    let vis = sanscale::edit::handles(
+                        start_c,
+                        end_c,
+                        self.last_body_rect,
+                        8.0 * scale,
+                        (2.0 * scale).max(1.5),
+                    );
+                    if let Some((handle, _)) = sanscale::edit::grab_handle(pos, &vis, 30.0 * scale) {
+                        self.renderer
+                            .grab_selection_endpoint(handle == sanscale::edit::Handle::Start);
                         self.selecting_messages = true;
                         self.controls.press(None);
                         self.touch = Some(TouchDrag {
@@ -4737,6 +4913,11 @@ impl ChadApp for VibenetApp {
                     && !v.web_video_active
                 {
                     let hit = hit_test(&self.hit_rects, self.cursor);
+                    if matches!(hit, Some(Hit::VideoSeek)) {
+                        self.video_dragging_seek = true;
+                        self.activate_hit(Hit::VideoSeek, ctx);
+                        return;
+                    }
                     if matches!(hit, Some(Hit::ViewerStage)) {
                         v.dragging = true;
                         v.drag_start = self.cursor;
@@ -4909,6 +5090,12 @@ impl ChadApp for VibenetApp {
                     && !v.web_video_active
                 {
                     v.dragging = false;
+                    if self.video_dragging_seek {
+                        self.video_dragging_seek = false;
+                        self.controls.press(None);
+                        ctx.request_redraw();
+                        return;
+                    }
                     let hit = hit_test(&self.hit_rects, self.cursor);
                     if let Some(activated) = self.controls.release(hit) {
                         self.activate_hit(activated, ctx);
@@ -5092,6 +5279,33 @@ impl ChadApp for VibenetApp {
                     return;
                 }
                 if self.media_viewer.as_ref().is_some_and(|v| !v.web_video_active) {
+                    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                    if let Some(player) = &mut self.video_player {
+                        match &event.logical_key {
+                            Key::Character(c) if c == " " || c.eq_ignore_ascii_case("k") => {
+                                player.toggle_pause()
+                            }
+                            Key::Character(c) if c.eq_ignore_ascii_case("m") => player.toggle_mute(),
+                            Key::Character(c) if c.eq_ignore_ascii_case("j") => player.seek_by(-10.0),
+                            Key::Character(c) if c.eq_ignore_ascii_case("l") => player.seek_by(10.0),
+                            Key::Named(NamedKey::ArrowLeft) if shift => self.step_media_viewer(-1),
+                            Key::Named(NamedKey::ArrowRight) if shift => self.step_media_viewer(1),
+                            Key::Named(NamedKey::ArrowLeft) => player.seek_by(-5.0),
+                            Key::Named(NamedKey::ArrowRight) => player.seek_by(5.0),
+                            Key::Named(NamedKey::ArrowUp) => player.adjust_volume(0.1),
+                            Key::Named(NamedKey::ArrowDown) => player.adjust_volume(-0.1),
+                            Key::Character(c) if c.len() == 1 && c.as_bytes()[0].is_ascii_digit() => {
+                                let d = (c.as_bytes()[0] - b'0') as f32;
+                                let dur = player.duration_secs();
+                                if dur > 0.0 {
+                                    player.seek((d / 10.0) * dur);
+                                }
+                            }
+                            _ => {}
+                        }
+                        ctx.request_redraw();
+                        return;
+                    }
                     match &event.logical_key {
                         Key::Named(NamedKey::ArrowLeft) => self.step_media_viewer(-1),
                         Key::Named(NamedKey::ArrowRight) => self.step_media_viewer(1),
@@ -6596,27 +6810,21 @@ impl ChadApp for VibenetApp {
                     }
                 }
 
-                // Touch selection teardrops on chat messages (Tau-style).
+                // Touch selection teardrops on chat messages (via sanscale::edit::handles).
                 if self.touch_selection_active
                     && let Some((start_c, end_c)) = self.renderer.selection_endpoints()
                 {
                     layer.above();
-                    let knob_d = 16.0 * s;
-                    for (is_start, caret) in [(true, start_c), (false, end_c)] {
-                        let kx = caret.x - if is_start { knob_d } else { 0.0 };
-                        let ky = caret.y + caret.height;
-                        let stem_w = (2.0 * s).max(1.5);
-                        layer.rect(
-                            Rect::new(caret.x - stem_w * 0.5, caret.y, stem_w, caret.height + knob_d * 0.5),
-                            color(0x67d4ff),
-                            content_clip,
-                        );
-                        layer.rounded(
-                            Rect::new(kx, ky, knob_d, knob_d),
-                            [knob_d * 0.5; 4],
-                            color(0x67d4ff),
-                            body,
-                        );
+                    let vis = sanscale::edit::handles(
+                        start_c,
+                        end_c,
+                        content_clip,
+                        8.0 * s,
+                        (2.0 * s).max(1.5),
+                    );
+                    for h in vis.into_iter().flatten() {
+                        layer.rect(h.stem, color(0x67d4ff), content_clip);
+                        layer.rounded(h.knob, [h.radius; 4], color(0x67d4ff), body);
                     }
                 }
 
@@ -9146,62 +9354,270 @@ impl ChadApp for VibenetApp {
                         );
                     }
                 } else {
-                    // Desktop/Android Video Viewer Modal card
-                    let cw = stage.width.min(640.0 * s);
-                    let ch = (cw * 9.0 / 16.0).min(stage.height - 64.0 * s).max(160.0 * s);
-                    let card = Rect::new(
-                        stage.x + (stage.width - cw) * 0.5,
-                        stage.y + (stage.height - ch - 48.0 * s) * 0.5,
-                        cw,
-                        ch,
-                    );
-                    layer.rounded(card, [12.0 * s; 4], color(0x2d3e54), stage);
-                    let inner = Rect::new(card.x + 1.0, card.y + 1.0, card.width - 2.0, card.height - 2.0);
-                    let poster_key = format!("poster:{}", att.id);
-                    if let Some(psz) = self.renderer.image_size(&poster_key) {
-                        layer.image_cover(poster_key, inner, psz, [11.0 * s; 4], stage);
-                    } else {
-                        layer.rounded(inner, [11.0 * s; 4], color(0x0d121a), stage);
-                    }
-                    let play_d = 64.0 * s;
-                    let play_r = Rect::new(
-                        inner.x + (inner.width - play_d) * 0.5,
-                        inner.y + (inner.height - play_d) * 0.5,
-                        play_d,
-                        play_d,
-                    );
-                    layer.rounded(play_r, [play_d * 0.5; 4], color_alpha(0x14537a, 0.90), stage);
-                    layer.icon(
-                        Icon::Play,
-                        0xffffff,
-                        Rect::new(play_r.x + 18.0 * s, play_r.y + 16.0 * s, 32.0 * s, 32.0 * s),
-                        stage,
-                    );
-                    self.hit_rects.push((Hit::ViewerStage, card));
+                    // Desktop in-app GPU video player (ffmpeg + cpal + yuv_pipeline) or poster fallback
+                    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                    let desktop_vid = self.video_player.as_ref().map(|p| {
+                        (
+                            p.dimensions(),
+                            p.position_secs(),
+                            p.duration_secs(),
+                            p.is_paused(),
+                            p.is_muted(),
+                            p.volume(),
+                            p.speed(),
+                            p.looping(),
+                        )
+                    });
+                    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+                    let desktop_vid: Option<((u32, u32), f32, f32, bool, bool, f32, f32, bool)> = None;
 
-                    let btn_y = card.y + card.height + 14.0 * s;
-                    let open_w = 186.0 * s;
-                    let dl_w = 110.0 * s;
-                    let total_bw = open_w + dl_w + 10.0 * s;
-                    let bx = stage.x + (stage.width - total_bw) * 0.5;
-                    self.paint_button(
-                        &mut layer,
-                        Hit::ViewerOpenExternal,
-                        Rect::new(bx, btn_y, open_w, 34.0 * s),
-                        "Play in System Player",
-                        12.5 * s,
-                        true,
-                        layout.screen,
-                    );
-                    self.paint_button(
-                        &mut layer,
-                        Hit::ViewerDownload,
-                        Rect::new(bx + open_w + 10.0 * s, btn_y, dl_w, 34.0 * s),
-                        "Save As...",
-                        12.5 * s,
-                        false,
-                        layout.screen,
-                    );
+                    if let Some(((vw, vh), pos_s, dur_s, paused, muted, vol, speed, looping)) = desktop_vid {
+                        let ctrl_h = 68.0 * s;
+                        let vid_area = Rect::new(
+                            stage.x,
+                            stage.y,
+                            stage.width,
+                            (stage.height - ctrl_h - 8.0 * s).max(80.0),
+                        );
+                        let fit = (vid_area.width / vw.max(1) as f32)
+                            .min(vid_area.height / vh.max(1) as f32);
+                        let dw = (vw as f32 * fit).max(1.0);
+                        let dh = (vh as f32 * fit).max(1.0);
+                        let vrect = Rect::new(
+                            vid_area.x + (vid_area.width - dw) * 0.5,
+                            vid_area.y + (vid_area.height - dh) * 0.5,
+                            dw,
+                            dh,
+                        );
+                        layer.rounded(vrect, [8.0 * s; 4], color(0x000000), vid_area);
+                        if self.renderer.image_size("video:player").is_some() {
+                            layer.image_rounded("video:player".into(), vrect, [8.0 * s; 4], vid_area);
+                        } else {
+                            let poster_key = format!("poster:{}", att.id);
+                            if let Some(psz) = self.renderer.image_size(&poster_key) {
+                                layer.image_cover(poster_key, vrect, psz, [8.0 * s; 4], vid_area);
+                            }
+                        }
+                        if paused {
+                            let play_d = 56.0 * s;
+                            let play_r = Rect::new(
+                                vrect.x + (vrect.width - play_d) * 0.5,
+                                vrect.y + (vrect.height - play_d) * 0.5,
+                                play_d,
+                                play_d,
+                            );
+                            layer.rounded(play_r, [play_d * 0.5; 4], color_alpha(0x0b1018, 0.78), vid_area);
+                            layer.icon(
+                                Icon::Play,
+                                0xffffff,
+                                Rect::new(play_r.x + 16.0 * s, play_r.y + 14.0 * s, 28.0 * s, 28.0 * s),
+                                vid_area,
+                            );
+                        }
+                        self.hit_rects.push((Hit::ViewerStage, vrect));
+
+                        // Sleek bottom video controls bar
+                        let bar_w = stage.width.min(820.0 * s);
+                        let bar = Rect::new(
+                            stage.x + (stage.width - bar_w) * 0.5,
+                            vid_area.y + vid_area.height + 8.0 * s,
+                            bar_w,
+                            ctrl_h,
+                        );
+                        layer.rounded(bar, [10.0 * s; 4], color(0x233042), layout.screen);
+                        layer.rounded(
+                            Rect::new(bar.x + 1.0, bar.y + 1.0, bar.width - 2.0, bar.height - 2.0),
+                            [9.0 * s; 4],
+                            color_alpha(0x0f151f, 0.94),
+                            layout.screen,
+                        );
+
+                        // Interactive seek scrubber
+                        let seek_hit_r = Rect::new(bar.x + 14.0 * s, bar.y + 6.0 * s, bar.width - 28.0 * s, 18.0 * s);
+                        let track_h = 5.0 * s;
+                        let track_r = Rect::new(
+                            seek_hit_r.x,
+                            seek_hit_r.y + (seek_hit_r.height - track_h) * 0.5,
+                            seek_hit_r.width,
+                            track_h,
+                        );
+                        layer.rounded(track_r, [track_h * 0.5; 4], color(0x253347), bar);
+                        let frac = if dur_s > 0.0 { (pos_s / dur_s).clamp(0.0, 1.0) } else { 0.0 };
+                        if frac > 0.0 {
+                            layer.rounded(
+                                Rect::new(track_r.x, track_r.y, (track_r.width * frac).max(track_h), track_h),
+                                [track_h * 0.5; 4],
+                                color(0x67d4ff),
+                                bar,
+                            );
+                        }
+                        let knob_d = 12.0 * s;
+                        layer.rounded(
+                            Rect::new(
+                                track_r.x + track_r.width * frac - knob_d * 0.5,
+                                track_r.y + (track_h - knob_d) * 0.5,
+                                knob_d,
+                                knob_d,
+                            ),
+                            [knob_d * 0.5; 4],
+                            color(0xeef8ff),
+                            bar,
+                        );
+                        self.video_seek_rect = track_r;
+                        self.hit_rects.push((Hit::VideoSeek, seek_hit_r));
+
+                        // Controls row
+                        let row_y = bar.y + 30.0 * s;
+                        let bh = 28.0 * s;
+                        let mut lx = bar.x + 12.0 * s;
+                        self.paint_button(
+                            &mut layer,
+                            Hit::VideoPlayPause,
+                            Rect::new(lx, row_y, 64.0 * s, bh),
+                            if paused { "Play" } else { "Pause" },
+                            12.0 * s,
+                            true,
+                            bar,
+                        );
+                        lx += 72.0 * s;
+                        let tstr = format!("{} / {}", fmt_duration(pos_s), fmt_duration(dur_s));
+                        self.renderer.centered_label(
+                            &mut layer,
+                            &tstr,
+                            Rect::new(lx, row_y, 112.0 * s, bh),
+                            11.5 * s,
+                            color(0xb8cae0),
+                            false,
+                            false,
+                            bar,
+                        );
+                        lx += 116.0 * s;
+                        self.paint_button(
+                            &mut layer,
+                            Hit::VideoMute,
+                            Rect::new(lx, row_y, 60.0 * s, bh),
+                            if muted { "Unmute" } else { "Mute" },
+                            11.5 * s,
+                            false,
+                            bar,
+                        );
+                        lx += 66.0 * s;
+                        self.paint_button(
+                            &mut layer,
+                            Hit::VideoVolDown,
+                            Rect::new(lx, row_y, 26.0 * s, bh),
+                            "-",
+                            13.0 * s,
+                            false,
+                            bar,
+                        );
+                        lx += 30.0 * s;
+                        let vpct = if muted { 0 } else { (vol * 100.0).round() as i32 };
+                        self.renderer.centered_label(
+                            &mut layer,
+                            &format!("{vpct}%"),
+                            Rect::new(lx, row_y, 40.0 * s, bh),
+                            11.0 * s,
+                            color(0x9fb3cb),
+                            false,
+                            true,
+                            bar,
+                        );
+                        lx += 44.0 * s;
+                        self.paint_button(
+                            &mut layer,
+                            Hit::VideoVolUp,
+                            Rect::new(lx, row_y, 26.0 * s, bh),
+                            "+",
+                            13.0 * s,
+                            false,
+                            bar,
+                        );
+
+                        let loop_w = 56.0 * s;
+                        let spd_w = 54.0 * s;
+                        let loop_x = bar.x + bar.width - 12.0 * s - loop_w;
+                        self.paint_button(
+                            &mut layer,
+                            Hit::VideoLoop,
+                            Rect::new(loop_x, row_y, loop_w, bh),
+                            "Loop",
+                            11.5 * s,
+                            looping,
+                            bar,
+                        );
+                        let spd_label = if (speed - speed.round()).abs() < 0.01 {
+                            format!("{}x", speed.round() as i32)
+                        } else {
+                            format!("{speed:.2}x")
+                        };
+                        self.paint_button(
+                            &mut layer,
+                            Hit::VideoSpeed,
+                            Rect::new(loop_x - 8.0 * s - spd_w, row_y, spd_w, bh),
+                            &spd_label,
+                            11.5 * s,
+                            false,
+                            bar,
+                        );
+                    } else {
+                        // Fallback Video Viewer Modal card (Android or desktop without ffmpeg)
+                        let cw = stage.width.min(640.0 * s);
+                        let ch = (cw * 9.0 / 16.0).min(stage.height - 64.0 * s).max(160.0 * s);
+                        let card = Rect::new(
+                            stage.x + (stage.width - cw) * 0.5,
+                            stage.y + (stage.height - ch - 48.0 * s) * 0.5,
+                            cw,
+                            ch,
+                        );
+                        layer.rounded(card, [12.0 * s; 4], color(0x2d3e54), stage);
+                        let inner = Rect::new(card.x + 1.0, card.y + 1.0, card.width - 2.0, card.height - 2.0);
+                        let poster_key = format!("poster:{}", att.id);
+                        if let Some(psz) = self.renderer.image_size(&poster_key) {
+                            layer.image_cover(poster_key, inner, psz, [11.0 * s; 4], stage);
+                        } else {
+                            layer.rounded(inner, [11.0 * s; 4], color(0x0d121a), stage);
+                        }
+                        let play_d = 64.0 * s;
+                        let play_r = Rect::new(
+                            inner.x + (inner.width - play_d) * 0.5,
+                            inner.y + (inner.height - play_d) * 0.5,
+                            play_d,
+                            play_d,
+                        );
+                        layer.rounded(play_r, [play_d * 0.5; 4], color_alpha(0x14537a, 0.90), stage);
+                        layer.icon(
+                            Icon::Play,
+                            0xffffff,
+                            Rect::new(play_r.x + 18.0 * s, play_r.y + 16.0 * s, 32.0 * s, 32.0 * s),
+                            stage,
+                        );
+                        self.hit_rects.push((Hit::ViewerStage, card));
+
+                        let btn_y = card.y + card.height + 14.0 * s;
+                        let open_w = 186.0 * s;
+                        let dl_w = 110.0 * s;
+                        let total_bw = open_w + dl_w + 10.0 * s;
+                        let bx = stage.x + (stage.width - total_bw) * 0.5;
+                        self.paint_button(
+                            &mut layer,
+                            Hit::ViewerOpenExternal,
+                            Rect::new(bx, btn_y, open_w, 34.0 * s),
+                            "Play in System Player",
+                            12.5 * s,
+                            true,
+                            layout.screen,
+                        );
+                        self.paint_button(
+                            &mut layer,
+                            Hit::ViewerDownload,
+                            Rect::new(bx + open_w + 10.0 * s, btn_y, dl_w, 34.0 * s),
+                            "Save As...",
+                            12.5 * s,
+                            false,
+                            layout.screen,
+                        );
+                    }
                 }
 
                 // Gallery Prev / Next buttons
@@ -9235,8 +9651,14 @@ impl ChadApp for VibenetApp {
                 }
 
                 // Bottom hint strip
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                let has_desktop_vid = self.video_player.is_some();
+                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+                let has_desktop_vid = false;
                 let hint = if is_img {
                     "Click or scroll to zoom  ·  Drag to pan  ·  Right-click or M: magnifying glass  ·  R: rotate  ·  ←/→ browse  ·  Esc close"
+                } else if has_desktop_vid {
+                    "Space/K: play/pause  ·  ←/→: ±5s  ·  J/L: ±10s  ·  M: mute  ·  ↑/↓: volume  ·  Shift+←/→: browse  ·  Esc close"
                 } else {
                     "Click video to play in system player  ·  ←/→ browse  ·  Esc close"
                 };
