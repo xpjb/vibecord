@@ -201,53 +201,138 @@ pub struct FontPack {
 impl FontPack {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_native() -> Result<Self, String> {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
-        #[cfg(target_os = "android")]
-        if db.is_empty() {
-            db.load_fonts_dir("/system/fonts");
-        }
+        let first_file = |paths: &[std::path::PathBuf]| -> Option<FontData> {
+            paths
+                .iter()
+                .find_map(|p| sanscale::read_font_file(p).ok())
+        };
 
-        let pick = |family: fontdb::Family<'_>, weight: fontdb::Weight, style: fontdb::Style| {
-            let id = db.query(&fontdb::Query {
-                families: &[family],
-                weight,
-                style,
-                stretch: fontdb::Stretch::Normal,
-            })?;
-            let face = db.face(id)?;
-            match &face.source {
-                fontdb::Source::Binary(data) => {
-                    let bytes: Vec<u8> = data.as_ref().as_ref().to_vec();
-                    Some(Arc::new(bytes) as FontData)
-                }
-                fontdb::Source::File(path) => sanscale::read_font_file(path).ok(),
-                fontdb::Source::SharedFile(path, _) => sanscale::read_font_file(path).ok(),
+        let (mut sans, mut sans_bold, mut sans_italic, mut mono) = {
+            #[cfg(windows)]
+            {
+                let root = std::path::PathBuf::from(
+                    std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()),
+                )
+                .join("Fonts");
+                (
+                    first_file(&[root.join("segoeui.ttf"), root.join("arial.ttf")]),
+                    first_file(&[root.join("segoeuib.ttf"), root.join("arialbd.ttf")]),
+                    first_file(&[root.join("segoeuii.ttf"), root.join("ariali.ttf")]),
+                    first_file(&[
+                        root.join("consola.ttf"),
+                        root.join("lucon.ttf"),
+                        root.join("cour.ttf"),
+                    ]),
+                )
+            }
+            #[cfg(target_os = "android")]
+            {
+                (
+                    first_file(&[
+                        "/system/fonts/Roboto-Regular.ttf".into(),
+                        "/system/fonts/RobotoStatic-Regular.ttf".into(),
+                        "/system/fonts/NotoSans-Regular.ttf".into(),
+                        "/system/fonts/DroidSans.ttf".into(),
+                    ]),
+                    first_file(&[
+                        "/system/fonts/Roboto-Bold.ttf".into(),
+                        "/system/fonts/RobotoStatic-Bold.ttf".into(),
+                    ]),
+                    first_file(&[
+                        "/system/fonts/Roboto-Italic.ttf".into(),
+                        "/system/fonts/RobotoStatic-Italic.ttf".into(),
+                    ]),
+                    first_file(&[
+                        "/system/fonts/DroidSansMono.ttf".into(),
+                        "/system/fonts/CutiveMono.ttf".into(),
+                    ]),
+                )
+            }
+            #[cfg(not(any(windows, target_os = "android")))]
+            {
+                (
+                    first_file(&[
+                        "/usr/share/fonts/noto/NotoSans-Regular.ttf".into(),
+                        "/usr/share/fonts/TTF/DejaVuSans.ttf".into(),
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into(),
+                    ]),
+                    first_file(&[
+                        "/usr/share/fonts/noto/NotoSans-Bold.ttf".into(),
+                        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf".into(),
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf".into(),
+                    ]),
+                    first_file(&[
+                        "/usr/share/fonts/noto/NotoSans-Italic.ttf".into(),
+                        "/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf".into(),
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf".into(),
+                    ]),
+                    first_file(&[
+                        "/usr/share/fonts/TTF/DejaVuSansMono.ttf".into(),
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf".into(),
+                        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf".into(),
+                    ]),
+                )
             }
         };
 
-        let sans = pick(fontdb::Family::SansSerif, fontdb::Weight::NORMAL, fontdb::Style::Normal)
-            .or_else(|| sanscale::read_font_file("/system/fonts/Roboto-Regular.ttf").ok())
-            .or_else(|| sanscale::read_font_file("/system/fonts/RobotoStatic-Regular.ttf").ok())
-            .or_else(|| sanscale::read_font_file("/system/fonts/NotoSans-Regular.ttf").ok())
-            .or_else(|| sanscale::read_font_file("/system/fonts/DroidSans.ttf").ok())
-            .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSans.ttf").ok())
-            .ok_or("no sans-serif font found on system")?;
-        let sans_bold = pick(fontdb::Family::SansSerif, fontdb::Weight::BOLD, fontdb::Style::Normal)
-            .or_else(|| sanscale::read_font_file("/system/fonts/Roboto-Bold.ttf").ok())
-            .or_else(|| sanscale::read_font_file("/system/fonts/RobotoStatic-Bold.ttf").ok())
-            .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf").ok())
-            .unwrap_or_else(|| sans.clone());
-        let sans_italic = pick(fontdb::Family::SansSerif, fontdb::Weight::NORMAL, fontdb::Style::Italic)
-            .or_else(|| sanscale::read_font_file("/system/fonts/Roboto-Italic.ttf").ok())
-            .or_else(|| sanscale::read_font_file("/system/fonts/RobotoStatic-Italic.ttf").ok())
-            .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf").ok())
-            .unwrap_or_else(|| sans.clone());
-        let mono = pick(fontdb::Family::Monospace, fontdb::Weight::NORMAL, fontdb::Style::Normal)
-            .or_else(|| sanscale::read_font_file("/system/fonts/DroidSansMono.ttf").ok())
-            .or_else(|| sanscale::read_font_file("/system/fonts/CutiveMono.ttf").ok())
-            .or_else(|| sanscale::read_font_file("/usr/share/fonts/TTF/DejaVuSansMono.ttf").ok())
-            .unwrap_or_else(|| sans.clone());
+        if sans.is_none() || sans_bold.is_none() || sans_italic.is_none() || mono.is_none() {
+            let mut db = fontdb::Database::new();
+            db.load_system_fonts();
+            #[cfg(target_os = "android")]
+            if db.is_empty() {
+                db.load_fonts_dir("/system/fonts");
+            }
+            let pick = |family: fontdb::Family<'_>, weight: fontdb::Weight, style: fontdb::Style| {
+                let id = db.query(&fontdb::Query {
+                    families: &[family],
+                    weight,
+                    style,
+                    stretch: fontdb::Stretch::Normal,
+                })?;
+                let face = db.face(id)?;
+                match &face.source {
+                    fontdb::Source::Binary(data) => {
+                        let bytes: Vec<u8> = data.as_ref().as_ref().to_vec();
+                        Some(Arc::new(bytes) as FontData)
+                    }
+                    fontdb::Source::File(path) => sanscale::read_font_file(path).ok(),
+                    fontdb::Source::SharedFile(path, _) => sanscale::read_font_file(path).ok(),
+                }
+            };
+            if sans.is_none() {
+                sans = pick(
+                    fontdb::Family::SansSerif,
+                    fontdb::Weight::NORMAL,
+                    fontdb::Style::Normal,
+                );
+            }
+            if sans_bold.is_none() {
+                sans_bold = pick(
+                    fontdb::Family::SansSerif,
+                    fontdb::Weight::BOLD,
+                    fontdb::Style::Normal,
+                );
+            }
+            if sans_italic.is_none() {
+                sans_italic = pick(
+                    fontdb::Family::SansSerif,
+                    fontdb::Weight::NORMAL,
+                    fontdb::Style::Italic,
+                );
+            }
+            if mono.is_none() {
+                mono = pick(
+                    fontdb::Family::Monospace,
+                    fontdb::Weight::NORMAL,
+                    fontdb::Style::Normal,
+                );
+            }
+        }
+
+        let sans = sans.ok_or("no sans-serif font found on system")?;
+        let sans_bold = sans_bold.unwrap_or_else(|| sans.clone());
+        let sans_italic = sans_italic.unwrap_or_else(|| sans.clone());
+        let mono = mono.unwrap_or_else(|| sans.clone());
         let emoji = {
             #[cfg(windows)]
             {

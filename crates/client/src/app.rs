@@ -7657,10 +7657,20 @@ impl ChadApp for VibenetApp {
             self.renderer.centered_label(
                 &mut layer,
                 &srv_title,
-                Rect::new(sb.x + 14.0 * s, sb.y, sb.width - 28.0 * s, 48.0 * s),
-                15.5 * s,
+                Rect::new(sb.x + 14.0 * s, sb.y + 6.0 * s, sb.width - 28.0 * s, 22.0 * s),
+                15.0 * s,
                 color(0xeef4fc),
                 true,
+                false,
+                sb,
+            );
+            self.renderer.centered_label(
+                &mut layer,
+                concat!("Vibecord v", env!("CARGO_PKG_VERSION")),
+                Rect::new(sb.x + 14.0 * s, sb.y + 27.0 * s, sb.width - 28.0 * s, 15.0 * s),
+                10.5 * s,
+                color(0x6d7d94),
+                false,
                 false,
                 sb,
             );
