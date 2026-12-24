@@ -354,7 +354,7 @@ pub struct VibenetApp {
     pending_web_invite: Option<(String, String)>,
     touch: Option<TouchDrag>,
     modifiers: ModifiersState,
-    toast: Option<String>,
+    toast: Option<(String, f64)>,
     #[cfg(target_os = "android")]
     android_input_id: u64,
     #[cfg(target_os = "android")]
@@ -631,9 +631,13 @@ impl VibenetApp {
                 ),
                 attachment_ids: Vec::new(),
             });
-            app.toast = Some("Sent previous crash log to server".into());
+            app.set_toast("Sent previous crash log to server".into());
         }
         Ok(app)
+    }
+
+    fn set_toast(&mut self, msg: String) {
+        self.toast = Some((msg, now_secs() + 3.5));
     }
 
     fn effective_scale(&self, ctx: &Ctx) -> f32 {
@@ -645,7 +649,7 @@ impl VibenetApp {
         let next = ((cur + f32::from(delta) * 0.10) * 20.0).round() / 20.0;
         self.store.ui_scale = next.clamp(0.65, 2.0);
         self.store.save();
-        self.toast = Some(format!("UI scale {}%", (self.store.ui_scale * 100.0).round() as i32));
+        self.set_toast(format!("UI scale {}%", (self.store.ui_scale * 100.0).round() as i32));
     }
 
     fn adjust_chat_text_scale(&mut self, delta: i8) {
@@ -653,7 +657,7 @@ impl VibenetApp {
         let next = ((cur + f32::from(delta) * 0.10) * 20.0).round() / 20.0;
         self.store.chat_text_scale = next.clamp(0.65, 2.2);
         self.store.save();
-        self.toast = Some(format!(
+        self.set_toast(format!(
             "Chat text {}%",
             (self.store.chat_text_scale * 100.0).round() as i32
         ));
@@ -663,7 +667,7 @@ impl VibenetApp {
         self.store.ui_scale = 1.0;
         self.store.chat_text_scale = 1.0;
         self.store.save();
-        self.toast = Some("Reset UI & chat scales to 100%".into());
+        self.set_toast("Reset UI & chat scales to 100%".into());
     }
 
     fn viewport_rect(&self, ctx: &Ctx) -> Rect {
@@ -895,11 +899,11 @@ impl VibenetApp {
         let peer_ids = self.voice_peers_in(&channel_id);
         self.voice.join(&peer_ids);
         if self.voice.supports_media() {
-            self.toast = Some("Connected to voice channel".into());
+            self.set_toast("Connected to voice channel".into());
         } else if self.voice.supports_screen_share() {
-            self.toast = Some("Joined voice channel (screen share & live viewing active)".into());
+            self.set_toast("Joined voice channel (screen share & live viewing active)".into());
         } else {
-            self.toast = Some("Joined voice channel (live screen viewing active)".into());
+            self.set_toast("Joined voice channel (live screen viewing active)".into());
         }
     }
 
@@ -1002,7 +1006,7 @@ impl VibenetApp {
                     }));
                 } else {
                     self.conn_state = ConnState::Connecting;
-                    self.toast = Some("Edit queued — reconnecting...".into());
+                    self.set_toast("Edit queued — reconnecting...".into());
                     self.net.send(NetCommand::ReconnectNow);
                 }
             }
@@ -1063,7 +1067,7 @@ impl VibenetApp {
             }));
         } else {
             self.conn_state = ConnState::Connecting;
-            self.toast = Some("Message queued — reconnecting...".into());
+            self.set_toast("Message queued — reconnecting...".into());
             self.net.send(NetCommand::ReconnectNow);
         }
     }
@@ -1097,7 +1101,7 @@ impl VibenetApp {
 
     fn open_drop_confirm(&mut self, ctx: &mut Ctx, filename: String, mime: String, bytes: Vec<u8>) {
         if self.store.active_profile().is_none() || self.active_stream_key().is_none() {
-            self.toast = Some("Open a channel first to send files".into());
+            self.set_toast("Open a channel first to send files".into());
             return;
         }
         self.renderer.remove_image("__drop_preview__");
@@ -1160,7 +1164,7 @@ impl VibenetApp {
                         mime,
                         bytes,
                     });
-                    self.toast = Some(match target {
+                    self.set_toast(match target {
                         UploadTarget::Avatar => "Uploading profile picture...".into(),
                         UploadTarget::ForumThumbnail => "Uploading thumbnail...".into(),
                         _ => "Uploading attachment...".into(),
@@ -1171,7 +1175,7 @@ impl VibenetApp {
         #[cfg(target_os = "android")]
         {
             let _ = profile;
-            self.toast = Some("File uploads use web or desktop for now".into());
+            self.set_toast("File uploads use web or desktop for now".into());
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1488,7 +1492,7 @@ impl VibenetApp {
                                 mime,
                                 bytes,
                             });
-                            self.toast = Some(match target {
+                            self.set_toast(match target {
                                 UploadTarget::Avatar => "Uploading pasted avatar...".into(),
                                 UploadTarget::ForumThumbnail => "Uploading pasted thumbnail...".into(),
                                 _ => "Uploading pasted image...".into(),
@@ -1512,7 +1516,7 @@ impl VibenetApp {
                             mime,
                             bytes,
                         });
-                        self.toast = Some("Uploading attachment...".into());
+                        self.set_toast("Uploading attachment...".into());
                     }
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -1629,7 +1633,7 @@ impl VibenetApp {
                     });
                     self.modal = None;
                     self.focus = Focus::Composer;
-                    self.toast = Some(format!("Joined as {}", response.member.handle));
+                    self.set_toast(format!("Joined as {}", response.member.handle));
                     self.connect_active();
                 }
                 NetEvent::Connected => {
@@ -1690,26 +1694,27 @@ impl VibenetApp {
                             .send(NetCommand::Send(ClientFrame::UpdateAvatar {
                                 attachment_id: Some(att.id),
                             }));
-                        self.toast = Some("Profile picture updated".into());
+                        self.set_toast("Profile picture updated".into());
                     } else if self.upload_target == UploadTarget::ForumThumbnail
                         && self.forum_compose_open
                     {
                         self.upload_target = UploadTarget::Composer;
                         self.ensure_attachment_download(&att);
-                        self.toast = Some(format!("Thumbnail set: {}", att.filename));
+                        self.set_toast(format!("Thumbnail set: {}", att.filename));
                         self.forum_thumbnail = Some(att);
                     } else if let Some(Modal::Feedback {
                         attachments, error, ..
                     }) = &mut self.modal
                     {
-                        self.upload_target = UploadTarget::Composer;
-                        self.toast = Some(format!("Attached {}", att.filename));
+                        let name = att.filename.clone();
                         *error = None;
                         attachments.push(att);
+                        self.upload_target = UploadTarget::Composer;
+                        self.set_toast(format!("Attached {name}"));
                     } else {
                         self.upload_target = UploadTarget::Composer;
                         self.ensure_attachment_download(&att);
-                        self.toast = Some(format!("Attached {}", att.filename));
+                        self.set_toast(format!("Attached {}", att.filename));
                         self.pending_attachments.push(att);
                     }
                 }
@@ -1830,7 +1835,7 @@ impl VibenetApp {
                     } else {
                         self.focus = Focus::None;
                     }
-                    self.toast = Some("Feedback sent — thanks!".into());
+                    self.set_toast("Feedback sent — thanks!".into());
                 }
                 NetEvent::Error(msg) => {
                     if let Some(Modal::ConnectInvite(step)) = &mut self.modal {
@@ -1862,7 +1867,7 @@ impl VibenetApp {
                     } else if let Some(Modal::Settings { pair_status, .. }) = &mut self.modal {
                         *pair_status = Some(msg);
                     } else {
-                        self.toast = Some(msg);
+                        self.set_toast(msg);
                     }
                 }
                 NetEvent::Frame(frame) => self.handle_server_frame(frame),
@@ -2281,7 +2286,7 @@ impl VibenetApp {
                             *handle_status = Some("Saved".into());
                         }
                     } else if handle_changed {
-                        self.toast = Some(format!("Handle changed to @{}", member.handle));
+                        self.set_toast(format!("Handle changed to @{}", member.handle));
                     }
                 }
                 self.members.insert(member.id.clone(), member);
@@ -2348,7 +2353,7 @@ impl VibenetApp {
                         *handle_status = Some(message);
                     }
                 } else {
-                    self.toast = Some(message);
+                    self.set_toast(message);
                 }
             }
             ServerFrame::Pong => {}
@@ -2664,14 +2669,14 @@ impl VibenetApp {
                 match self.voice.toggle_screen_share() {
                     Ok(true) => {
                         if !self.voice.supports_media() {
-                            self.toast = Some("Sharing screen to voice channel".into());
+                            self.set_toast("Sharing screen to voice channel".into());
                         }
                     }
                     Ok(false) => {
-                        self.toast = Some("Stopped screen share".into());
+                        self.set_toast("Stopped screen share".into());
                     }
                     Err(msg) => {
-                        self.toast = Some(msg);
+                        self.set_toast(msg);
                     }
                 }
             }
@@ -2803,7 +2808,7 @@ impl VibenetApp {
                     .send(NetCommand::Send(ClientFrame::UpdateAvatar {
                         attachment_id: None,
                     }));
-                self.toast = Some("Profile picture removed".into());
+                self.set_toast("Profile picture removed".into());
             }
             Hit::AdjustUiScale(delta) => self.adjust_ui_scale(delta),
             Hit::AdjustChatTextScale(delta) => self.adjust_chat_text_scale(delta),
@@ -2841,6 +2846,9 @@ impl VibenetApp {
                 });
                 self.focus = Focus::ModalField;
             }
+            Hit::DismissToast => {
+                self.toast = None;
+            }
             Hit::Reconnect => {
                 if self.store.active_profile().is_some() {
                     self.conn_state = ConnState::Connecting;
@@ -2851,7 +2859,7 @@ impl VibenetApp {
             Hit::CopySelection => {
                 if let Some(selected) = self.renderer.selected_text() {
                     copy_to_clipboard(&selected);
-                    self.toast = Some("Copied selected text".into());
+                    self.set_toast("Copied selected text".into());
                 }
                 self.renderer.clear_selection();
                 self.mobile_action_msg = None;
@@ -2903,7 +2911,7 @@ impl VibenetApp {
             Hit::CopyMessage(msg_id) => {
                 if let Some(msg) = self.find_message(&msg_id) {
                     copy_to_clipboard(&msg.body);
-                    self.toast = Some("Copied message text".into());
+                    self.set_toast("Copied message text".into());
                 }
                 self.mobile_action_msg = None;
                 self.touch_selection_active = false;
@@ -2939,19 +2947,19 @@ impl VibenetApp {
                         .map(|a| (a.filename.clone(), a.mime.clone()))
                         .unwrap_or_else(|| ("attachment.bin".into(), "application/octet-stream".into()));
                     match save_file(&filename, &mime, &bytes) {
-                        Ok(msg) if !msg.is_empty() => self.toast = Some(msg),
+                        Ok(msg) if !msg.is_empty() => self.set_toast(msg),
                         Ok(_) => {}
-                        Err(e) => self.toast = Some(e),
+                        Err(e) => self.set_toast(e),
                     }
                 } else {
                     self.ensure_attachment_id_download(&att_id);
-                    self.toast = Some("Downloading attachment...".into());
+                    self.set_toast("Downloading attachment...".into());
                 }
             }
             Hit::CopyFilePreview(att_id) => {
                 if let Some(text) = self.text_previews.get(&att_id) {
                     copy_to_clipboard(text);
-                    self.toast = Some("Copied file contents".into());
+                    self.set_toast("Copied file contents".into());
                 }
             }
             Hit::ToggleFilePreview(att_id) => {
@@ -3087,9 +3095,9 @@ impl VibenetApp {
                     && let Some(bytes) = self.attachment_bytes.get(&att.id).cloned()
                 {
                     match save_file(&att.filename, &att.mime, &bytes) {
-                        Ok(msg) if !msg.is_empty() => self.toast = Some(msg),
+                        Ok(msg) if !msg.is_empty() => self.set_toast(msg),
                         Ok(_) => {}
-                        Err(e) => self.toast = Some(e),
+                        Err(e) => self.set_toast(e),
                     }
                 }
             }
@@ -3101,7 +3109,7 @@ impl VibenetApp {
                     && let Some(bytes) = self.attachment_bytes.get(&att.id).cloned()
                 {
                     if let Err(e) = open_temp_file(&att.id, &att.filename, &att.mime, &bytes) {
-                        self.toast = Some(e);
+                        self.set_toast(e);
                     }
                 }
             }
@@ -4253,6 +4261,12 @@ impl ChadApp for VibenetApp {
             }
             animated = true;
         }
+        if let Some((_, expires_at)) = &self.toast {
+            if now >= *expires_at {
+                self.toast = None;
+            }
+            animated = true;
+        }
         if animated {
             ctx.request_redraw();
         }
@@ -5384,7 +5398,7 @@ impl ChadApp for VibenetApp {
                         }
                         if let Some(txt) = self.renderer.selected_text() {
                             copy_to_clipboard(&txt);
-                            self.toast = Some("Copied selection".into());
+                            self.set_toast("Copied selection".into());
                             ctx.request_redraw();
                         }
                         return;
@@ -5457,7 +5471,7 @@ impl ChadApp for VibenetApp {
                                             mime: "image/png".into(),
                                             bytes: png_bytes,
                                         });
-                                        self.toast = Some(match target {
+                                        self.set_toast(match target {
                                             UploadTarget::Avatar => "Uploading pasted avatar...".into(),
                                             UploadTarget::ForumThumbnail => {
                                                 "Uploading pasted thumbnail...".into()
@@ -9091,7 +9105,7 @@ impl ChadApp for VibenetApp {
 
         // 7. Subtle toast notification pill (top-center of body)
         if self.modal.is_none() {
-            if let Some(toast) = self.toast.clone() {
+            if let Some((toast, _)) = self.toast.clone() {
                 layer.above();
                 let tw = self.renderer.measure_text(&toast, 12.0 * s, false).x + 24.0 * s;
                 let th = 28.0 * s;
@@ -9114,6 +9128,7 @@ impl ChadApp for VibenetApp {
                     true,
                     layout.screen,
                 );
+                self.hit_rects.push((Hit::DismissToast, tr));
             }
         }
 

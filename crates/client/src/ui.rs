@@ -34,6 +34,7 @@ pub enum Hit {
     ResetScales,
     PairDevice,
     FeedbackButton,
+    DismissToast,
     Reconnect,
     CopySelection,
     MessageBubble(String),

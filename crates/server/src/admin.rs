@@ -27,6 +27,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/admin/api/channels/reorder", post(reorder_channels))
         .route("/admin/api/channels/{id}", delete(delete_channel))
         .route("/admin/api/feedback", get(list_feedback))
+        .route("/admin/api/feedback/{id}/done", post(set_feedback_done))
         .route("/admin/api/attachments/{id}", get(download_attachment))
         .with_state(state)
 }
@@ -218,6 +219,39 @@ async fn list_feedback(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct SetFeedbackDoneRequest {
+    done: Option<bool>,
+}
+
+async fn set_feedback_done(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let done = if body.is_empty() {
+        true
+    } else {
+        match serde_json::from_slice::<SetFeedbackDoneRequest>(&body) {
+            Ok(req) => req.done.unwrap_or(true),
+            Err(err) => {
+                return error_response(StoreError::BadRequest(
+                    "invalid_json",
+                    err.to_string(),
+                ));
+            }
+        }
+    };
+    match state.store.set_feedback_done(&id, done) {
+        Ok(done_at) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "id": id, "done_at": done_at })),
+        )
+            .into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
 async fn download_attachment(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -335,9 +369,9 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   <tbody id="invites-body"></tbody>
 </table>
 
-<h2>Feedback Log</h2>
+<h2>Feedback Log <button type="button" id="fb-filter-btn" style="margin-left:8px" onclick="toggleDoneFeedback()">Hide Done</button></h2>
 <table>
-  <thead><tr><th>Time</th><th>From</th><th>Context</th><th>Message</th></tr></thead>
+  <thead><tr><th>Time</th><th>From</th><th>Context</th><th>Message</th><th>Status</th></tr></thead>
   <tbody id="feedback-body"></tbody>
 </table>
 
@@ -346,6 +380,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const fmtTime = ts => ts ? new Date(ts * 1000).toLocaleString() : '-';
 const fmtBytes = b => b < 1024 ? b + ' B' : b < 1048576 ? (b/1024).toFixed(1) + ' KB' : (b/1048576).toFixed(2) + ' MB';
 let currentChannels = [];
+let showDoneFeedback = true;
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -465,6 +500,22 @@ async function revokeInvite(id) {
   refreshAll();
 }
 
+async function setFeedbackDone(id, done) {
+  await api('/admin/api/feedback/' + encodeURIComponent(id) + '/done', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ done })
+  });
+  refreshAll();
+}
+
+function toggleDoneFeedback() {
+  showDoneFeedback = !showDoneFeedback;
+  const btn = document.getElementById('fb-filter-btn');
+  if (btn) btn.textContent = showDoneFeedback ? 'Hide Done' : 'Show Done';
+  refreshAll();
+}
+
 async function refreshAll() {
   const [st, channels, members, invites, feedback] = await Promise.all([
     api('/admin/api/status'),
@@ -534,8 +585,9 @@ async function refreshAll() {
     </tr>`;
   }).join('');
 
-  document.getElementById('feedback-body').innerHTML = feedback.length
-    ? feedback.map(fb => {
+  const visibleFeedback = showDoneFeedback ? feedback : feedback.filter(fb => !fb.done_at);
+  document.getElementById('feedback-body').innerHTML = visibleFeedback.length
+    ? visibleFeedback.map(fb => {
         const atts = (fb.attachments || []).map(a => {
           const url = '/admin/api/attachments/' + encodeURIComponent(a.id);
           if (a.mime && a.mime.startsWith('image/')) {
@@ -543,14 +595,20 @@ async function refreshAll() {
           }
           return `<div style="margin-top:4px"><a href="${url}" target="_blank">${esc(a.filename)}</a> (${fmtBytes(a.size)})</div>`;
         }).join('');
-        return `<tr>
+        const isDone = !!fb.done_at;
+        const rowStyle = isDone ? ' style="opacity:0.55"' : '';
+        const statusCell = isDone
+          ? `<span class="ok">done</span> <button type="button" onclick="setFeedbackDone('${fb.id}', false)">Reopen</button>`
+          : `<button type="button" onclick="setFeedbackDone('${fb.id}', true)">Done</button>`;
+        return `<tr${rowStyle}>
           <td class="muted">${fmtTime(fb.created_at)}</td>
           <td>@${esc(fb.handle)}</td>
           <td class="muted">${esc(fb.context || '-')}</td>
           <td style="white-space:pre-wrap">${esc(fb.body)}${atts}</td>
+          <td style="white-space:nowrap">${statusCell}</td>
         </tr>`;
       }).join('')
-    : '<tr><td colspan="4" class="muted">none</td></tr>';
+    : '<tr><td colspan="5" class="muted">none</td></tr>';
 }
 
 refreshAll();

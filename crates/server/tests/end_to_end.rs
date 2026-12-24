@@ -715,8 +715,40 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     assert_eq!(fb_list.len(), 1);
     assert_eq!(fb_list[0].handle, "alice");
     assert!(fb_list[0].body.contains("Send button"));
+    assert!(fb_list[0].done_at.is_none());
     assert_eq!(fb_list[0].attachments.len(), 1);
     assert_eq!(fb_list[0].attachments[0].filename, "snip.png");
+    let mark_done = http
+        .post(format!("{adm_url}/admin/api/feedback/{}/done", fb_list[0].id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mark_done.status(), reqwest::StatusCode::OK);
+    let fb_after_done: Vec<vibenet_proto::FeedbackEntry> = http
+        .get(format!("{adm_url}/admin/api/feedback"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(fb_after_done[0].done_at.is_some());
+    let reopen = http
+        .post(format!("{adm_url}/admin/api/feedback/{}/done", fb_list[0].id))
+        .json(&serde_json::json!({ "done": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reopen.status(), reqwest::StatusCode::OK);
+    let fb_reopened: Vec<vibenet_proto::FeedbackEntry> = http
+        .get(format!("{adm_url}/admin/api/feedback"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(fb_reopened[0].done_at.is_none());
     let adm_att = http
         .get(format!("{adm_url}/admin/api/attachments/{}", fb_att.attachment.id))
         .send()

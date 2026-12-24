@@ -178,6 +178,10 @@ impl Store {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE feedback ADD COLUMN done_at INTEGER",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE members ADD COLUMN avatar_attachment_id TEXT",
             [],
         );
@@ -1777,6 +1781,7 @@ impl Store {
             context: ctx_clean,
             attachments,
             created_at: now,
+            done_at: None,
         };
         if let Ok(line) = serde_json::to_string(&entry) {
             use std::io::Write;
@@ -1801,9 +1806,19 @@ impl Store {
     pub fn list_feedback(&self) -> Result<Vec<FeedbackEntry>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, member_id, handle, body, context, attachment_ids_json, created_at FROM feedback ORDER BY created_at DESC LIMIT 200",
+            "SELECT id, member_id, handle, body, context, attachment_ids_json, created_at, done_at \
+             FROM feedback ORDER BY (done_at IS NOT NULL) ASC, created_at DESC LIMIT 200",
         )?;
-        let raw_rows: Vec<(String, Option<String>, String, String, String, String, i64)> = stmt
+        let raw_rows: Vec<(
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            Option<i64>,
+        )> = stmt
             .query_map([], |r| {
                 Ok((
                     r.get(0)?,
@@ -1813,11 +1828,12 @@ impl Store {
                     r.get(4)?,
                     r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "[]".into()),
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             })?
             .collect::<Result<_, _>>()?;
         let mut out = Vec::with_capacity(raw_rows.len());
-        for (id, member_id, handle, body, context, att_json, created_at) in raw_rows {
+        for (id, member_id, handle, body, context, att_json, created_at, done_at) in raw_rows {
             let ids: Vec<String> = serde_json::from_str(&att_json).unwrap_or_default();
             let mut attachments = Vec::new();
             for aid in ids {
@@ -1845,9 +1861,26 @@ impl Store {
                 context,
                 attachments,
                 created_at,
+                done_at,
             });
         }
         Ok(out)
+    }
+
+    pub fn set_feedback_done(&self, id: &str, done: bool) -> Result<Option<i64>, StoreError> {
+        let done_at = done.then(|| Utc::now().timestamp());
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "UPDATE feedback SET done_at = ?1 WHERE id = ?2",
+            params![done_at, id],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(
+                "feedback_not_found",
+                "feedback item not found".into(),
+            ));
+        }
+        Ok(done_at)
     }
 }
 

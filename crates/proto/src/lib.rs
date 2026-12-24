@@ -259,6 +259,8 @@ pub struct FeedbackEntry {
     #[serde(default)]
     pub attachments: Vec<Attachment>,
     pub created_at: i64,
+    #[serde(default)]
+    pub done_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
