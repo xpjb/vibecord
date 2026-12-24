@@ -364,9 +364,7 @@ pub struct VibenetApp {
     #[cfg(target_os = "android")]
     android_keyboard_request: bool,
     #[cfg(target_os = "android")]
-    android_connected_input: u64,
-    #[cfg(target_os = "android")]
-    android_text_menu_at: Option<std::time::Instant>,
+    android_text_menu_request: bool,
     #[cfg(target_os = "android")]
     android_caret_rect: Rect,
 }
@@ -489,9 +487,7 @@ impl VibenetApp {
             #[cfg(target_os = "android")]
             android_keyboard_request: false,
             #[cfg(target_os = "android")]
-            android_connected_input: 0,
-            #[cfg(target_os = "android")]
-            android_text_menu_at: None,
+            android_text_menu_request: false,
             #[cfg(target_os = "android")]
             android_caret_rect: Rect::new(0.0, 0.0, 2.0, 20.0),
         };
@@ -4184,7 +4180,7 @@ impl ChadApp for VibenetApp {
                             self.android_input_revision =
                                 self.android_input_revision.wrapping_add(1).max(1);
                             if empty_editor {
-                                self.android_text_menu_at = Some(std::time::Instant::now());
+                                self.android_text_menu_request = true;
                             }
                         }
                         #[cfg(not(target_os = "android"))]
@@ -4714,7 +4710,7 @@ impl ChadApp for VibenetApp {
                     }) {
                         self.android_input_revision =
                             self.android_input_revision.wrapping_add(1).max(1);
-                        self.android_text_menu_at = Some(std::time::Instant::now());
+                        self.android_text_menu_request = true;
                     }
                     self.selecting_messages = false;
                     self.controls.press(None);
@@ -4820,7 +4816,7 @@ impl ChadApp for VibenetApp {
                                     if taps >= 2 {
                                         self.android_input_revision =
                                             self.android_input_revision.wrapping_add(1).max(1);
-                                        self.android_text_menu_at = Some(std::time::Instant::now());
+                                        self.android_text_menu_request = true;
                                     }
                                 }
                                 self.activate_hit(other.clone(), ctx);
@@ -9754,20 +9750,13 @@ impl ChadApp for VibenetApp {
                 if std::mem::take(&mut self.android_keyboard_request) {
                     let _ = ctx.show_keyboard();
                 }
-                if let Some(requested_at) = self.android_text_menu_at {
-                    if self.android_connected_input == self.android_input_id
-                        || requested_at.elapsed() >= std::time::Duration::from_millis(250)
-                    {
-                        self.android_text_menu_at = None;
-                        let _ = ctx.show_text_menu();
-                    } else {
-                        ctx.request_redraw();
-                    }
+                if std::mem::take(&mut self.android_text_menu_request) {
+                    let _ = ctx.show_text_menu();
                 }
             } else {
                 self.android_last_focus_key = 0;
                 self.android_keyboard_request = false;
-                self.android_text_menu_at = None;
+                self.android_text_menu_request = false;
                 let _ = ctx.clear_text_input();
             }
         }
@@ -9793,7 +9782,6 @@ impl ChadApp for VibenetApp {
                 _ => TextInputResponse::Unsupported,
             };
         }
-        self.android_connected_input = session_id.into_raw();
         let in_composer = self.modal.is_none() && self.focus == Focus::Composer;
         let Some(field) = self.active_input_mut() else {
             return TextInputResponse::Unsupported;
