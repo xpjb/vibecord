@@ -17,8 +17,13 @@
     #error:empty { display:none; }
     #retry { background:#1a2331; color:#e5ebf5; border:1px solid #2b384d; padding:4px 12px; cursor:pointer; font:inherit; }
     #rel-link { position:fixed; top:10px; right:52px; z-index:25; height:28px; padding:0 10px; display:inline-flex; align-items:center; gap:5px; border-radius:7px; background:#1a2331; border:1px solid #29364a; color:#c5d4e8; font:12px/1 system-ui,-apple-system,sans-serif; text-decoration:none; box-sizing:border-box; }
+    #rel-link[hidden] { display:none; }
     #rel-link:hover { background:#243245; border-color:#3a4f6b; color:#eff6ff; }
     #rel-link svg { width:13px; height:13px; stroke:currentColor; fill:none; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+    @media (max-width: 759px) {
+      #rel-link { width:28px; padding:0; justify-content:center; }
+      #rel-link span { display:none; }
+    }
     #stream-stage { position:fixed; right:16px; top:56px; z-index:15; background:#0d1118f0; border:1px solid #2b3c54; border-radius:6px; padding:6px; max-width:520px; }
     #stream-stage[hidden] { display:none; }
     .stage-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:6px; font-size:11px; color:#9ec8ea; }
@@ -63,7 +68,7 @@
     <p id="error"></p>
     <button id="retry" type="button" hidden onclick="location.reload()">Retry</button>
   </div>
-  <a id="rel-link" href="./releases" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m-4-4 4 4 4-4M4 19h16"/></svg>Download</a>
+  <a id="rel-link" href="./releases" target="_blank" rel="noopener" title="Download native apps"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m-4-4 4 4 4-4M4 19h16"/></svg><span>Download</span></a>
   <div id="stream-stage" hidden>
     <div class="stage-head">
       <span>LIVE</span>

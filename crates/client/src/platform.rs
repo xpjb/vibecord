@@ -874,6 +874,19 @@ mod imp {
         ime_request_paste();
     }
 
+    pub fn set_web_rel_link_visible(visible: bool) {
+        if let Some(el) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id("rel-link"))
+        {
+            if visible {
+                let _ = el.remove_attribute("hidden");
+            } else {
+                let _ = el.set_attribute("hidden", "");
+            }
+        }
+    }
+
     #[derive(Default)]
     pub struct VoiceBridge {
         _closures: Vec<JsValue>,
@@ -968,5 +981,6 @@ pub use imp::{VoiceBridge, extract_video_poster, open_temp_file, open_url, read_
 #[cfg(target_arch = "wasm32")]
 pub use imp::{
     blur_web_ime, close_web_video_viewer, configure_web_ime, configure_web_media, decode_web_image,
-    focus_web_ime, open_web_video_viewer, pick_web_file, request_web_paste, sync_web_ime,
+    focus_web_ime, open_web_video_viewer, pick_web_file, request_web_paste,
+    set_web_rel_link_visible, sync_web_ime,
 };

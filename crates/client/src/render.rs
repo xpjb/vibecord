@@ -1437,6 +1437,50 @@ impl Renderer {
         w
     }
 
+    pub fn centered_label_fit(
+        &mut self,
+        layer: &mut Layer,
+        text: &str,
+        rect: Rect,
+        size: f32,
+        color: Color,
+        bold: bool,
+        center_x: bool,
+        clip: Rect,
+    ) -> f32 {
+        let fit_clip = intersect(rect, clip);
+        if text.is_empty() || rect.width <= 4.0 || fit_clip.width <= 0.0 || fit_clip.height <= 0.0 {
+            return 0.0;
+        }
+        if self.measure_text(text, size, bold).x <= rect.width + 0.5 {
+            return self.centered_label(layer, text, rect, size, color, bold, center_x, fit_clip);
+        }
+        let ell_w = self.measure_text("…", size, bold).x;
+        if ell_w >= rect.width {
+            return self.centered_label(layer, "…", rect, size, color, bold, center_x, fit_clip);
+        }
+        let char_ends: Vec<usize> = text
+            .char_indices()
+            .map(|(i, c)| i + c.len_utf8())
+            .collect();
+        let (mut lo, mut hi) = (0usize, char_ends.len());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let candidate = format!("{}…", text[..char_ends[mid - 1]].trim_end());
+            if self.measure_text(&candidate, size, bold).x <= rect.width {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let fitted = if lo == 0 {
+            "…".to_owned()
+        } else {
+            format!("{}…", text[..char_ends[lo - 1]].trim_end())
+        };
+        self.centered_label(layer, &fitted, rect, size, color, bold, center_x, fit_clip)
+    }
+
     pub fn wrapped_text(
         &mut self,
         layer: &mut Layer,

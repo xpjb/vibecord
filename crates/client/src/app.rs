@@ -133,6 +133,15 @@ struct MediaViewer {
     drag_start: Vec2,
     drag_pan_start: Vec2,
     drag_moved: bool,
+    touches: Vec<(u64, Vec2)>,
+    pinch_active: bool,
+    touch_start: Vec2,
+    touch_pan_start: Vec2,
+    touch_swipe_x: f32,
+    touch_swipe_y: f32,
+    touch_moved: bool,
+    last_tap_ms: i64,
+    last_tap_pos: Vec2,
     stage_rect: Rect,
     image_rect: Rect,
     web_video_active: bool,
@@ -149,6 +158,11 @@ impl MediaViewer {
         self.rot_turns = 0;
         self.dragging = false;
         self.drag_moved = false;
+        self.touches.clear();
+        self.pinch_active = false;
+        self.touch_swipe_x = 0.0;
+        self.touch_swipe_y = 0.0;
+        self.touch_moved = false;
     }
 }
 
@@ -1333,12 +1347,23 @@ impl VibenetApp {
             drag_start: Vec2::default(),
             drag_pan_start: Vec2::default(),
             drag_moved: false,
+            touches: Vec::new(),
+            pinch_active: false,
+            touch_start: Vec2::default(),
+            touch_pan_start: Vec2::default(),
+            touch_swipe_x: 0.0,
+            touch_swipe_y: 0.0,
+            touch_moved: false,
+            last_tap_ms: 0,
+            last_tap_pos: Vec2::default(),
             stage_rect: Rect::new(0.0, 0.0, 1.0, 1.0),
             image_rect: Rect::new(0.0, 0.0, 1.0, 1.0),
             web_video_active: false,
         };
         viewer.reset_view();
         self.media_viewer = Some(viewer);
+        #[cfg(target_arch = "wasm32")]
+        crate::platform::set_web_rel_link_visible(false);
         self.sync_viewer_media();
     }
 
@@ -1357,8 +1382,11 @@ impl VibenetApp {
 
     fn close_media_viewer(&mut self) {
         #[cfg(target_arch = "wasm32")]
-        if self.media_viewer.as_ref().is_some_and(|v| v.web_video_active) {
-            crate::platform::close_web_video_viewer();
+        {
+            if self.media_viewer.as_ref().is_some_and(|v| v.web_video_active) {
+                crate::platform::close_web_video_viewer();
+            }
+            crate::platform::set_web_rel_link_visible(true);
         }
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         {
@@ -1460,6 +1488,33 @@ impl VibenetApp {
         v.zoom = new_zoom;
         v.pan.x -= rel_x * (ratio - 1.0);
         v.pan.y -= rel_y * (ratio - 1.0);
+    }
+
+    fn toggle_viewer_zoom_at(&mut self, anchor: Vec2) {
+        let Some(v) = &mut self.media_viewer else {
+            return;
+        };
+        if v.zoom > 1.05 {
+            v.zoom = 1.0;
+            v.pan = Vec2::default();
+        } else {
+            let target_zoom = if let Some((iw, ih)) =
+                v.current().and_then(|a| self.renderer.image_size(&a.id))
+            {
+                let (ew, eh) = if v.rot_turns % 2 == 1 {
+                    (ih as f32, iw as f32)
+                } else {
+                    (iw as f32, ih as f32)
+                };
+                let fit = (v.stage_rect.width / ew)
+                    .min(v.stage_rect.height / eh)
+                    .min(1.0);
+                (1.0 / fit.max(0.1)).max(2.5).min(6.0)
+            } else {
+                2.5
+            };
+            self.zoom_viewer_at(target_zoom, anchor);
+        }
     }
 
     fn ensure_attachment_id_download(&mut self, id: &str) {
@@ -1680,6 +1735,7 @@ impl VibenetApp {
                 #[cfg(target_arch = "wasm32")]
                 LocalAction::WebMediaClosed => {
                     self.media_viewer = None;
+                    crate::platform::set_web_rel_link_visible(true);
                 }
             }
         }
@@ -3359,39 +3415,28 @@ impl VibenetApp {
             }
             Hit::ViewerStage => {
                 let cursor = self.cursor;
+                let mut img_toggle = false;
+                let mut video_att: Option<Attachment> = None;
                 if let Some(v) = &mut self.media_viewer {
                     if v.drag_moved {
                         v.drag_moved = false;
                     } else if v.current().is_some_and(Attachment::is_image) {
-                        if v.zoom > 1.05 {
-                            v.zoom = 1.0;
-                            v.pan = Vec2::default();
-                        } else {
-                            let target_zoom = if let Some((iw, ih)) =
-                                v.current().and_then(|a| self.renderer.image_size(&a.id))
-                            {
-                                let (ew, eh) = if v.rot_turns % 2 == 1 {
-                                    (ih as f32, iw as f32)
-                                } else {
-                                    (iw as f32, ih as f32)
-                                };
-                                let fit = (v.stage_rect.width / ew).min(v.stage_rect.height / eh).min(1.0);
-                                (1.0 / fit.max(0.1)).max(2.5).min(6.0)
-                            } else {
-                                2.5
-                            };
-                            self.zoom_viewer_at(target_zoom, cursor);
-                        }
+                        img_toggle = true;
                     } else if let Some(att) = v.current().cloned() {
-                        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-                        if let Some(player) = &mut self.video_player {
-                            player.toggle_pause();
-                            ctx.request_redraw();
-                            return;
-                        }
-                        if let Some(bytes) = self.attachment_bytes.get(&att.id) {
-                            let _ = open_temp_file(&att.id, &att.filename, &att.mime, bytes);
-                        }
+                        video_att = Some(att);
+                    }
+                }
+                if img_toggle {
+                    self.toggle_viewer_zoom_at(cursor);
+                } else if let Some(att) = video_att {
+                    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                    if let Some(player) = &mut self.video_player {
+                        player.toggle_pause();
+                        ctx.request_redraw();
+                        return;
+                    }
+                    if let Some(bytes) = self.attachment_bytes.get(&att.id) {
+                        let _ = open_temp_file(&att.id, &att.filename, &att.mime, bytes);
                     }
                 }
             }
@@ -4806,6 +4851,13 @@ impl ChadApp for VibenetApp {
                     self.touch = None;
                     self.touch_fling.cancel();
                     self.controls.press(None);
+                    if let Some(v) = &mut self.media_viewer {
+                        v.touches.clear();
+                        v.pinch_active = false;
+                        v.touch_swipe_x = 0.0;
+                        v.touch_swipe_y = 0.0;
+                        v.touch_moved = false;
+                    }
                 }
                 ctx.request_redraw();
             }
@@ -4872,6 +4924,82 @@ impl ChadApp for VibenetApp {
                 let pos = Vec2::new(position.x as f32, position.y as f32);
                 self.cursor = pos;
                 let fid = finger_id.into_raw();
+                let scale = self.effective_scale(ctx);
+                if let Some(v) = &mut self.media_viewer
+                    && !v.web_video_active
+                {
+                    if let Some(slot) = v.touches.iter().position(|(id, _)| *id == fid as u64) {
+                        if v.touches.len() >= 2 {
+                            let old_p0 = v.touches[0].1;
+                            let old_p1 = v.touches[1].1;
+                            v.touches[slot].1 = pos;
+                            let new_p0 = v.touches[0].1;
+                            let new_p1 = v.touches[1].1;
+                            let old_mid = Vec2::new(
+                                (old_p0.x + old_p1.x) * 0.5,
+                                (old_p0.y + old_p1.y) * 0.5,
+                            );
+                            let new_mid = Vec2::new(
+                                (new_p0.x + new_p1.x) * 0.5,
+                                (new_p0.y + new_p1.y) * 0.5,
+                            );
+                            let old_dist = (old_p1.x - old_p0.x).hypot(old_p1.y - old_p0.y);
+                            let new_dist = (new_p1.x - new_p0.x).hypot(new_p1.y - new_p0.y);
+                            if v.current().is_some_and(Attachment::is_image)
+                                && old_dist > 10.0
+                                && new_dist > 10.0
+                            {
+                                let factor = (new_dist / old_dist).clamp(0.75, 1.35);
+                                let old_zoom = v.zoom;
+                                let new_zoom = (old_zoom * factor).clamp(0.85, 12.0);
+                                let cx = v.stage_rect.x + v.stage_rect.width * 0.5;
+                                let cy = v.stage_rect.y + v.stage_rect.height * 0.5;
+                                v.pan.x += new_mid.x - old_mid.x;
+                                v.pan.y += new_mid.y - old_mid.y;
+                                if new_zoom <= 1.01 {
+                                    v.zoom = new_zoom;
+                                    v.pan = Vec2::default();
+                                } else {
+                                    let rel_x = new_mid.x - cx - v.pan.x;
+                                    let rel_y = new_mid.y - cy - v.pan.y;
+                                    let ratio = new_zoom / old_zoom.max(0.01);
+                                    v.zoom = new_zoom;
+                                    v.pan.x -= rel_x * (ratio - 1.0);
+                                    v.pan.y -= rel_y * (ratio - 1.0);
+                                }
+                            }
+                        } else if !v.pinch_active {
+                            v.touches[0].1 = pos;
+                            let dx = pos.x - v.touch_start.x;
+                            let dy = pos.y - v.touch_start.y;
+                            if !v.touch_moved && dx.hypot(dy) > 8.0 * scale {
+                                v.touch_moved = true;
+                            }
+                            if v.touch_moved {
+                                if v.zoom > 1.01 {
+                                    v.pan.x = v.touch_pan_start.x + dx;
+                                    v.pan.y = v.touch_pan_start.y + dy;
+                                } else if dx.abs() >= dy.abs() && v.items.len() > 1 {
+                                    v.touch_swipe_x = dx;
+                                    v.touch_swipe_y = 0.0;
+                                } else if dy > 0.0 {
+                                    v.touch_swipe_y = dy;
+                                    v.touch_swipe_x = 0.0;
+                                }
+                            }
+                        } else {
+                            // Transitioned from 2 fingers down to 1 finger: allow smooth pan while zoomed.
+                            v.touches[0].1 = pos;
+                            if v.zoom > 1.01 {
+                                v.pan.x = v.touch_pan_start.x + (pos.x - v.touch_start.x);
+                                v.pan.y = v.touch_pan_start.y + (pos.y - v.touch_start.y);
+                            }
+                        }
+                        ctx.request_redraw();
+                        return;
+                    }
+                    return;
+                }
                 if self.minimap.touch_finger == Some(fid) {
                     let scale = self.effective_scale(ctx);
                     if let Some(g) = MinimapGeometry::compute(
@@ -4951,17 +5079,6 @@ impl ChadApp for VibenetApp {
                         self.controls.press(None);
                     }
                     if t.scrolling {
-                        if let Some(v) = &mut self.media_viewer
-                            && !v.web_video_active
-                        {
-                            self.touch_fling.cancel();
-                            if v.zoom > 1.01 {
-                                v.pan.x += pos.x - prev_last.x;
-                                v.pan.y += pos.y - prev_last.y;
-                            }
-                            ctx.request_redraw();
-                            return;
-                        }
                         let step = pos.y - prev_last.y;
                         if t.in_sidebar {
                             self.sidebar_scroll =
@@ -5080,6 +5197,19 @@ impl ChadApp for VibenetApp {
                     if self.minimap.touch_finger == Some(fid) {
                         self.minimap.cancel();
                     }
+                    if let Some(v) = &mut self.media_viewer {
+                        v.touches.retain(|(id, _)| *id != fid as u64);
+                        if v.touches.is_empty() {
+                            if v.zoom < 1.02 {
+                                v.zoom = 1.0;
+                                v.pan = Vec2::default();
+                            }
+                            v.pinch_active = false;
+                            v.touch_swipe_x = 0.0;
+                            v.touch_swipe_y = 0.0;
+                            v.touch_moved = false;
+                        }
+                    }
                 }
                 self.controls.move_pointer(None);
                 ctx.request_redraw();
@@ -5099,6 +5229,51 @@ impl ChadApp for VibenetApp {
                 let fid = finger_id.into_raw();
                 let scale = self.effective_scale(ctx);
                 let now = now_secs();
+                if let Some(v) = &mut self.media_viewer
+                    && !v.web_video_active
+                {
+                    let hit = hit_test(&self.hit_rects, pos);
+                    let is_stage_or_backdrop =
+                        matches!(hit, None | Some(Hit::ViewerStage | Hit::ViewerBackdrop));
+                    if is_stage_or_backdrop || !v.touches.is_empty() {
+                        if let Some(slot) = v.touches.iter().position(|(id, _)| *id == fid as u64) {
+                            v.touches[slot].1 = pos;
+                        } else {
+                            v.touches.push((fid as u64, pos));
+                        }
+                        self.controls.press(None);
+                        self.touch = None;
+                        if v.touches.len() == 1 {
+                            v.pinch_active = false;
+                            v.touch_start = pos;
+                            v.touch_pan_start = v.pan;
+                            v.touch_swipe_x = 0.0;
+                            v.touch_swipe_y = 0.0;
+                            v.touch_moved = false;
+                        } else {
+                            v.pinch_active = true;
+                            v.touch_moved = true;
+                            v.touch_swipe_x = 0.0;
+                            v.touch_swipe_y = 0.0;
+                        }
+                        ctx.request_redraw();
+                        return;
+                    }
+                    // Single touch landed on a HUD button in the media viewer.
+                    self.touch = Some(TouchDrag {
+                        finger_id: fid,
+                        start: pos,
+                        last: pos,
+                        started_at: now,
+                        scrolling: false,
+                        in_sidebar: false,
+                        long_press_fired: false,
+                        selection: None,
+                    });
+                    self.controls.press(hit);
+                    ctx.request_redraw();
+                    return;
+                }
                 let show_rail = !cfg!(any(target_arch = "wasm32", target_os = "android"));
                 let layout = Layout::compute(
                     self.viewport_rect(ctx),
@@ -5247,6 +5422,83 @@ impl ChadApp for VibenetApp {
                 self.cursor = pos;
                 let scale = self.effective_scale(ctx);
                 let fid = finger_id.into_raw();
+                if let Some(v) = &mut self.media_viewer
+                    && !v.web_video_active
+                {
+                    if let Some(slot) = v.touches.iter().position(|(id, _)| *id == fid as u64) {
+                        v.touches.remove(slot);
+                        if v.touches.len() == 1 {
+                            v.touch_start = v.touches[0].1;
+                            v.touch_pan_start = v.pan;
+                            ctx.request_redraw();
+                            return;
+                        }
+                        if v.touches.is_empty() {
+                            if v.zoom < 1.02 {
+                                v.zoom = 1.0;
+                                v.pan = Vec2::default();
+                            }
+                            let was_pinch = v.pinch_active;
+                            let was_moved = v.touch_moved;
+                            let swipe_x = v.touch_swipe_x;
+                            let swipe_y = v.touch_swipe_y;
+                            let item_count = v.items.len();
+                            let is_img = v.current().is_some_and(Attachment::is_image);
+                            v.pinch_active = false;
+                            v.touch_moved = false;
+                            v.touch_swipe_x = 0.0;
+                            v.touch_swipe_y = 0.0;
+
+                            if !was_pinch {
+                                if was_moved {
+                                    if swipe_x.abs() > 64.0 * scale && item_count > 1 {
+                                        if swipe_x < 0.0 {
+                                            self.step_media_viewer(1);
+                                        } else {
+                                            self.step_media_viewer(-1);
+                                        }
+                                    } else if swipe_y > 90.0 * scale {
+                                        self.close_media_viewer();
+                                    }
+                                } else {
+                                    let hit = hit_test(&self.hit_rects, pos);
+                                    match hit {
+                                        Some(Hit::ViewerBackdrop) => {
+                                            self.close_media_viewer();
+                                        }
+                                        Some(Hit::ViewerStage) if is_img => {
+                                            let now_ms = Utc::now().timestamp_millis();
+                                            let d = (pos.x - v.last_tap_pos.x)
+                                                .hypot(pos.y - v.last_tap_pos.y);
+                                            if now_ms - v.last_tap_ms <= 360 && d <= 36.0 * scale {
+                                                v.last_tap_ms = 0;
+                                                self.toggle_viewer_zoom_at(pos);
+                                            } else {
+                                                v.last_tap_ms = now_ms;
+                                                v.last_tap_pos = pos;
+                                            }
+                                        }
+                                        Some(Hit::ViewerStage) => {
+                                            self.activate_hit(Hit::ViewerStage, ctx);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        ctx.request_redraw();
+                        return;
+                    }
+                    // HUD button release while media viewer is open.
+                    let _ = self.touch.take();
+                    let hit = hit_test(&self.hit_rects, pos);
+                    if let Some(activated) = self.controls.release(hit) {
+                        self.activate_hit(activated, ctx);
+                    }
+                    self.controls.move_pointer(None);
+                    ctx.request_redraw();
+                    return;
+                }
                 if self.minimap.touch_finger == Some(fid) {
                     if self.minimap.release() {
                         self.body_scroll.stop();
@@ -6335,7 +6587,7 @@ impl ChadApp for VibenetApp {
             layout.screen,
         );
 
-        let mut hx = layout.header.x + 14.0 * s;
+        let mut hx = layout.header.x + if layout.compact { 10.0 * s } else { 14.0 * s };
         if layout.compact {
             let toggle = Rect::new(hx, layout.header.y + 8.0 * s, 32.0 * s, 32.0 * s);
             self.paint_icon_button(
@@ -6350,7 +6602,7 @@ impl ChadApp for VibenetApp {
                 false,
                 layout.header,
             );
-            hx += 40.0 * s;
+            hx += 36.0 * s;
         }
 
         let active_ch = self.active_channel().cloned();
@@ -6377,10 +6629,12 @@ impl ChadApp for VibenetApp {
                 false,
                 layout.header,
             );
-            hx += 38.0 * s;
+            hx += 34.0 * s;
         }
 
-        if let Some(ch) = &active_ch {
+        if let Some(ch) = &active_ch
+            && (!layout.compact || active_th.is_none())
+        {
             let ch_icon = match ch.kind {
                 ChannelKind::Forum => Icon::Forum,
                 ChannelKind::Voice => Icon::Speaker,
@@ -6393,17 +6647,23 @@ impl ChadApp for VibenetApp {
                 Rect::new(hx, layout.header.y + (layout.header.height - isz) * 0.5, isz, isz),
                 layout.header,
             );
-            hx += isz + 8.0 * s;
+            hx += isz + 7.0 * s;
         }
 
         let header_title = match (&active_ch, &active_th) {
+            (Some(_), Some(th)) if layout.compact => th.title.clone(),
             (Some(ch), Some(th)) => format!("{}  /  {}", ch.name, th.title),
             (Some(ch), None) => ch.name.clone(),
             _ => self.server_name.clone(),
         };
         let fb_d = 30.0 * s;
-        let web_dl_w = if cfg!(target_arch = "wasm32") { 108.0 * s } else { 0.0 };
-        let conn_pill = if self.store.active_profile().is_some() || self.connected {
+        let web_dl_w = if cfg!(target_arch = "wasm32") {
+            if layout.compact { 38.0 * s } else { 108.0 * s }
+        } else {
+            0.0
+        };
+        let mut header_rx = layout.header.x + layout.header.width - fb_d - web_dl_w - 22.0 * s;
+        if self.store.active_profile().is_some() || self.connected {
             let (dot_col, pill_bg, border_col, text_col, label, clickable) = match &self.conn_state {
                 ConnState::Live => (
                     0x3cc47c,
@@ -6427,7 +6687,7 @@ impl ChadApp for VibenetApp {
                     0x4f3f1d,
                     0xf2cc7e,
                     if layout.compact {
-                        format!("Retry {wait_secs}s")
+                        format!("{wait_secs}s")
                     } else {
                         format!("Reconnecting ({wait_secs}s)")
                     },
@@ -6454,9 +6714,13 @@ impl ChadApp for VibenetApp {
                 dot_d + text_w + 18.0 * s
             };
             let pill_h = 22.0 * s;
-            let pill_x = layout.header.x + layout.header.width - fb_d - web_dl_w - 22.0 * s - pill_w;
-            let pill_y = layout.header.y + (layout.header.height - pill_h) * 0.5;
-            let pill = Rect::new(pill_x, pill_y, pill_w, pill_h);
+            header_rx -= pill_w;
+            let pill = Rect::new(
+                header_rx,
+                layout.header.y + (layout.header.height - pill_h) * 0.5,
+                pill_w,
+                pill_h,
+            );
             layer.rounded(pill, [11.0 * s; 4], color(border_col), layout.header);
             layer.rounded(
                 Rect::new(pill.x + 1.0, pill.y + 1.0, pill.width - 2.0, pill.height - 2.0),
@@ -6484,18 +6748,14 @@ impl ChadApp for VibenetApp {
                     color(text_col),
                     true,
                     false,
-                    layout.header,
+                    intersect(pill, layout.header),
                 );
             }
             if clickable {
                 self.hit_rects.push((Hit::Reconnect, intersect(pill, layout.header)));
             }
-            pill_w + 10.0 * s
-        } else {
-            0.0
-        };
-        let mut extra_header_w = 0.0f32;
-        let mut header_rx = layout.header.x + layout.header.width - fb_d - web_dl_w - 22.0 * s - conn_pill;
+            header_rx -= 8.0 * s;
+        }
         if let Some(stream_key) = self.active_stream_key() {
             let pin_count = self
                 .pinned_messages
@@ -6555,18 +6815,21 @@ impl ChadApp for VibenetApp {
                     color(0xd8f3ff),
                     true,
                     false,
-                    layout.header,
+                    intersect(pr, layout.header),
                 );
             }
             self.hit_rects.push((hit, intersect(pr, layout.header)));
-            header_rx -= 8.0 * s;
-            extra_header_w += btn_w + 8.0 * s;
+            header_rx -= 6.0 * s;
         }
         if let Some(th) = &active_th {
             let is_pinned_th = self.pinned_thread_ids.iter().any(|id| id == &th.id);
             let label = if is_pinned_th { "Pinned" } else { "Pin Post" };
-            let btn_w = self.renderer.measure_text(label, 11.0 * s, true).x + 28.0 * s;
             let btn_h = 26.0 * s;
+            let btn_w = if layout.compact {
+                28.0 * s
+            } else {
+                self.renderer.measure_text(label, 11.0 * s, true).x + 28.0 * s
+            };
             header_rx -= btn_w;
             let tr = Rect::new(
                 header_rx,
@@ -6589,48 +6852,57 @@ impl ChadApp for VibenetApp {
                 layout.header,
             );
             let isz = 13.0 * s;
-            layer.icon(
-                Icon::Pin,
-                if is_pinned_th { 0x7fd8ff } else { 0x9bb0c9 },
-                Rect::new(tr.x + 7.0 * s, tr.y + (tr.height - isz) * 0.5, isz, isz),
-                layout.header,
-            );
-            self.renderer.centered_label(
-                &mut layer,
-                label,
-                Rect::new(tr.x + 22.0 * s, tr.y, tr.width - 26.0 * s, tr.height),
-                11.0 * s,
-                color(if is_pinned_th { 0xd8f3ff } else { 0xc4d5e8 }),
-                true,
-                false,
-                layout.header,
-            );
+            if layout.compact {
+                layer.icon(
+                    Icon::Pin,
+                    if is_pinned_th { 0x7fd8ff } else { 0x9bb0c9 },
+                    Rect::new(
+                        tr.x + (tr.width - isz) * 0.5,
+                        tr.y + (tr.height - isz) * 0.5,
+                        isz,
+                        isz,
+                    ),
+                    layout.header,
+                );
+            } else {
+                layer.icon(
+                    Icon::Pin,
+                    if is_pinned_th { 0x7fd8ff } else { 0x9bb0c9 },
+                    Rect::new(tr.x + 7.0 * s, tr.y + (tr.height - isz) * 0.5, isz, isz),
+                    layout.header,
+                );
+                self.renderer.centered_label(
+                    &mut layer,
+                    label,
+                    Rect::new(tr.x + 22.0 * s, tr.y, tr.width - 26.0 * s, tr.height),
+                    11.0 * s,
+                    color(if is_pinned_th { 0xd8f3ff } else { 0xc4d5e8 }),
+                    true,
+                    false,
+                    intersect(tr, layout.header),
+                );
+            }
             self.hit_rects.push((hit, intersect(tr, layout.header)));
-            extra_header_w += btn_w + 8.0 * s;
+            header_rx -= 6.0 * s;
         }
-        let right_reserve = fb_d + 24.0 * s + web_dl_w + conn_pill + extra_header_w;
-        let title_rect = Rect::new(
-            hx,
-            layout.header.y,
-            (layout.header.x + layout.header.width - hx - right_reserve).max(80.0),
-            layout.header.height,
-        );
-        let title_w = self.renderer.centered_label(
+        let title_avail = (header_rx - hx - 4.0 * s).max(0.0);
+        let title_rect = Rect::new(hx, layout.header.y, title_avail, layout.header.height);
+        let title_w = self.renderer.centered_label_fit(
             &mut layer,
             &header_title,
             title_rect,
-            15.5 * s,
+            if layout.compact { 14.5 * s } else { 15.5 * s },
             color(0xeef4fc),
             true,
             false,
             layout.header,
         );
         if let Some(ch) = &active_ch {
-            if active_th.is_none() && !ch.topic.is_empty() {
+            if !layout.compact && active_th.is_none() && !ch.topic.is_empty() {
                 let topic_x = hx + title_w + 14.0 * s;
-                let topic_w = (layout.header.x + layout.header.width - topic_x - right_reserve).max(0.0);
-                if topic_w > 40.0 * s {
-                    self.renderer.centered_label(
+                let topic_w = (header_rx - topic_x - 4.0 * s).max(0.0);
+                if topic_w > 56.0 * s {
+                    self.renderer.centered_label_fit(
                         &mut layer,
                         &ch.topic,
                         Rect::new(topic_x, layout.header.y, topic_w, layout.header.height),
@@ -7052,8 +7324,8 @@ impl ChadApp for VibenetApp {
                             + pin_sz
                             + 8.0 * s
                             + if has_thumb { thumb_sz + 12.0 * s } else { 0.0 };
-                        let text_w = (rect.width - 16.0 * s - right_pad).max(80.0);
-                        self.renderer.centered_label(
+                        let text_w = (rect.width - 16.0 * s - right_pad).max(0.0);
+                        self.renderer.centered_label_fit(
                             &mut layer,
                             &th.title,
                             Rect::new(rect.x + 16.0 * s, rect.y + 9.0 * s, text_w, 22.0 * s),
@@ -7064,7 +7336,7 @@ impl ChadApp for VibenetApp {
                             c_clip,
                         );
                         if !th.excerpt.is_empty() {
-                            self.renderer.centered_label(
+                            self.renderer.centered_label_fit(
                                 &mut layer,
                                 &th.excerpt,
                                 Rect::new(rect.x + 16.0 * s, rect.y + 33.0 * s, text_w, 20.0 * s),
@@ -7086,7 +7358,7 @@ impl ChadApp for VibenetApp {
                             if replies == 1 { "reply" } else { "replies" },
                             fmt_ts(th.last_message_at)
                         );
-                        self.renderer.centered_label(
+                        self.renderer.centered_label_fit(
                             &mut layer,
                             &meta,
                             Rect::new(rect.x + 16.0 * s, rect.y + 57.0 * s, text_w, 20.0 * s),
@@ -10316,9 +10588,15 @@ impl ChadApp for VibenetApp {
                 && let Some(att) = viewer.current().cloned()
             {
                 layer.above();
-                layer.rect(layout.screen, color_alpha(0x06090e, 0.92), layout.screen);
+                let dismiss_fade = 1.0 - (viewer.touch_swipe_y / (260.0 * s)).clamp(0.0, 0.55);
+                layer.rect(
+                    layout.screen,
+                    color_alpha(0x06090e, 0.92 * dismiss_fade),
+                    layout.screen,
+                );
                 self.hit_rects.push((Hit::ViewerBackdrop, layout.screen));
 
+                let compact_hud = (layout.screen.width / s) < 620.0;
                 let top_h = 54.0 * s;
                 let bot_h = 34.0 * s;
                 let top_bar = Rect::new(layout.screen.x, layout.screen.y, layout.screen.width, top_h);
@@ -10329,7 +10607,13 @@ impl ChadApp for VibenetApp {
                     layout.screen,
                 );
 
-                let nav_pad = if viewer.items.len() > 1 { 56.0 * s } else { 18.0 * s };
+                let nav_pad = if viewer.items.len() > 1 && !compact_hud {
+                    56.0 * s
+                } else if compact_hud {
+                    8.0 * s
+                } else {
+                    18.0 * s
+                };
                 let stage = Rect::new(
                     layout.screen.x + nav_pad,
                     layout.screen.y + top_h + 10.0 * s,
@@ -10345,9 +10629,9 @@ impl ChadApp for VibenetApp {
                     None
                 };
 
-                // Right-side HUD buttons
+                // Right-side HUD buttons (compact on mobile/narrow so title never collides)
                 let btn_sz = 30.0 * s;
-                let mut rx = top_bar.x + top_bar.width - 14.0 * s;
+                let mut rx = top_bar.x + top_bar.width - if compact_hud { 10.0 * s } else { 14.0 * s };
                 let by = top_bar.y + (top_bar.height - btn_sz) * 0.5;
                 let place_icon = |this: &mut Self, layer: &mut Layer, rx: &mut f32, hit: Hit, icon: Icon, active: bool| {
                     *rx -= btn_sz;
@@ -10356,21 +10640,25 @@ impl ChadApp for VibenetApp {
                     *rx -= 6.0 * s;
                 };
                 place_icon(self, &mut layer, &mut rx, Hit::ViewerClose, Icon::Close, false);
-                place_icon(self, &mut layer, &mut rx, Hit::ViewerOpenExternal, Icon::ExternalLink, false);
+                if !compact_hud {
+                    place_icon(self, &mut layer, &mut rx, Hit::ViewerOpenExternal, Icon::ExternalLink, false);
+                }
                 place_icon(self, &mut layer, &mut rx, Hit::ViewerDownload, Icon::Download, false);
                 if is_img {
                     place_icon(self, &mut layer, &mut rx, Hit::ViewerRotate, Icon::RotateCw, false);
-                    place_icon(
-                        self,
-                        &mut layer,
-                        &mut rx,
-                        Hit::ViewerToggleLoupe,
-                        Icon::Search,
-                        viewer.loupe || viewer.right_loupe,
-                    );
-                    place_icon(self, &mut layer, &mut rx, Hit::ViewerZoomIn, Icon::ZoomIn, false);
+                    if !compact_hud {
+                        place_icon(
+                            self,
+                            &mut layer,
+                            &mut rx,
+                            Hit::ViewerToggleLoupe,
+                            Icon::Search,
+                            viewer.loupe || viewer.right_loupe,
+                        );
+                        place_icon(self, &mut layer, &mut rx, Hit::ViewerZoomIn, Icon::ZoomIn, false);
+                    }
                     let pct = format!("{}%", (viewer.zoom * 100.0).round() as i32);
-                    let pw = 52.0 * s;
+                    let pw = if compact_hud { 46.0 * s } else { 52.0 * s };
                     rx -= pw;
                     self.paint_button(
                         &mut layer,
@@ -10382,45 +10670,50 @@ impl ChadApp for VibenetApp {
                         top_bar,
                     );
                     rx -= 6.0 * s;
-                    place_icon(self, &mut layer, &mut rx, Hit::ViewerZoomOut, Icon::ZoomOut, false);
+                    if !compact_hud {
+                        place_icon(self, &mut layer, &mut rx, Hit::ViewerZoomOut, Icon::ZoomOut, false);
+                    }
                 }
 
-                // Left-side filename + metadata
-                let meta_w = (rx - (top_bar.x + 16.0 * s) - 10.0 * s).max(60.0);
-                self.renderer.centered_label(
-                    &mut layer,
-                    &att.filename,
-                    Rect::new(top_bar.x + 16.0 * s, top_bar.y + 6.0 * s, meta_w, 22.0 * s),
-                    14.0 * s,
-                    color(0xf0f6ff),
-                    true,
-                    false,
-                    top_bar,
-                );
-                let mut parts: Vec<String> = Vec::new();
-                if let Some((iw, ih)) = img_dims {
-                    parts.push(format!("{iw}×{ih}"));
+                // Left-side filename + metadata (strictly fitted & clipped to remaining width)
+                let meta_x = top_bar.x + if compact_hud { 12.0 * s } else { 16.0 * s };
+                let meta_w = (rx - meta_x - 6.0 * s).max(0.0);
+                if meta_w > 24.0 * s {
+                    self.renderer.centered_label_fit(
+                        &mut layer,
+                        &att.filename,
+                        Rect::new(meta_x, top_bar.y + 6.0 * s, meta_w, 22.0 * s),
+                        if compact_hud { 13.0 * s } else { 14.0 * s },
+                        color(0xf0f6ff),
+                        true,
+                        false,
+                        top_bar,
+                    );
+                    let mut parts: Vec<String> = Vec::new();
+                    if let Some((iw, ih)) = img_dims {
+                        parts.push(format!("{iw}×{ih}"));
+                    }
+                    if let Some(dur) = self.video_durations.get(&att.id).copied().filter(|d| *d > 0.0) {
+                        parts.push(fmt_duration(dur));
+                    }
+                    if att.size > 0 {
+                        parts.push(fmt_size(att.size));
+                    }
+                    if viewer.items.len() > 1 {
+                        parts.push(format!("{} / {}", viewer.index + 1, viewer.items.len()));
+                    }
+                    let sub = parts.join(" · ");
+                    self.renderer.centered_label_fit(
+                        &mut layer,
+                        &sub,
+                        Rect::new(meta_x, top_bar.y + 28.0 * s, meta_w, 18.0 * s),
+                        11.0 * s,
+                        color(0x8ba0ba),
+                        false,
+                        false,
+                        top_bar,
+                    );
                 }
-                if let Some(dur) = self.video_durations.get(&att.id).copied().filter(|d| *d > 0.0) {
-                    parts.push(fmt_duration(dur));
-                }
-                if att.size > 0 {
-                    parts.push(fmt_size(att.size));
-                }
-                if viewer.items.len() > 1 {
-                    parts.push(format!("{} / {}", viewer.index + 1, viewer.items.len()));
-                }
-                let sub = parts.join("  ·  ");
-                self.renderer.centered_label(
-                    &mut layer,
-                    &sub,
-                    Rect::new(top_bar.x + 16.0 * s, top_bar.y + 28.0 * s, meta_w, 18.0 * s),
-                    11.5 * s,
-                    color(0x8ba0ba),
-                    false,
-                    false,
-                    top_bar,
-                );
 
                 // Center media stage
                 if is_img {
@@ -10438,8 +10731,8 @@ impl ChadApp for VibenetApp {
                         viewer.pan.x = viewer.pan.x.clamp(-max_px, max_px);
                         viewer.pan.y = viewer.pan.y.clamp(-max_py, max_py);
                         let img_rect = Rect::new(
-                            stage.x + (stage.width - dw) * 0.5 + viewer.pan.x,
-                            stage.y + (stage.height - dh) * 0.5 + viewer.pan.y,
+                            stage.x + (stage.width - dw) * 0.5 + viewer.pan.x + viewer.touch_swipe_x,
+                            stage.y + (stage.height - dh) * 0.5 + viewer.pan.y + viewer.touch_swipe_y,
                             dw,
                             dh,
                         );
@@ -10788,9 +11081,9 @@ impl ChadApp for VibenetApp {
                     }
                 }
 
-                // Gallery Prev / Next buttons
-                if viewer.items.len() > 1 {
-                    let nav_d = 38.0 * s;
+                // Gallery Prev / Next buttons (hide while zoomed in on compact/touch so image stays unobstructed)
+                if viewer.items.len() > 1 && (!compact_hud || viewer.zoom <= 1.05) {
+                    let nav_d = if compact_hud { 34.0 * s } else { 38.0 * s };
                     let ny = stage.y + (stage.height - nav_d) * 0.5;
                     self.paint_icon_button(
                         &mut layer,
@@ -10818,25 +11111,36 @@ impl ChadApp for VibenetApp {
                     );
                 }
 
-                // Bottom hint strip
+                // Bottom hint strip (fitted & clipped; touch-friendly on mobile)
                 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
                 let has_desktop_vid = self.video_player.is_some();
                 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 let has_desktop_vid = false;
+                let touch_hint = self.last_input_touch || compact_hud;
                 let hint = if is_img {
-                    "Click or scroll to zoom  ·  Drag to pan  ·  Right-click or M: magnifying glass  ·  R: rotate  ·  ←/→ browse  ·  Esc close"
+                    if touch_hint {
+                        if viewer.items.len() > 1 {
+                            "Pinch or double-tap to zoom  ·  Drag to pan  ·  Swipe to browse"
+                        } else {
+                            "Pinch or double-tap to zoom  ·  Drag to pan  ·  Pull down to close"
+                        }
+                    } else {
+                        "Click or scroll to zoom  ·  Drag to pan  ·  Right-click or M: magnifying glass  ·  R: rotate  ·  ←/→ browse  ·  Esc close"
+                    }
                 } else if has_desktop_vid {
                     "Space/K: play/pause  ·  ←/→: ±5s  ·  J/L: ±10s  ·  M: mute  ·  ↑/↓: volume  ·  Shift+←/→: browse  ·  Esc close"
+                } else if touch_hint {
+                    "Tap video to play  ·  Pull down to close"
                 } else {
                     "Click video to play in system player  ·  ←/→ browse  ·  Esc close"
                 };
-                self.renderer.centered_label(
+                self.renderer.centered_label_fit(
                     &mut layer,
                     hint,
                     Rect::new(
-                        layout.screen.x + 16.0 * s,
+                        layout.screen.x + 12.0 * s,
                         layout.screen.y + layout.screen.height - bot_h,
-                        layout.screen.width - 32.0 * s,
+                        (layout.screen.width - 24.0 * s).max(0.0),
                         bot_h,
                     ),
                     11.0 * s,
