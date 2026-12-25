@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     io::Read,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -72,7 +72,7 @@ impl DesktopVideoPlayer {
             std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
         }
 
-        let probe_out = Command::new(&ffprobe_bin)
+        let probe_out = crate::platform::no_window_cmd(&ffprobe_bin)
             .args([
                 "-v",
                 "error",
@@ -296,7 +296,7 @@ impl DesktopVideoPlayer {
         let ss = format!("{start_secs:.3}");
 
         // Video pipe -> raw YUV420p frames
-        if let Ok(mut vchild) = Command::new(&self.ffmpeg_bin)
+        if let Ok(mut vchild) = crate::platform::no_window_cmd(&self.ffmpeg_bin)
             .args(["-v", "error", "-ss", &ss, "-i"])
             .arg(&self.path)
             .args([
@@ -378,7 +378,7 @@ impl DesktopVideoPlayer {
             let sr = audio.sample_rate;
             let ch = audio.channels.max(1);
             let atempo = format!("atempo={speed:.2}");
-            if let Ok(mut achild) = Command::new(&self.ffmpeg_bin)
+            if let Ok(mut achild) = crate::platform::no_window_cmd(&self.ffmpeg_bin)
                 .args(["-v", "error", "-ss", &ss, "-i"])
                 .arg(&self.path)
                 .args([

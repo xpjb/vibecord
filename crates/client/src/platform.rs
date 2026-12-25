@@ -6,12 +6,24 @@ mod imp {
     };
     use vibenet_proto::IceServer;
 
+    pub(crate) fn no_window_cmd(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+        #[allow(unused_mut)]
+        let mut cmd = std::process::Command::new(program);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    }
+
     pub fn open_url(url: &str) {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return;
         }
         #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd")
+        let _ = no_window_cmd("cmd")
             .args(["/C", "start", "", url])
             .spawn();
         #[cfg(target_os = "macos")]
@@ -54,7 +66,7 @@ mod imp {
             std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
         }
         #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd")
+        let _ = no_window_cmd("cmd")
             .args(["/C", "start", "", &path.to_string_lossy()])
             .spawn();
         #[cfg(target_os = "macos")]
@@ -86,7 +98,7 @@ mod imp {
             if !path.exists() && std::fs::write(&path, &bytes).is_err() {
                 return;
             }
-            let duration = std::process::Command::new("ffprobe")
+            let duration = no_window_cmd("ffprobe")
                 .args([
                     "-v",
                     "error",
@@ -102,7 +114,7 @@ mod imp {
                 .and_then(|s| s.trim().parse::<f32>().ok())
                 .filter(|d| d.is_finite() && *d >= 0.0)
                 .unwrap_or(0.0);
-            let out = std::process::Command::new("ffmpeg")
+            let out = no_window_cmd("ffmpeg")
                 .args([
                     "-v",
                     "error",
@@ -125,7 +137,7 @@ mod imp {
                 .output();
             let png = match out {
                 Ok(o) if o.status.success() && !o.stdout.is_empty() => o.stdout,
-                _ => match std::process::Command::new("ffmpeg")
+                _ => match no_window_cmd("ffmpeg")
                     .args(["-v", "error", "-i"])
                     .arg(&path)
                     .args([
@@ -978,6 +990,8 @@ mod imp {
 }
 
 pub use imp::{VoiceBridge, extract_video_poster, open_temp_file, open_url, read_clipboard_png, save_file};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use imp::no_window_cmd;
 #[cfg(target_arch = "wasm32")]
 pub use imp::{
     blur_web_ime, close_web_video_viewer, configure_web_ime, configure_web_media, decode_web_image,
