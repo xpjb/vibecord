@@ -4936,6 +4936,7 @@ dependencies = [
  "sanscale",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "str0m",
  "tiny-skia 0.11.4",
  "tokio",

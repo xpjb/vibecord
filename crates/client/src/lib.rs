@@ -10,6 +10,7 @@ pub mod scroll;
 pub mod storage;
 pub mod translate;
 pub mod ui;
+pub mod updater;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub mod video;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -23,6 +24,7 @@ use chad::{Config, RedrawMode};
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn run_native() -> Result<(), String> {
+    updater::cleanup_old_binary();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let icon = image::load_from_memory(include_bytes!("../../../assets/icon-64.png"))
         .ok()

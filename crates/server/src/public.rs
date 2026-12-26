@@ -1224,6 +1224,26 @@ async fn serve_release_file(
     let path = state.releases_dir.join(&rel);
     match fs::read(&path).await {
         Ok(bytes) => {
+            if file == "latest.json" {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(Body::from(bytes))
+                    .unwrap();
+            }
+            if file == "SHA256SUMS.txt" {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(Body::from(bytes))
+                    .unwrap();
+            }
             let safe_name = file.replace(['"', '\\', '\r', '\n', '/'], "_");
             Response::builder()
                 .status(StatusCode::OK)

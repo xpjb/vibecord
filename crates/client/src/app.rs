@@ -16,6 +16,7 @@ use crate::{
     },
     translate::{Translator, parse_custom_headers},
     ui::{Controls, Hit, Layout, hit_test},
+    updater::{UpdateState, Updater},
 };
 use chad::{
     ChadApp, Ctx, Waker, wgpu,
@@ -374,6 +375,7 @@ pub struct VibecordApp {
     voice: VoiceBridge,
     store: ClientStore,
     translator: Translator,
+    updater: Updater,
     server_name: String,
     connected: bool,
     conn_state: ConnState,
@@ -503,6 +505,8 @@ impl VibecordApp {
         let net = NetClient::new(waker.clone());
         let store = ClientStore::load();
         let translator = Translator::new(waker.clone(), &store.translate);
+        let mut updater = Updater::new(waker.clone());
+        updater.check_now();
 
         let web_origin = initial_web_origin();
         let web_invite = initial_web_invite();
@@ -515,6 +519,7 @@ impl VibecordApp {
             voice: VoiceBridge::default(),
             store,
             translator,
+            updater,
             server_name: "Vibecord".into(),
             connected: false,
             conn_state: ConnState::Offline("Disconnected".into()),
@@ -2372,7 +2377,7 @@ impl VibecordApp {
     fn handle_server_frame(&mut self, frame: ServerFrame) {
         match frame {
             ServerFrame::Hello {
-                protocol_version: _,
+                protocol_version,
                 server_name,
                 member,
                 device_id,
@@ -2389,6 +2394,12 @@ impl VibecordApp {
             } => {
                 self.connected = true;
                 self.self_has_passphrase = has_passphrase;
+                self.updater.check_now();
+                if protocol_version > vibecord_proto::PROTOCOL_VERSION {
+                    self.set_toast(format!(
+                        "Server uses newer protocol v{protocol_version} — click Update to upgrade"
+                    ));
+                }
                 if self.pending_web_invite.take().is_some() {
                     clear_web_invite_hash();
                 }
@@ -4175,6 +4186,11 @@ impl VibecordApp {
                     self.net.send(NetCommand::ReconnectNow);
                 }
             }
+            Hit::TriggerUpdate => {
+                if let Some(msg) = self.updater.trigger() {
+                    self.set_toast(msg);
+                }
+            }
             Hit::CopySelection => {
                 if let Some(selected) = self.renderer.selected_text() {
                     copy_to_clipboard(&selected);
@@ -5843,9 +5859,14 @@ impl ChadApp for VibecordApp {
     fn update(&mut self, ctx: &mut Ctx) {
         self.process_net_events(ctx);
         let translate_changed = self.translator.poll();
+        let (update_changed, update_err) = self.updater.poll();
+        if let Some(err) = update_err {
+            self.set_toast(err);
+        }
         let now = now_secs();
         let scale = self.effective_scale(ctx);
-        let mut animated = self.renderer.tick_animations(ctx, ctx.dt) || translate_changed;
+        let mut animated =
+            self.renderer.tick_animations(ctx, ctx.dt) || translate_changed || update_changed;
         if self.renderer.has_animations() {
             animated = true;
         }
@@ -8072,6 +8093,87 @@ impl ChadApp for VibecordApp {
                 self.hit_rects.push((Hit::Reconnect, intersect(pill, layout.header)));
             }
             header_rx -= 8.0 * s;
+        }
+        match self.updater.state().clone() {
+            UpdateState::Idle => {}
+            UpdateState::Available(info) => {
+                let upd_label = if cfg!(target_arch = "wasm32") {
+                    if layout.compact {
+                        "Refresh".to_owned()
+                    } else {
+                        format!("Refresh v{}", info.version)
+                    }
+                } else if layout.compact {
+                    format!("v{}", info.version)
+                } else {
+                    format!("Update v{}", info.version)
+                };
+                let pill_h = 24.0 * s;
+                let pill_w = self.renderer.measure_text(&upd_label, 11.0 * s, true).x + 18.0 * s;
+                header_rx -= pill_w;
+                let ur = Rect::new(
+                    header_rx,
+                    layout.header.y + (layout.header.height - pill_h) * 0.5,
+                    pill_w,
+                    pill_h,
+                );
+                let hit = Hit::TriggerUpdate;
+                let hov = self.controls.is_hovered(&hit);
+                layer.rounded(
+                    ur,
+                    [12.0 * s; 4],
+                    color(if hov { 0x57eb95 } else { 0x35b86e }),
+                    layout.header,
+                );
+                layer.rounded(
+                    Rect::new(ur.x + 1.0, ur.y + 1.0, ur.width - 2.0, ur.height - 2.0),
+                    [11.0 * s; 4],
+                    color(if hov { 0x1d4f34 } else { 0x143b27 }),
+                    layout.header,
+                );
+                self.renderer.centered_label(
+                    &mut layer,
+                    &upd_label,
+                    ur,
+                    11.0 * s,
+                    color(0xc8ffe0),
+                    true,
+                    true,
+                    intersect(ur, layout.header),
+                );
+                self.hit_rects.push((hit, intersect(ur, layout.header)));
+                header_rx -= 8.0 * s;
+            }
+            UpdateState::Downloading { pct, .. } => {
+                let upd_label = format!("Updating {pct}%");
+                let pill_h = 24.0 * s;
+                let pill_w = self.renderer.measure_text(&upd_label, 11.0 * s, true).x + 18.0 * s;
+                header_rx -= pill_w;
+                let ur = Rect::new(
+                    header_rx,
+                    layout.header.y + (layout.header.height - pill_h) * 0.5,
+                    pill_w,
+                    pill_h,
+                );
+                layer.rounded(ur, [12.0 * s; 4], color(0x3b8ec2), layout.header);
+                layer.rounded(
+                    Rect::new(ur.x + 1.0, ur.y + 1.0, ur.width - 2.0, ur.height - 2.0),
+                    [11.0 * s; 4],
+                    color(0x16364d),
+                    layout.header,
+                );
+                self.renderer.centered_label(
+                    &mut layer,
+                    &upd_label,
+                    ur,
+                    11.0 * s,
+                    color(0xd8f3ff),
+                    true,
+                    true,
+                    intersect(ur, layout.header),
+                );
+                header_rx -= 8.0 * s;
+            }
         }
         if let Some(stream_key) = self.active_stream_key() {
             let pin_count = self

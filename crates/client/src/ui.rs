@@ -46,6 +46,7 @@ pub enum Hit {
     FeedbackButton,
     DismissToast,
     Reconnect,
+    TriggerUpdate,
     CopySelection,
     MessageBubble(String),
     ReplyMessage(String),
