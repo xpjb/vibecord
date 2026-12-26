@@ -4039,7 +4039,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vibenet-client"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "arboard",
  "barkdown",
@@ -4074,7 +4074,7 @@ dependencies = [
 
 [[package]]
 name = "vibenet-proto"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -4082,7 +4082,7 @@ dependencies = [
 
 [[package]]
 name = "vibenet-qwenbot"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -4097,7 +4097,7 @@ dependencies = [
 
 [[package]]
 name = "vibenet-server"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "axum",
  "blake3",
