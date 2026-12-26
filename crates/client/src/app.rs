@@ -9840,17 +9840,28 @@ impl ChadApp for VibecordApp {
                     let clip = intersect(body, g.track);
                     layer.rect(g.track, color(0x0b1016), clip);
                     const MAX_SLICE_H: u32 = 1024;
-                    let tex_w = (g.track.width * 1.5).round().clamp(96.0, 320.0) as u32;
+                    let tex_w = (g.track.width * 2.0).round().clamp(144.0, 320.0) as u32;
                     let tex_scale = tex_w as f32 / row_w.max(1.0);
                     let scrolling = self.body_scroll.active() || self.minimap.active();
                     let mut bake_budget: usize = if scrolling { 1 } else { 4 };
                     let mut pending_bake = false;
+                    let mut mini_avatars: Vec<(f32, String, Option<String>, bool)> = Vec::new();
+                    let badge_d = (10.5 * s).clamp(8.0, g.track.width * 0.20);
+                    let mut last_badge_bot = f32::NEG_INFINITY;
 
                     for (msg, lay) in messages.iter().zip(&layouts) {
                         let y0 = g.track.y + lay.doc_y * g.scale_y - g.map_scroll;
                         let h = lay.row_h * g.scale_y;
                         if y0 + h <= clip.y || y0 >= clip.y + clip.height {
                             continue;
+                        }
+                        if !lay.grouped && y0 >= last_badge_bot + 1.0 * s {
+                            let (handle, av_id) = match self.members.get(&msg.author_id) {
+                                Some(m) => (m.handle.clone(), m.avatar_attachment_id.clone()),
+                                None => ("?".to_owned(), None),
+                            };
+                            mini_avatars.push((y0, handle, av_id, lay.is_bot));
+                            last_badge_bot = y0 + badge_d;
                         }
                         let mut att_stamp: u64 = 0;
                         for (i, att) in msg.attachments.iter().enumerate() {
@@ -9967,6 +9978,30 @@ impl ChadApp for VibecordApp {
                             };
                             layer.rect(Rect::new(g.track.x, y0, g.track.width, h.max(2.0)), fill, clip);
                             pending_bake = true;
+                        }
+                    }
+                    if !mini_avatars.is_empty() {
+                        layer.above();
+                        let ax = g.track.x + 2.0 * s;
+                        let ring_pad = 1.0 * s;
+                        for (ay, handle, av_id, is_bot) in mini_avatars {
+                            let av_r = Rect::new(ax, ay + 0.5 * s, badge_d, badge_d);
+                            let ring = Rect::new(
+                                av_r.x - ring_pad,
+                                av_r.y - ring_pad,
+                                av_r.width + ring_pad * 2.0,
+                                av_r.height + ring_pad * 2.0,
+                            );
+                            layer.rounded(ring, [ring.width * 0.5; 4], color_alpha(0x0b1016, 0.9), clip);
+                            self.paint_avatar(
+                                &mut layer,
+                                av_r,
+                                &handle,
+                                av_id.as_deref(),
+                                is_bot,
+                                (badge_d * 0.60).max(6.5),
+                                clip,
+                            );
                         }
                     }
                     if pending_bake {

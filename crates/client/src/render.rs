@@ -2185,15 +2185,36 @@ impl Renderer {
         let lh = logical_h.max(1.0);
         let sx = tex_w as f32 / lw;
         let sy = tex_h as f32 / lh;
+        let ui_quality = TextQuality {
+            mode: AntialiasMode::Grayscale,
+            dilate_px: 1.0,
+            snap_baseline: true,
+            snap_x: true,
+            stem_darken: 0.0,
+            sharpness: 1.0,
+            gamma_mode: 3,
+            kernel: 1,
+        };
+        self.text.set_quality(TextQuality {
+            mode: AntialiasMode::Grayscale,
+            dilate_px: 1.0,
+            snap_baseline: false,
+            snap_x: false,
+            stem_darken: 1.1,
+            sharpness: 1.0,
+            gamma_mode: 0,
+            kernel: 3,
+        });
         self.encode_layer(
             ctx,
             &view,
             (tex_w, tex_h),
             (lw, lh),
             sx.min(sy).clamp(0.08, 2.0),
-            Color([0.0, 0.0, 0.0, 0.0]),
+            color(0x0b1016),
             layer,
         );
+        self.text.set_quality(ui_quality);
         let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vibenet-minimap-bg"),
             layout: &self.image_layout,
