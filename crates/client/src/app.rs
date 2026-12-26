@@ -14,7 +14,7 @@ use crate::{
         ClientStore, ServerProfile, TranslateConfig, clear_web_invite_hash, copy_to_clipboard,
         initial_web_invite, initial_web_origin, read_from_clipboard,
     },
-    translate::Translator,
+    translate::{Translator, parse_custom_headers},
     ui::{Controls, Hit, Layout, hit_test},
 };
 use chad::{
@@ -260,6 +260,7 @@ enum Modal {
         tr_api_key: Editor,
         tr_model: Editor,
         tr_target_lang: Editor,
+        tr_custom_headers: Editor,
         tr_status: Option<(bool, String)>,
     },
     Feedback {
@@ -3149,6 +3150,7 @@ impl VibecordApp {
                     tr_api_key,
                     tr_model,
                     tr_target_lang,
+                    tr_custom_headers,
                     tr_status,
                     ..
                 } => {
@@ -3162,6 +3164,8 @@ impl VibecordApp {
                                 *handle_status = Some(msg.into());
                             }
                         }
+                    } else if let Err(err) = parse_custom_headers(&tr_custom_headers.text) {
+                        *tr_status = Some((false, err));
                     } else {
                         let next_cfg = TranslateConfig {
                             enabled: self.store.translate.enabled,
@@ -3173,6 +3177,7 @@ impl VibecordApp {
                             } else {
                                 tr_target_lang.text.trim().to_owned()
                             },
+                            custom_headers: tr_custom_headers.text.trim().to_owned(),
                         };
                         self.store.translate = next_cfg.clone();
                         self.store.save();
@@ -3624,32 +3629,39 @@ impl VibecordApp {
                         tr_api_key,
                         tr_model,
                         tr_target_lang,
+                        tr_custom_headers,
                         tr_status,
                         ..
                     }) = &mut self.modal
                     {
-                        self.store.translate.base_url = tr_base_url.text.trim().to_owned();
-                        self.store.translate.api_key = tr_api_key.text.trim().to_owned();
-                        self.store.translate.model = tr_model.text.trim().to_owned();
-                        self.store.translate.target_lang = if tr_target_lang.text.trim().is_empty() {
-                            "Simplified Chinese".into()
+                        if let Err(err) = parse_custom_headers(&tr_custom_headers.text) {
+                            *tr_status = Some((false, err));
                         } else {
-                            tr_target_lang.text.trim().to_owned()
-                        };
-                        if !self.store.translate.enabled && !self.store.translate.is_configured() {
-                            *tr_status = Some((false, "Enter API Base URL and Model first".into()));
-                        } else {
-                            self.store.translate.enabled = !self.store.translate.enabled;
-                            self.store.save();
-                            self.translator.configure(&self.store.translate);
-                            *tr_status = Some((
-                                true,
-                                if self.store.translate.enabled {
-                                    "Auto-translate enabled".into()
-                                } else {
-                                    "Auto-translate paused".into()
-                                },
-                            ));
+                            self.store.translate.base_url = tr_base_url.text.trim().to_owned();
+                            self.store.translate.api_key = tr_api_key.text.trim().to_owned();
+                            self.store.translate.model = tr_model.text.trim().to_owned();
+                            self.store.translate.target_lang = if tr_target_lang.text.trim().is_empty() {
+                                "Simplified Chinese".into()
+                            } else {
+                                tr_target_lang.text.trim().to_owned()
+                            };
+                            self.store.translate.custom_headers =
+                                tr_custom_headers.text.trim().to_owned();
+                            if !self.store.translate.enabled && !self.store.translate.is_configured() {
+                                *tr_status = Some((false, "Enter API Base URL and Model first".into()));
+                            } else {
+                                self.store.translate.enabled = !self.store.translate.enabled;
+                                self.store.save();
+                                self.translator.configure(&self.store.translate);
+                                *tr_status = Some((
+                                    true,
+                                    if self.store.translate.enabled {
+                                        "Auto-translate enabled".into()
+                                    } else {
+                                        "Auto-translate paused".into()
+                                    },
+                                ));
+                            }
                         }
                     } else if self.store.translate.is_configured() {
                         self.store.translate.enabled = !self.store.translate.enabled;
@@ -3675,29 +3687,35 @@ impl VibecordApp {
                     tr_api_key,
                     tr_model,
                     tr_target_lang,
+                    tr_custom_headers,
                     tr_status,
                     ..
                 }) = &mut self.modal
                 {
-                    let cfg = TranslateConfig {
-                        enabled: self.store.translate.enabled,
-                        base_url: tr_base_url.text.trim().to_owned(),
-                        api_key: tr_api_key.text.trim().to_owned(),
-                        model: tr_model.text.trim().to_owned(),
-                        target_lang: if tr_target_lang.text.trim().is_empty() {
-                            "Simplified Chinese".into()
-                        } else {
-                            tr_target_lang.text.trim().to_owned()
-                        },
-                    };
-                    if !cfg.is_configured() {
-                        *tr_status = Some((false, "Enter API Base URL and Model first".into()));
+                    if let Err(err) = parse_custom_headers(&tr_custom_headers.text) {
+                        *tr_status = Some((false, err));
                     } else {
-                        self.store.translate = cfg.clone();
-                        self.store.save();
-                        self.translator.configure(&cfg);
-                        *tr_status = None;
-                        self.translator.test_config(cfg);
+                        let cfg = TranslateConfig {
+                            enabled: self.store.translate.enabled,
+                            base_url: tr_base_url.text.trim().to_owned(),
+                            api_key: tr_api_key.text.trim().to_owned(),
+                            model: tr_model.text.trim().to_owned(),
+                            target_lang: if tr_target_lang.text.trim().is_empty() {
+                                "Simplified Chinese".into()
+                            } else {
+                                tr_target_lang.text.trim().to_owned()
+                            },
+                            custom_headers: tr_custom_headers.text.trim().to_owned(),
+                        };
+                        if !cfg.is_configured() {
+                            *tr_status = Some((false, "Enter API Base URL and Model first".into()));
+                        } else {
+                            self.store.translate = cfg.clone();
+                            self.store.save();
+                            self.translator.configure(&cfg);
+                            *tr_status = None;
+                            self.translator.test_config(cfg);
+                        }
                     }
                 }
             }
@@ -4245,6 +4263,7 @@ impl VibecordApp {
             tr_api_key: Editor::single(tr.api_key.clone()),
             tr_model: Editor::single(tr.model.clone()),
             tr_target_lang: Editor::single(tr.target_lang.clone()),
+            tr_custom_headers: Editor::multi(tr.custom_headers.clone()),
             tr_status: None,
         });
         self.focus = Focus::ModalField;
@@ -4309,8 +4328,16 @@ impl VibecordApp {
 
     fn handle_enter_key(&mut self, shift: bool, ctx: &mut Ctx) {
         if self.modal.is_some() {
-            if let Some(Modal::Feedback { body, .. } | Modal::ConfirmUpload { caption: body, .. }) =
-                &mut self.modal
+            if let Some(
+                Modal::Feedback { body, .. }
+                | Modal::ConfirmUpload { caption: body, .. }
+                | Modal::Settings {
+                    tab: 1,
+                    focused_field: 5,
+                    tr_custom_headers: body,
+                    ..
+                },
+            ) = &mut self.modal
             {
                 if shift && self.focus == Focus::ModalField {
                     body.replace("\n");
@@ -4354,7 +4381,7 @@ impl VibecordApp {
                 Modal::Feedback { .. } => Some((20, true)),
                 Modal::ConfirmUpload { .. } => Some((21, true)),
                 Modal::Settings { focused_field, .. } => {
-                    Some((25 + (*focused_field as u8).min(4), false))
+                    Some((25 + (*focused_field as u8).min(5), *focused_field == 5))
                 }
                 Modal::EmojiManager { .. } => Some((26, false)),
             };
@@ -6917,16 +6944,18 @@ impl ChadApp for VibecordApp {
                     {
                         *focused_field = if shift {
                             match *focused_field {
-                                1 => 4,
+                                1 => 5,
                                 2 => 1,
                                 3 => 2,
-                                _ => 3,
+                                4 => 3,
+                                _ => 4,
                             }
                         } else {
                             match *focused_field {
                                 1 => 2,
                                 2 => 3,
                                 3 => 4,
+                                4 => 5,
                                 _ => 1,
                             }
                         };
@@ -10230,7 +10259,7 @@ impl ChadApp for VibecordApp {
                         if cfg!(target_arch = "wasm32") {
                             220.0 * s
                         } else {
-                            524.0 * s
+                            596.0 * s
                         }
                     } else if pair_info.is_some() {
                         612.0 * s
@@ -10572,6 +10601,7 @@ impl ChadApp for VibecordApp {
                     tr_api_key,
                     tr_model,
                     tr_target_lang,
+                    tr_custom_headers,
                     tr_status,
                 } => {
                     self.renderer.label(
@@ -11019,7 +11049,30 @@ impl ChadApp for VibecordApp {
                             card,
                         );
                         self.hit_rects.push((Hit::ModalField(4), r4));
-                        sy += 44.0 * s;
+                        sy += 42.0 * s;
+
+                        self.renderer.label(
+                            &mut layer,
+                            "CUSTOM HEADERS  (optional: JSON object or Key: Value lines)",
+                            Vec2::new(card.x + pad, sy),
+                            10.0 * s,
+                            color(0x6d7d94),
+                            true,
+                            card,
+                        );
+                        sy += 16.0 * s;
+                        let r5 = Rect::new(card.x + pad, sy, fw, 48.0 * s);
+                        tr_custom_headers.draw(
+                            &mut self.renderer,
+                            &mut layer,
+                            r5,
+                            12.0 * s,
+                            app_focused && self.focus == Focus::ModalField && *focused_field == 5,
+                            "{\"X-Header\": \"value\"} or Key: Value (Shift+Enter for newline)",
+                            card,
+                        );
+                        self.hit_rects.push((Hit::ModalField(5), r5));
+                        sy += 56.0 * s;
 
                         let testing = self.translator.test_busy();
                         self.paint_button(
@@ -12606,6 +12659,7 @@ fn active_input_in<'a>(
                 tr_api_key,
                 tr_model,
                 tr_target_lang,
+                tr_custom_headers,
                 ..
             } => match *focused_field {
                 0 => Some(handle),
@@ -12613,6 +12667,7 @@ fn active_input_in<'a>(
                 2 => Some(tr_api_key),
                 3 => Some(tr_model),
                 4 => Some(tr_target_lang),
+                5 => Some(tr_custom_headers),
                 _ => Some(handle),
             },
             Modal::EmojiManager { name, .. } => Some(name),
@@ -12652,6 +12707,7 @@ fn editor_for_hit_in<'a>(
                 tr_api_key,
                 tr_model,
                 tr_target_lang,
+                tr_custom_headers,
                 ..
             } => match *idx {
                 0 => Some(handle),
@@ -12659,6 +12715,7 @@ fn editor_for_hit_in<'a>(
                 2 => Some(tr_api_key),
                 3 => Some(tr_model),
                 4 => Some(tr_target_lang),
+                5 => Some(tr_custom_headers),
                 _ => Some(handle),
             },
             Modal::Feedback { body, .. } => Some(body),

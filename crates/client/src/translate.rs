@@ -10,6 +10,79 @@ pub fn normalize_completions_url(base_url: &str) -> String {
     }
 }
 
+pub fn parse_custom_headers(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pairs = Vec::new();
+    if trimmed.starts_with('{') {
+        let value: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid custom headers JSON: {e}"))?;
+        let Some(map) = value.as_object() else {
+            return Err("Custom headers JSON must be an object".into());
+        };
+        for (k, v) in map {
+            let val = match v {
+                serde_json::Value::String(s) => s.trim().to_owned(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => return Err(format!("Custom header \"{k}\" value must be a string")),
+            };
+            pairs.push((k.trim().to_owned(), val));
+        }
+    } else {
+        for (idx, line) in trimmed.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = line.split_once(':') else {
+                return Err(format!(
+                    "Custom header line {} must be 'Header: value' or JSON object",
+                    idx + 1
+                ));
+            };
+            pairs.push((k.trim().to_owned(), v.trim().to_owned()));
+        }
+    }
+    for (name, value) in &pairs {
+        if name.is_empty()
+            || !name.bytes().all(|b| {
+                (0x21..=0x7e).contains(&b)
+                    && !matches!(
+                        b,
+                        b'(' | b')'
+                            | b'<'
+                            | b'>'
+                            | b'@'
+                            | b','
+                            | b';'
+                            | b':'
+                            | b'\\'
+                            | b'"'
+                            | b'/'
+                            | b'['
+                            | b']'
+                            | b'?'
+                            | b'='
+                            | b'{'
+                            | b'}'
+                    )
+            })
+        {
+            return Err(format!("Invalid header name: {name}"));
+        }
+        if !value
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+        {
+            return Err(format!("Invalid value for header {name}"));
+        }
+    }
+    Ok(pairs)
+}
+
 pub fn strip_think_blocks(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -208,10 +281,12 @@ pub fn parse_batch_response(raw: &str, expected_ids: &[usize]) -> Vec<(usize, St
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use super::{
-        needs_translation, normalize_completions_url, parse_batch_response, strip_think_blocks,
+        needs_translation, normalize_completions_url, parse_batch_response, parse_custom_headers,
+        strip_think_blocks,
     };
     use crate::storage::{TranslateConfig, translate_cache_path};
     use chad::Waker;
+    use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
     use serde::{Deserialize, Serialize};
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::sync::{Arc, mpsc};
@@ -269,6 +344,7 @@ mod imp {
         if model.is_empty() {
             return Err("Model slug is empty".into());
         }
+        let custom_headers = parse_custom_headers(&cfg.custom_headers)?;
         let payload = serde_json::json!({
             "model": model,
             "temperature": 0.1,
@@ -277,17 +353,35 @@ mod imp {
                 { "role": "user", "content": user }
             ]
         });
-        let mut req = http
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("HTTP-Referer", "https://vibecord.local")
-            .header("X-Title", "Vibecord");
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| format!("Failed serializing request: {e}"))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            HeaderName::from_static("http-referer"),
+            HeaderValue::from_static("https://vibecord.local"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-title"),
+            HeaderValue::from_static("Vibecord"),
+        );
         let key = cfg.api_key.trim();
         if !key.is_empty() {
-            req = req.bearer_auth(key);
+            let auth = HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| "API key contains invalid header characters".to_owned())?;
+            headers.insert(AUTHORIZATION, auth);
         }
-        let resp = req
-            .json(&payload)
+        for (name, value) in custom_headers {
+            let hn = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| format!("Invalid header name: {name}"))?;
+            let hv = HeaderValue::from_str(&value)
+                .map_err(|_| format!("Invalid value for header {name}"))?;
+            headers.insert(hn, hv);
+        }
+        let resp = http
+            .post(&url)
+            .headers(headers)
+            .body(body)
             .send()
             .await
             .map_err(|e| format!("Request failed: {e}"))?;
@@ -320,7 +414,7 @@ mod imp {
         waker: Waker,
         generation: u64,
         active_target_lang: String,
-        active_endpoint_sig: (String, String, String),
+        active_endpoint_sig: (String, String, String, String),
         cache: HashMap<CacheKey, String>,
         cache_order: VecDeque<CacheKey>,
         in_flight: HashSet<CacheKey>,
@@ -357,6 +451,7 @@ mod imp {
                     initial_cfg.base_url.trim().to_owned(),
                     initial_cfg.api_key.trim().to_owned(),
                     initial_cfg.model.trim().to_owned(),
+                    initial_cfg.custom_headers.trim().to_owned(),
                 ),
                 cache,
                 cache_order,
@@ -584,6 +679,7 @@ mod imp {
                 cfg.base_url.trim().to_owned(),
                 cfg.api_key.trim().to_owned(),
                 cfg.model.trim().to_owned(),
+                cfg.custom_headers.trim().to_owned(),
             );
             if next_target != self.active_target_lang {
                 self.active_target_lang = next_target;
@@ -872,5 +968,29 @@ mod tests {
             vec![(1, "你好世界".to_owned())]
         );
         assert!(parse_batch_response("untagged multi", &[1, 2]).is_empty());
+    }
+
+    #[test]
+    fn parse_custom_headers_supports_json_and_lines() {
+        assert_eq!(parse_custom_headers("  \n  ").unwrap(), vec![]);
+        assert_eq!(
+            parse_custom_headers(r#"{"X-Custom": "abc", "X-Num": 42}"#).unwrap(),
+            vec![
+                ("X-Custom".to_owned(), "abc".to_owned()),
+                ("X-Num".to_owned(), "42".to_owned()),
+            ]
+        );
+        assert_eq!(
+            parse_custom_headers("User-Agent: Test/1.0 (Linux; x64)\n\nX-Api-Key: secret:123")
+                .unwrap(),
+            vec![
+                ("User-Agent".to_owned(), "Test/1.0 (Linux; x64)".to_owned()),
+                ("X-Api-Key".to_owned(), "secret:123".to_owned()),
+            ]
+        );
+        assert!(parse_custom_headers("{not json").is_err());
+        assert!(parse_custom_headers("missing-colon").is_err());
+        assert!(parse_custom_headers("Bad Name: ok").is_err());
+        assert!(parse_custom_headers(r#"{"X-Null": null}"#).is_err());
     }
 }

@@ -37,6 +37,8 @@ pub struct TranslateConfig {
     pub model: String,
     #[serde(default = "default_translate_target")]
     pub target_lang: String,
+    #[serde(default)]
+    pub custom_headers: String,
 }
 
 impl Default for TranslateConfig {
@@ -47,6 +49,7 @@ impl Default for TranslateConfig {
             api_key: String::new(),
             model: default_translate_model(),
             target_lang: default_translate_target(),
+            custom_headers: String::new(),
         }
     }
 }
