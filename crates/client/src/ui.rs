@@ -61,6 +61,7 @@ pub enum Hit {
     EditCustomEmoji(String),
     DeleteCustomEmoji(String),
     InsertEmojiShortcode(String),
+    InsertMention(String),
     OpenAttachment(String),
     DownloadAttachment(String),
     CopyFilePreview(String),

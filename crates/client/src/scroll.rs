@@ -74,6 +74,12 @@ impl ScrollMotion {
         self.wheel = None;
     }
 
+    pub fn shift(&mut self, delta: f32) {
+        if let Some(target) = &mut self.wheel {
+            *target = (*target + delta).max(0.0);
+        }
+    }
+
     /// Precision touchpad deltas pass straight through; discrete wheel notches ease into a
     /// 1-pole exponential target (`tau = 0.055s`) without inventing extra fling momentum.
     pub fn scroll(&mut self, value: f32, max: f32, amount: f32, precise: bool) -> f32 {

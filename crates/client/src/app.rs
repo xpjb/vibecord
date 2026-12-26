@@ -279,6 +279,11 @@ enum Modal {
         error: Option<String>,
         busy: bool,
     },
+    ConfirmDelete {
+        message_id: String,
+        author: String,
+        preview: String,
+    },
     EmojiManager {
         editing_id: Option<String>,
         name: Editor,
@@ -354,6 +359,9 @@ pub struct VibecordApp {
     forum_error: Option<String>,
     messages: HashMap<StreamKey, Vec<Message>>,
     pinned_messages: HashMap<StreamKey, Vec<Message>>,
+    has_more_history: HashMap<StreamKey, bool>,
+    loading_older: HashSet<StreamKey>,
+    pending_prepend_anchor: Option<(StreamKey, String)>,
     pinned_drawer_open: bool,
     unread_counts: HashMap<String, u32>,
     mention_counts: HashMap<String, u32>,
@@ -490,6 +498,9 @@ impl VibecordApp {
             forum_error: None,
             messages: HashMap::new(),
             pinned_messages: HashMap::new(),
+            has_more_history: HashMap::new(),
+            loading_older: HashSet::new(),
+            pending_prepend_anchor: None,
             pinned_drawer_open: false,
             unread_counts: HashMap::new(),
             mention_counts: HashMap::new(),
@@ -940,6 +951,9 @@ impl VibecordApp {
         self.forum_thumbnail = None;
         self.messages.clear();
         self.pinned_messages.clear();
+        self.has_more_history.clear();
+        self.loading_older.clear();
+        self.pending_prepend_anchor = None;
         self.pinned_drawer_open = false;
         self.close_media_viewer();
         self.unread_counts.clear();
@@ -1015,10 +1029,15 @@ impl VibecordApp {
             self.reaction_picker_msg = None;
             self.renderer.clear_selection();
             self.stick_to_bottom = true;
+            self.pending_prepend_anchor = None;
             self.sidebar_open = false;
             match ch.kind {
                 ChannelKind::Text => {
                     self.focus = Focus::Composer;
+                    self.loading_older.remove(&StreamKey {
+                        channel_id: ch.id.clone(),
+                        thread_id: None,
+                    });
                     self.net.send(NetCommand::Send(ClientFrame::Subscribe {
                         channel_id: ch.id,
                         thread_id: None,
@@ -1128,6 +1147,11 @@ impl VibecordApp {
         self.sidebar_open = false;
         self.renderer.clear_selection();
         self.stick_to_bottom = true;
+        self.pending_prepend_anchor = None;
+        self.loading_older.remove(&StreamKey {
+            channel_id: channel_id.clone(),
+            thread_id: Some(thread_id.clone()),
+        });
         self.focus = Focus::Composer;
         self.net.send(NetCommand::Send(ClientFrame::Subscribe {
             channel_id,
@@ -1963,6 +1987,7 @@ impl VibecordApp {
                 }
                 NetEvent::Disconnected(reason) => {
                     self.connected = false;
+                    self.loading_older.clear();
                     self.conn_state = ConnState::Offline(reason.clone());
                     self.status_line = reason;
                     self.voice.leave();
@@ -2084,8 +2109,10 @@ impl VibecordApp {
                     {
                         let name = att.filename.clone();
                         *error = None;
+                        let dl = att.clone();
                         attachments.push(att);
                         self.upload_target = UploadTarget::Composer;
+                        self.ensure_attachment_download(&dl);
                         self.set_toast(format!("Attached {name}"));
                     } else {
                         self.upload_target = UploadTarget::Composer;
@@ -2407,8 +2434,8 @@ impl VibecordApp {
                 channel_id,
                 thread_id,
                 messages,
+                has_more,
                 pinned_messages,
-                ..
             } => {
                 for m in &messages {
                     self.ensure_image_downloads(&m.attachments);
@@ -2432,6 +2459,7 @@ impl VibecordApp {
                     channel_id: channel_id.clone(),
                     thread_id: thread_id.clone(),
                 };
+                let was_loading_older = self.loading_older.remove(&key);
                 let is_forward_append = self
                     .messages
                     .get(&key)
@@ -2440,7 +2468,35 @@ impl VibecordApp {
                     .is_some_and(|(existing_last, incoming_first)| {
                         incoming_first.seq > existing_last.seq
                     });
-                if is_forward_append {
+                let is_backward_prepend = self
+                    .messages
+                    .get(&key)
+                    .and_then(|v| v.first())
+                    .zip(messages.last())
+                    .is_some_and(|(existing_first, incoming_last)| {
+                        incoming_last.seq < existing_first.seq
+                    });
+                if is_backward_prepend {
+                    let list = self.messages.entry(key.clone()).or_default();
+                    let anchor_id = list.first().map(|m| m.id.clone());
+                    let existing_ids: HashSet<String> = list.iter().map(|m| m.id.clone()).collect();
+                    let mut combined: Vec<Message> = messages
+                        .into_iter()
+                        .filter(|m| !existing_ids.contains(&m.id))
+                        .collect();
+                    let added = combined.len();
+                    combined.append(list);
+                    *list = combined;
+                    self.has_more_history.insert(key.clone(), has_more);
+                    if added > 0
+                        && self.active_stream_key().as_ref() == Some(&key)
+                        && let Some(aid) = anchor_id
+                    {
+                        self.pending_prepend_anchor = Some((key.clone(), aid));
+                    }
+                } else if was_loading_older && messages.is_empty() {
+                    self.has_more_history.insert(key.clone(), false);
+                } else if is_forward_append {
                     let list = self.messages.entry(key.clone()).or_default();
                     for m in messages {
                         if !list.iter().any(|e| e.id == m.id) {
@@ -2449,6 +2505,8 @@ impl VibecordApp {
                     }
                 } else {
                     self.messages.insert(key.clone(), messages);
+                    self.has_more_history.insert(key.clone(), has_more);
+                    self.stick_to_bottom = true;
                 }
                 if thread_id.is_none()
                     && self.active_channel_id.as_deref() == Some(channel_id.as_str())
@@ -2465,7 +2523,6 @@ impl VibecordApp {
                     }
                 }
                 self.pinned_messages.insert(key.clone(), pinned_messages);
-                self.stick_to_bottom = true;
                 self.flush_outbox_for_stream(&key);
             }
             ServerFrame::Threads {
@@ -3013,6 +3070,59 @@ impl VibecordApp {
         Some((colon, query.to_ascii_lowercase()))
     }
 
+    fn composer_mention_prefix(&self) -> Option<(usize, String)> {
+        if self.modal.is_some()
+            || self.focus != Focus::Composer
+            || self.members.is_empty()
+            || self.active_stream_key().is_none()
+        {
+            return None;
+        }
+        let caret = self.composer.caret_byte().min(self.composer.text.len());
+        let before = self.composer.text.get(..caret)?;
+        let at = before.rfind('@')?;
+        if at > 0 {
+            let prev = before[..at].chars().next_back()?;
+            if !prev.is_whitespace() && !matches!(prev, '(' | '[' | '{' | '*' | '_' | '~') {
+                return None;
+            }
+        }
+        let query = &before[at + 1..];
+        if query.len() > 32
+            || !query
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        Some((at, query.to_ascii_lowercase()))
+    }
+
+    fn composer_mention_matches(&self, query: &str) -> Vec<Member> {
+        let self_id = self.self_member.as_ref().map(|m| m.id.as_str()).unwrap_or("");
+        let mut list: Vec<Member> = self
+            .members
+            .values()
+            .filter(|m| query.is_empty() || m.handle.to_ascii_lowercase().contains(query))
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| {
+            let a_self = a.id == self_id;
+            let b_self = b.id == self_id;
+            let a_pref = !query.is_empty() && a.handle.to_ascii_lowercase().starts_with(query);
+            let b_pref = !query.is_empty() && b.handle.to_ascii_lowercase().starts_with(query);
+            let a_on = self.online_members.contains(&a.id);
+            let b_on = self.online_members.contains(&b.id);
+            a_self
+                .cmp(&b_self)
+                .then_with(|| b_pref.cmp(&a_pref))
+                .then_with(|| b_on.cmp(&a_on))
+                .then_with(|| a.handle.to_ascii_lowercase().cmp(&b.handle.to_ascii_lowercase()))
+        });
+        list.truncate(6);
+        list
+    }
+
     fn ensure_image_downloads(&mut self, attachments: &[Attachment]) {
         for att in attachments {
             self.ensure_attachment_download(att);
@@ -3087,6 +3197,7 @@ impl VibecordApp {
                 name: String,
                 attachment_id: String,
             },
+            DeleteMessage(String),
         }
         let mut action = Action::None;
         if let Some(modal) = &mut self.modal {
@@ -3268,6 +3379,9 @@ impl VibecordApp {
                         caption: caption.text.trim().to_owned(),
                     };
                 }
+                Modal::ConfirmDelete { message_id, .. } => {
+                    action = Action::DeleteMessage(message_id.clone());
+                }
                 Modal::EmojiManager {
                     editing_id,
                     name,
@@ -3419,6 +3533,16 @@ impl VibecordApp {
                         name,
                         attachment_id,
                     }));
+            }
+            Action::DeleteMessage(message_id) => {
+                self.modal = None;
+                self.focus = if self.active_stream_key().is_some() {
+                    Focus::Composer
+                } else {
+                    Focus::None
+                };
+                self.net
+                    .send(NetCommand::Send(ClientFrame::DeleteMessage { message_id }));
             }
         }
     }
@@ -3829,10 +3953,45 @@ impl VibecordApp {
                 self.mobile_action_msg = None;
                 self.touch_selection_active = false;
                 self.renderer.clear_selection();
-                self.net
-                    .send(NetCommand::Send(ClientFrame::DeleteMessage {
+                if self.modifiers.shift_key() {
+                    self.net
+                        .send(NetCommand::Send(ClientFrame::DeleteMessage {
+                            message_id: msg_id,
+                        }));
+                } else {
+                    let (author, preview) = self
+                        .find_message(&msg_id)
+                        .map(|m| {
+                            let who = self
+                                .members
+                                .get(&m.author_id)
+                                .map(|mem| mem.handle.clone())
+                                .unwrap_or_else(|| "member".into());
+                            let trimmed = m.body.trim().replace('\n', " ");
+                            let snip = if trimmed.is_empty() {
+                                if m.attachments.is_empty() {
+                                    "(empty message)".into()
+                                } else {
+                                    format!("[{} attachment(s)]", m.attachments.len())
+                                }
+                            } else {
+                                let mut chars = trimmed.chars();
+                                let mut out: String = chars.by_ref().take(120).collect();
+                                if chars.next().is_some() {
+                                    out.push_str("...");
+                                }
+                                out
+                            };
+                            (who, snip)
+                        })
+                        .unwrap_or_else(|| ("member".into(), "this message".into()));
+                    self.modal = Some(Modal::ConfirmDelete {
                         message_id: msg_id,
-                    }));
+                        author,
+                        preview,
+                    });
+                    self.focus = Focus::None;
+                }
             }
             Hit::PinMessage(msg_id) => {
                 self.mobile_action_msg = None;
@@ -3990,6 +4149,25 @@ impl VibecordApp {
                     }
                     self.focus = Focus::Composer;
                     self.composer.replace(&format!(":{name}: "));
+                }
+                #[cfg(target_arch = "wasm32")]
+                self.sync_web_ime_from_active();
+            }
+            Hit::InsertMention(handle) => {
+                if let Some((at, _)) = self.composer_mention_prefix() {
+                    let caret = self.composer.caret_byte().min(self.composer.text.len());
+                    let mut next = String::with_capacity(self.composer.text.len() + handle.len() + 2);
+                    next.push_str(&self.composer.text[..at]);
+                    let insert = format!("@{handle} ");
+                    next.push_str(&insert);
+                    let next_caret = at + insert.len();
+                    next.push_str(&self.composer.text[caret..]);
+                    self.composer.set(next);
+                    self.composer.0.state.caret.byte_index = next_caret;
+                    self.composer.0.state.anchor = None;
+                } else {
+                    self.focus = Focus::Composer;
+                    self.composer.replace(&format!("@{handle} "));
                 }
                 #[cfg(target_arch = "wasm32")]
                 self.sync_web_ime_from_active();
@@ -4380,6 +4558,7 @@ impl VibecordApp {
                 Modal::ConnectInvite(_) => None,
                 Modal::Feedback { .. } => Some((20, true)),
                 Modal::ConfirmUpload { .. } => Some((21, true)),
+                Modal::ConfirmDelete { .. } => None,
                 Modal::Settings { focused_field, .. } => {
                     Some((25 + (*focused_field as u8).min(5), *focused_field == 5))
                 }
@@ -4659,7 +4838,7 @@ impl VibecordApp {
             .and_then(|m| m.avatar_attachment_id.clone());
         let chat_scale = self.store.clamped_chat_text_scale();
 
-        let mut cy = row_rect.y + if grouped { 2.0 * s } else { 6.0 * s };
+        let mut cy = row_rect.y + if grouped { 1.0 * s } else { 4.0 * s };
 
         if has_reply {
             let quote_text = msg
@@ -4717,7 +4896,7 @@ impl VibecordApp {
                 clip,
             );
 
-            let hrow = Rect::new(content_x, cy, content_w, 20.0 * s);
+            let hrow = Rect::new(content_x, cy, content_w, 19.0 * s);
             let name_color = if is_self {
                 0x8fd4f8
             } else if is_bot {
@@ -4735,6 +4914,7 @@ impl VibecordApp {
                 false,
                 clip,
             );
+            let handle_baseline_y = hrow.y + hrow.height * 0.5 + 0.36 * 13.5 * s;
             let mut mx = content_x + nw + 8.0 * s;
             if is_bot {
                 let pill_h = 16.0 * s;
@@ -4793,37 +4973,29 @@ impl VibecordApp {
             } else {
                 (fmt_ts(msg.created_at), 0x74859c)
             };
-            self.renderer.centered_label(
+            self.renderer.baseline_label(
                 layer,
                 &ts,
-                Rect::new(mx, hrow.y, (content_w - (mx - content_x)).max(20.0), hrow.height),
+                mx,
+                (content_w - (mx - content_x)).max(20.0),
+                handle_baseline_y,
                 11.0 * s,
                 color(ts_col),
                 is_pending,
                 false,
                 clip,
             );
-            cy += 22.0 * s;
-        } else if !offscreen && is_hovered {
-            self.renderer.centered_label(
-                layer,
-                &fmt_ts(msg.created_at),
-                Rect::new(row_rect.x + 10.0 * s, cy, gutter_w - 16.0 * s, 20.0 * s),
-                10.0 * s,
-                color(0x6b7d96),
-                false,
-                true,
-                clip,
-            );
+            cy += 20.0 * s;
         }
 
+        let mut first_baseline_y: Option<f32> = None;
         if !msg.body.trim().is_empty() {
             let body_px = if is_emoji_only_message(&msg.body, &self.custom_emojis) {
                 font_px * 1.9
             } else {
                 font_px
             };
-            let md_h = self.renderer.paint_markdown(
+            let (md_h, md_baseline) = self.renderer.paint_markdown(
                 layer,
                 &msg.id,
                 &msg.body,
@@ -4834,7 +5006,8 @@ impl VibecordApp {
                 clip,
                 offscreen,
             );
-            cy += md_h + 2.0 * s;
+            first_baseline_y = md_baseline;
+            cy += md_h;
             if self.store.translate.enabled
                 && let Some(translated) = self
                     .translator
@@ -4868,6 +5041,21 @@ impl VibecordApp {
                 );
                 cy = tr_y + tr_h + 4.0 * s;
             }
+        }
+        if grouped && !offscreen && is_hovered {
+            let ts_baseline = first_baseline_y.unwrap_or(row_rect.y + 14.0 * s);
+            self.renderer.baseline_label(
+                layer,
+                &fmt_ts(msg.created_at),
+                row_rect.x + 8.0 * s,
+                gutter_w - 14.0 * s,
+                ts_baseline,
+                10.0 * s,
+                color(0x6b7d96),
+                false,
+                true,
+                clip,
+            );
         }
 
         for att in &msg.attachments {
@@ -7138,17 +7326,25 @@ impl ChadApp for VibecordApp {
                     }
                 }
 
-                if event.logical_key == Key::Named(NamedKey::Tab)
-                    && let Some((_, query)) = self.composer_emoji_prefix()
-                    && let Some(first) = self
-                        .custom_emojis
-                        .iter()
-                        .find(|e| e.name.contains(&query))
-                        .map(|e| e.name.clone())
-                {
-                    self.activate_hit(Hit::InsertEmojiShortcode(first), ctx);
-                    ctx.request_redraw();
-                    return;
+                if event.logical_key == Key::Named(NamedKey::Tab) {
+                    if let Some((_, query)) = self.composer_emoji_prefix()
+                        && let Some(first) = self
+                            .custom_emojis
+                            .iter()
+                            .find(|e| e.name.contains(&query))
+                            .map(|e| e.name.clone())
+                    {
+                        self.activate_hit(Hit::InsertEmojiShortcode(first), ctx);
+                        ctx.request_redraw();
+                        return;
+                    }
+                    if let Some((_, query)) = self.composer_mention_prefix()
+                        && let Some(first) = self.composer_mention_matches(&query).into_iter().next()
+                    {
+                        self.activate_hit(Hit::InsertMention(first.handle), ctx);
+                        ctx.request_redraw();
+                        return;
+                    }
                 }
 
                 if event.logical_key == Key::Named(NamedKey::Enter) {
@@ -8451,13 +8647,13 @@ impl ChadApp for VibecordApp {
                     .is_some_and(|m| m.kind == MemberKind::Bot);
 
                 if idx > 0 {
-                    total_h += if grouped { 1.0 * s } else { 10.0 * s };
+                    total_h += if grouped { 0.0 } else { 8.0 * s };
                 }
                 let doc_y = total_h;
-                let pad_top = if grouped { 2.0 * s } else { 6.0 * s };
-                let pad_bot = if grouped { 2.0 * s } else { 6.0 * s };
+                let pad_top = if grouped { 1.0 * s } else { 4.0 * s };
+                let pad_bot = if grouped { 1.0 * s } else { 3.0 * s };
                 let reply_h = if has_reply { 22.0 * s } else { 0.0 };
-                let head_h = if grouped { 0.0 } else { 22.0 * s };
+                let head_h = if grouped { 0.0 } else { 20.0 * s };
                 let md_h = if msg.body.trim().is_empty() {
                     0.0
                 } else {
@@ -8468,8 +8664,7 @@ impl ChadApp for VibecordApp {
                     };
                     let mut h = self
                         .renderer
-                        .markdown_height(&msg.id, &msg.body, content_w, body_px, false)
-                        + 2.0 * s;
+                        .markdown_height(&msg.id, &msg.body, content_w, body_px, false);
                     if self.store.translate.enabled
                         && let Some(translated) = self
                             .translator
@@ -8514,7 +8709,7 @@ impl ChadApp for VibecordApp {
                     msg.reactions.len() as f32 * 34.0 * s + 4.0 * s
                 };
                 let row_h = (pad_top + reply_h + head_h + md_h + att_h + react_h + pad_bot)
-                    .max(if grouped { 22.0 * s } else { avatar_d + 10.0 * s });
+                    .max(if grouped { 18.0 * s } else { avatar_d + 8.0 * s });
                 total_h += row_h;
                 layouts.push(MsgLayout {
                     doc_y,
@@ -8530,10 +8725,44 @@ impl ChadApp for VibecordApp {
 
             let max_scroll = (total_h - body.height).max(0.0);
             self.body_max_scroll = max_scroll;
+            if let Some((anchor_key, anchor_id)) = self.pending_prepend_anchor.take() {
+                if anchor_key == stream_key
+                    && let Some(pos) = messages.iter().position(|m| m.id == anchor_id)
+                {
+                    let delta = (layouts[pos].doc_y - pad_y).max(0.0);
+                    self.scroll_y = (self.scroll_y + delta).clamp(0.0, max_scroll);
+                    self.body_scroll.shift(delta);
+                }
+            }
             if self.stick_to_bottom {
                 self.scroll_y = max_scroll;
             } else {
                 self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+            }
+            if !self.stick_to_bottom
+                && self.connected
+                && max_scroll > 0.0
+                && self.scroll_y <= 180.0 * s
+                && self
+                    .has_more_history
+                    .get(&stream_key)
+                    .copied()
+                    .unwrap_or(false)
+                && !self.loading_older.contains(&stream_key)
+                && let Some(oldest_seq) = self
+                    .messages
+                    .get(&stream_key)
+                    .and_then(|v| v.first())
+                    .map(|m| m.seq)
+            {
+                self.loading_older.insert(stream_key.clone());
+                self.net.send(NetCommand::Send(ClientFrame::Subscribe {
+                    channel_id: stream_key.channel_id.clone(),
+                    thread_id: stream_key.thread_id.clone(),
+                    before_seq: Some(oldest_seq),
+                    after_seq: None,
+                    limit: Some(80),
+                }));
             }
             let bottom_anchor = (body.height - total_h).max(0.0);
             let content_clip = Rect::new(body.x, body.y, row_w, body.height);
@@ -8606,6 +8835,28 @@ impl ChadApp for VibecordApp {
                             picker_anchor = Some((msg.id.clone(), row_rect));
                         }
                     }
+                }
+
+                if self.loading_older.contains(&stream_key) {
+                    let pill_w = 186.0 * s;
+                    let pill_h = 24.0 * s;
+                    let pill = Rect::new(
+                        content_clip.x + (content_clip.width - pill_w) * 0.5,
+                        content_clip.y + 8.0 * s,
+                        pill_w,
+                        pill_h,
+                    );
+                    layer.rounded(pill, [12.0 * s; 4], color(0x1b2636), content_clip);
+                    self.renderer.centered_label(
+                        &mut layer,
+                        "Loading earlier messages...",
+                        pill,
+                        11.0 * s,
+                        color(0x9fb8d4),
+                        false,
+                        true,
+                        content_clip,
+                    );
                 }
 
                 // Touch selection teardrops on chat messages (via sanscale::edit::handles).
@@ -9410,6 +9661,118 @@ impl ChadApp for VibecordApp {
                             false,
                             layout.screen,
                         );
+                        self.hit_rects.push((hit, rr));
+                    }
+                }
+            } else if let Some((_, query)) = self.composer_mention_prefix() {
+                let matches = self.composer_mention_matches(&query);
+                if !matches.is_empty() {
+                    layer.above();
+                    let item_h = 34.0 * s;
+                    let pad = 6.0 * s;
+                    let pop_w = (260.0 * s).min(field_w);
+                    let pop_h = pad * 2.0 + matches.len() as f32 * item_h;
+                    let pop = Rect::new(
+                        field_x,
+                        (layout.composer.y - pop_h - 6.0 * s)
+                            .max(layout.header.y + layout.header.height + 4.0 * s),
+                        pop_w,
+                        pop_h,
+                    );
+                    layer.rounded(pop, [10.0 * s; 4], color(0x30425a), layout.screen);
+                    layer.rounded(
+                        Rect::new(pop.x + 1.0, pop.y + 1.0, pop.width - 2.0, pop.height - 2.0),
+                        [9.0 * s; 4],
+                        color(0x131a26),
+                        layout.screen,
+                    );
+                    for (i, member) in matches.into_iter().enumerate() {
+                        let rr = Rect::new(
+                            pop.x + pad,
+                            pop.y + pad + i as f32 * item_h,
+                            pop.width - pad * 2.0,
+                            item_h,
+                        );
+                        let hit = Hit::InsertMention(member.handle.clone());
+                        if i == 0 || self.controls.is_hovered(&hit) {
+                            layer.rounded(
+                                rr,
+                                [6.0 * s; 4],
+                                color(if self.controls.is_hovered(&hit) {
+                                    0x25374e
+                                } else {
+                                    0x1c2736
+                                }),
+                                layout.screen,
+                            );
+                        }
+                        let av_sz = 22.0 * s;
+                        let av_r = Rect::new(
+                            rr.x + 6.0 * s,
+                            rr.y + (rr.height - av_sz) * 0.5,
+                            av_sz,
+                            av_sz,
+                        );
+                        let is_bot = member.kind == MemberKind::Bot;
+                        self.paint_avatar(
+                            &mut layer,
+                            av_r,
+                            &member.handle,
+                            member.avatar_attachment_id.as_deref(),
+                            is_bot,
+                            10.5 * s,
+                            layout.screen,
+                        );
+                        if self.online_members.contains(&member.id) {
+                            let dot = 7.0 * s;
+                            layer.rounded(
+                                Rect::new(
+                                    av_r.x + av_r.width - dot + 1.0 * s,
+                                    av_r.y + av_r.height - dot + 1.0 * s,
+                                    dot,
+                                    dot,
+                                ),
+                                [dot * 0.5; 4],
+                                color(0x3ee080),
+                                layout.screen,
+                            );
+                        }
+                        let label = format!("@{}", member.handle);
+                        let badge_w = if is_bot { 36.0 * s } else { 0.0 };
+                        self.renderer.centered_label_fit(
+                            &mut layer,
+                            &label,
+                            Rect::new(
+                                av_r.x + av_r.width + 8.0 * s,
+                                rr.y,
+                                (rr.width - av_sz - 18.0 * s - badge_w).max(20.0),
+                                rr.height,
+                            ),
+                            13.0 * s,
+                            color(0xe4effc),
+                            false,
+                            false,
+                            layout.screen,
+                        );
+                        if is_bot {
+                            let pill = Rect::new(
+                                rr.x + rr.width - 34.0 * s,
+                                rr.y + (rr.height - 16.0 * s) * 0.5,
+                                28.0 * s,
+                                16.0 * s,
+                            );
+                            layer.rounded(pill, [4.0 * s; 4], color(0x52429c), layout.screen);
+                            self.renderer.centered_label(
+                                &mut layer,
+                                "BOT",
+                                pill,
+                                9.0 * s,
+                                color(0xf0ebff),
+                                true,
+                                true,
+                                layout.screen,
+                            );
+                        }
                         self.hit_rects.push((hit, rr));
                     }
                 }
@@ -10269,11 +10632,14 @@ impl ChadApp for VibecordApp {
                     h.min(layout.screen.height - 24.0 * s)
                 }
                 Modal::Feedback { attachments, .. } => {
-                    if attachments.is_empty() {
+                    let h = if attachments.is_empty() {
                         286.0 * s
+                    } else if attachments.iter().any(Attachment::is_image) {
+                        404.0 * s
                     } else {
                         316.0 * s
-                    }
+                    };
+                    h.min(layout.screen.height - 24.0 * s)
                 }
                 Modal::ConfirmUpload { has_preview, .. } => {
                     if *has_preview {
@@ -10282,6 +10648,7 @@ impl ChadApp for VibecordApp {
                         260.0 * s
                     }
                 }
+                Modal::ConfirmDelete { .. } => 196.0 * s,
                 Modal::EmojiManager { .. } => 520.0 * s.min((layout.screen.height - 40.0 * s) / 520.0),
             };
             let card = Rect::new(
@@ -11183,8 +11550,74 @@ impl ChadApp for VibecordApp {
                     self.hit_rects.push((Hit::ModalField(0), field_rect));
                     let mut next_y = card.y + 206.0 * s;
                     if !attachments.is_empty() {
+                        let has_images = attachments.iter().any(Attachment::is_image);
+                        if has_images {
+                            let thumb_h = 92.0 * s;
+                            let mut ix = card.x + pad;
+                            for (i, att) in attachments.iter().enumerate() {
+                                if !att.is_image() {
+                                    continue;
+                                }
+                                let box_w = if let Some((iw, ih)) = self.renderer.image_size(&att.id) {
+                                    ((iw as f32 / ih.max(1) as f32) * (thumb_h - 8.0 * s))
+                                        .clamp(68.0 * s, fw.min(200.0 * s))
+                                } else {
+                                    112.0 * s
+                                };
+                                if ix + box_w > card.x + card.width - pad + 1.0 && ix > card.x + pad {
+                                    break;
+                                }
+                                let frame = Rect::new(ix, next_y, box_w.min(fw), thumb_h);
+                                layer.rounded(frame, [8.0 * s; 4], color(0x0f141c), card);
+                                if let Some(sz) = self.renderer.image_size(&att.id) {
+                                    let inner = Rect::new(
+                                        frame.x + 4.0 * s,
+                                        frame.y + 4.0 * s,
+                                        frame.width - 8.0 * s,
+                                        frame.height - 8.0 * s,
+                                    );
+                                    layer.image_contain(att.id.clone(), inner, sz, [5.0 * s; 4], frame);
+                                } else {
+                                    self.renderer.centered_label(
+                                        &mut layer,
+                                        &att.filename,
+                                        frame,
+                                        11.0 * s,
+                                        color(0x8c9cb3),
+                                        false,
+                                        true,
+                                        frame,
+                                    );
+                                }
+                                let x_sz = 20.0 * s;
+                                let x_rect = Rect::new(
+                                    frame.x + frame.width - x_sz - 4.0 * s,
+                                    frame.y + 4.0 * s,
+                                    x_sz,
+                                    x_sz,
+                                );
+                                layer.rounded(x_rect, [10.0 * s; 4], color(0x1b2636), card);
+                                self.renderer.centered_label(
+                                    &mut layer,
+                                    "x",
+                                    x_rect,
+                                    11.0 * s,
+                                    color(0xeff5fc),
+                                    true,
+                                    true,
+                                    card,
+                                );
+                                self.hit_rects.push((Hit::RemovePendingAttachment(i), x_rect));
+                                ix += frame.width + 8.0 * s;
+                            }
+                            next_y += thumb_h + 10.0 * s;
+                        }
                         let mut cx = card.x + pad;
+                        let mut drew_chip = false;
                         for (i, att) in attachments.iter().enumerate() {
+                            if has_images && att.is_image() {
+                                continue;
+                            }
                             let chip_text = format!("{} [x]", att.filename);
                             let w =
                                 self.renderer.measure_text(&chip_text, 11.5 * s, false).x + 14.0 * s;
@@ -11202,11 +11635,14 @@ impl ChadApp for VibecordApp {
                             );
                             self.hit_rects.push((Hit::RemovePendingAttachment(i), r));
                             cx += r.width + 6.0 * s;
+                            drew_chip = true;
                             if cx > card.x + card.width - pad - 40.0 * s {
                                 break;
                             }
                         }
-                        next_y += 28.0 * s;
+                        if drew_chip {
+                            next_y += 28.0 * s;
+                        }
                     }
                     if let Some(err) = error.as_deref() {
                         self.renderer.label(
@@ -11387,6 +11823,88 @@ impl ChadApp for VibecordApp {
                         true,
                         card,
                     );
+                }
+                Modal::ConfirmDelete {
+                    author, preview, ..
+                } => {
+                    self.renderer.label(
+                        &mut layer,
+                        "Delete Message",
+                        Vec2::new(card.x + pad, card.y + pad),
+                        16.5 * s,
+                        color(0xeff5fc),
+                        true,
+                        card,
+                    );
+                    self.renderer.label(
+                        &mut layer,
+                        "Are you sure you want to delete this message?",
+                        Vec2::new(card.x + pad, card.y + 46.0 * s),
+                        12.5 * s,
+                        color(0x9fb0c7),
+                        false,
+                        card,
+                    );
+                    let quote = Rect::new(card.x + pad, card.y + 72.0 * s, fw, 54.0 * s);
+                    layer.rounded(quote, [8.0 * s; 4], color(0x111722), card);
+                    self.renderer.label(
+                        &mut layer,
+                        &format!("@{author}"),
+                        Vec2::new(quote.x + 10.0 * s, quote.y + 7.0 * s),
+                        11.5 * s,
+                        color(0x8fd4f8),
+                        true,
+                        quote,
+                    );
+                    self.renderer.centered_label_fit(
+                        &mut layer,
+                        preview,
+                        Rect::new(
+                            quote.x + 10.0 * s,
+                            quote.y + 24.0 * s,
+                            quote.width - 20.0 * s,
+                            24.0 * s,
+                        ),
+                        12.5 * s,
+                        color(0xd2dfee),
+                        false,
+                        false,
+                        quote,
+                    );
+                    let btn_y = card.y + card.height - pad - 34.0 * s;
+                    self.paint_button(
+                        &mut layer,
+                        Hit::ModalCancel,
+                        Rect::new(card.x + pad, btn_y, 92.0 * s, 34.0 * s),
+                        "Cancel",
+                        13.0 * s,
+                        false,
+                        card,
+                    );
+                    let del_rect = Rect::new(
+                        card.x + card.width - pad - 108.0 * s,
+                        btn_y,
+                        108.0 * s,
+                        34.0 * s,
+                    );
+                    let del_hov = self.controls.is_hovered(&Hit::ModalSubmit);
+                    layer.rounded(
+                        del_rect,
+                        [8.0 * s; 4],
+                        color(if del_hov { 0xc9424f } else { 0xa8323e }),
+                        card,
+                    );
+                    self.renderer.centered_label(
+                        &mut layer,
+                        "Delete",
+                        del_rect,
+                        13.5 * s,
+                        color(0xfff5f6),
+                        true,
+                        true,
+                        card,
+                    );
+                    self.hit_rects.push((Hit::ModalSubmit, del_rect));
                 }
                 Modal::EmojiManager {
                     editing_id,
@@ -12652,6 +13170,7 @@ fn active_input_in<'a>(
             Modal::ConnectInvite(_) => None,
             Modal::Feedback { body, .. } => Some(body),
             Modal::ConfirmUpload { caption, .. } => Some(caption),
+            Modal::ConfirmDelete { .. } => None,
             Modal::Settings {
                 focused_field,
                 handle,
@@ -12720,6 +13239,7 @@ fn editor_for_hit_in<'a>(
             },
             Modal::Feedback { body, .. } => Some(body),
             Modal::ConfirmUpload { caption, .. } => Some(caption),
+            Modal::ConfirmDelete { .. } => None,
             Modal::EmojiManager { name, .. } => Some(name),
             _ => None,
         },

@@ -1,5 +1,5 @@
 use crate::icons::Icon;
-use barkdown::{Document, Faces, Preview, Scene, Theme};
+use barkdown::{BlockSpacing, Document, Faces, Preview, Scene, Theme};
 use chad::{Ctx, wgpu};
 use sanscale::{
     Align, AntialiasMode, Color, Draw, FontChainHandle, FontData, Rect, Style, TextQuality,
@@ -1391,6 +1391,52 @@ impl Renderer {
         w
     }
 
+    /// Draws single-line text whose baseline sits at `baseline_y`.
+    pub fn baseline_label(
+        &mut self,
+        layer: &mut Layer,
+        text: &str,
+        x: f32,
+        width: f32,
+        baseline_y: f32,
+        size: f32,
+        color: Color,
+        bold: bool,
+        center_x: bool,
+        clip: Rect,
+    ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let style = Style {
+            chain: if bold { self.ui_bold } else { self.ui_regular },
+            wrap_em: None,
+            align: Align::Left,
+            line_spacing: 1.0,
+        };
+        let Some(block) = self.text.shape_transient(text, &style) else {
+            return 0.0;
+        };
+        let m = self.text.measure(block);
+        let w = m.width_em() * size;
+        let baseline = m.line(0).map_or(m.height_em() * 0.78, |l| l.baseline_em);
+        let draw_x = if center_x {
+            x + (width - w) * 0.5
+        } else {
+            x
+        };
+        let y = baseline_y - baseline * size;
+        layer.draws.push(Draw {
+            block,
+            at: Vec2::new(draw_x, y),
+            size,
+            color,
+            clip: Some(clip),
+            paint: None,
+        });
+        w
+    }
+
     pub fn centered_label_fit(
         &mut self,
         layer: &mut Layer,
@@ -1710,10 +1756,22 @@ impl Renderer {
             }
         }
         let entry = self.markdown.get_mut(key).unwrap();
-        entry
-            .preview
-            .sync(&entry.doc, &mut self.text, self.faces, theme, width, size);
-        entry.preview.height.max(size * 1.25)
+        let style = Style {
+            chain: self.faces.prose[0],
+            wrap_em: Some(width / size),
+            align: Align::Left,
+            line_spacing: 1.15,
+        };
+        entry.preview.sync_styled(
+            &entry.doc,
+            &mut self.text,
+            self.faces,
+            theme,
+            style,
+            size,
+            BlockSpacing::Compact,
+        );
+        entry.preview.height.max(size * 1.15)
     }
 
     pub fn clear_scenes(&mut self) {
@@ -2010,7 +2068,7 @@ impl Renderer {
         alternate_theme: bool,
         clip: Rect,
         offscreen: bool,
-    ) -> f32 {
+    ) -> (f32, Option<f32>) {
         let height = self.markdown_height(key, body, width, size, alternate_theme);
         let sel_range = if offscreen {
             None
@@ -2076,10 +2134,16 @@ impl Renderer {
                 }
             }
         }
+        let first_baseline_y = scene.draws.first().and_then(|d| {
+            self.text
+                .measure(d.block)
+                .line(0)
+                .map(|l| d.at.y + l.baseline_em * d.size)
+        });
         if !offscreen {
             self.scenes.insert(key.to_owned(), (scene, clip));
         }
-        height
+        (height, first_baseline_y)
     }
 
     pub fn hit_markdown_link(&self, key: &str, point: Vec2) -> Option<String> {
