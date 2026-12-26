@@ -204,20 +204,14 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
     if let Ok(dir) = std::env::var("VIBENET_DUMP_SCREENSHOTS") {
         let dir = std::path::PathBuf::from(dir);
         let _ = std::fs::create_dir_all(&dir);
-        image::save_buffer(
+        std::fs::write(
             dir.join("chat.png"),
-            &chat_rgba,
-            1180,
-            740,
-            image::ColorType::Rgba8,
+            vibecord_client::img::encode_png(1180, 740, &chat_rgba).expect("encode chat.png"),
         )
         .expect("save chat.png");
-        image::save_buffer(
+        std::fs::write(
             dir.join("forum.png"),
-            &forum_rgba,
-            1180,
-            740,
-            image::ColorType::Rgba8,
+            vibecord_client::img::encode_png(1180, 740, &forum_rgba).expect("encode forum.png"),
         )
         .expect("save forum.png");
     }

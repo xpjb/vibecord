@@ -43,10 +43,83 @@ mod imp {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 
+    #[cfg(not(target_os = "android"))]
+    pub fn pick_file(images_only: bool) -> Option<std::path::PathBuf> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let mut dialog = rfd::FileDialog::new();
+            if images_only {
+                dialog = dialog.add_filter(
+                    "Images",
+                    &["png", "jpg", "jpeg", "webp", "gif", "avif", "bmp"],
+                );
+            }
+            dialog.pick_file()
+        }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+        {
+            let mut z = std::process::Command::new("zenity");
+            z.arg("--file-selection");
+            if images_only {
+                z.arg("--file-filter=Images | *.png *.jpg *.jpeg *.webp *.gif *.avif *.bmp");
+            }
+            match z.output() {
+                Ok(out) => {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    return (out.status.success() && !s.is_empty()).then(|| s.into());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+            let mut k = std::process::Command::new("kdialog");
+            k.args(["--getopenfilename", "."]);
+            if images_only {
+                k.arg("Images (*.png *.jpg *.jpeg *.webp *.gif *.avif *.bmp)");
+            }
+            let out = k.output().ok()?;
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            (out.status.success() && !s.is_empty()).then(|| s.into())
+        }
+    }
+
     pub fn save_file(filename: &str, _mime: &str, bytes: &[u8]) -> Result<String, String> {
         #[cfg(not(target_os = "android"))]
         {
-            if let Some(path) = rfd::FileDialog::new().set_file_name(filename).save_file() {
+            let chosen: Option<std::path::PathBuf> = {
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                {
+                    rfd::FileDialog::new().set_file_name(filename).save_file()
+                }
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+                {
+                    match std::process::Command::new("zenity")
+                        .args([
+                            "--file-selection",
+                            "--save",
+                            "--confirm-overwrite",
+                            &format!("--filename={filename}"),
+                        ])
+                        .output()
+                    {
+                        Ok(out) => {
+                            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                            (out.status.success() && !s.is_empty()).then(|| s.into())
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            std::process::Command::new("kdialog")
+                                .args(["--getsavefilename", filename])
+                                .output()
+                                .ok()
+                                .and_then(|out| {
+                                    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                                    (out.status.success() && !s.is_empty()).then(|| s.into())
+                                })
+                        }
+                        Err(_) => None,
+                    }
+                }
+            };
+            if let Some(path) = chosen {
                 std::fs::write(&path, bytes).map_err(|e| format!("Save failed: {e}"))?;
                 return Ok(format!("Saved {}", path.display()));
             }
@@ -168,11 +241,9 @@ mod imp {
                     _ => return,
                 },
             };
-            if let Ok(img) = image::load_from_memory(&png) {
-                let rgba = img.to_rgba8();
-                let (w, h) = rgba.dimensions();
-                if w > 0 && h > 0 {
-                    on_ready(id, w, h, rgba.into_raw(), duration);
+            if let Ok(decoded) = crate::img::decode_rgba(&png) {
+                if decoded.width > 0 && decoded.height > 0 {
+                    on_ready(id, decoded.width, decoded.height, decoded.data, duration);
                 }
             }
         });
@@ -183,44 +254,117 @@ mod imp {
     }
 
     pub fn read_clipboard_png() -> Option<Vec<u8>> {
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "windows")]
         {
-            if let Ok(mut cb) = arboard::Clipboard::new()
-                && let Ok(img) = cb.get_image()
-                && let Some(buf) = image::RgbaImage::from_raw(
-                    img.width as u32,
-                    img.height as u32,
-                    img.bytes.into_owned(),
-                )
-            {
-                let mut png = Vec::new();
-                if image::DynamicImage::ImageRgba8(buf)
-                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-                    .is_ok()
-                {
-                    return Some(png);
+            use windows_sys::Win32::System::DataExchange::{
+                CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+            };
+            use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+            const CF_DIB: u32 = 8;
+            unsafe {
+                if OpenClipboard(std::ptr::null_mut()) == 0 {
+                    return None;
                 }
+                let png_name: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
+                let png_fmt = RegisterClipboardFormatW(png_name.as_ptr());
+                let mut result = None;
+                if png_fmt != 0 {
+                    let h = GetClipboardData(png_fmt);
+                    if !h.is_null() {
+                        let sz = GlobalSize(h);
+                        let ptr = GlobalLock(h) as *const u8;
+                        if !ptr.is_null() && sz > 8 {
+                            result = Some(std::slice::from_raw_parts(ptr, sz).to_vec());
+                        }
+                        if !ptr.is_null() {
+                            GlobalUnlock(h);
+                        }
+                    }
+                }
+                if result.is_none() {
+                    let h = GetClipboardData(CF_DIB);
+                    if !h.is_null() {
+                        let sz = GlobalSize(h);
+                        let ptr = GlobalLock(h) as *const u8;
+                        if !ptr.is_null() && sz >= 40 {
+                            let dib = std::slice::from_raw_parts(ptr, sz);
+                            let hdr_size = u32::from_le_bytes(dib[0..4].try_into().unwrap()) as usize;
+                            let w = i32::from_le_bytes(dib[4..8].try_into().unwrap());
+                            let h_signed = i32::from_le_bytes(dib[8..12].try_into().unwrap());
+                            let bpp = u16::from_le_bytes(dib[14..16].try_into().unwrap());
+                            let comp = u32::from_le_bytes(dib[16..20].try_into().unwrap());
+                            if hdr_size >= 40 && w > 0 && h_signed != 0 && (bpp == 32 || bpp == 24) && (comp == 0 || comp == 3) {
+                                let w = w as u32;
+                                let h_abs = h_signed.unsigned_abs();
+                                let top_down = h_signed < 0;
+                                let masks_extra = if comp == 3 && hdr_size == 40 { 12 } else { 0 };
+                                let pixel_off = hdr_size + masks_extra;
+                                let stride = ((w as usize * (bpp as usize / 8)) + 3) & !3;
+                                if pixel_off + stride * h_abs as usize <= dib.len() {
+                                    let pixels = &dib[pixel_off..];
+                                    let mut rgba = vec![0u8; w as usize * h_abs as usize * 4];
+                                    let mut has_nonzero_alpha = false;
+                                    for y in 0..h_abs as usize {
+                                        let src_y = if top_down { y } else { h_abs as usize - 1 - y };
+                                        let row = &pixels[src_y * stride..src_y * stride + stride];
+                                        for x in 0..w as usize {
+                                            let di = (y * w as usize + x) * 4;
+                                            if bpp == 32 {
+                                                let si = x * 4;
+                                                let a = row[si + 3];
+                                                if a != 0 {
+                                                    has_nonzero_alpha = true;
+                                                }
+                                                rgba[di] = row[si + 2];
+                                                rgba[di + 1] = row[si + 1];
+                                                rgba[di + 2] = row[si];
+                                                rgba[di + 3] = a;
+                                            } else {
+                                                let si = x * 3;
+                                                rgba[di] = row[si + 2];
+                                                rgba[di + 1] = row[si + 1];
+                                                rgba[di + 2] = row[si];
+                                                rgba[di + 3] = 255;
+                                            }
+                                        }
+                                    }
+                                    if bpp == 32 && !has_nonzero_alpha {
+                                        for px in rgba.chunks_exact_mut(4) {
+                                            px[3] = 255;
+                                        }
+                                    }
+                                    result = crate::img::encode_png(w, h_abs, &rgba).ok();
+                                }
+                            }
+                        }
+                        if !ptr.is_null() {
+                            GlobalUnlock(h);
+                        }
+                    }
+                }
+                CloseClipboard();
+                return result;
             }
-            #[cfg(all(unix, not(target_os = "macos")))]
+        }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+        {
+            let try_img = |prog: &str, args: &[&str]| -> Option<Vec<u8>> {
+                let out = std::process::Command::new(prog).args(args).output().ok()?;
+                (out.status.success() && out.stdout.len() > 8).then_some(out.stdout)
+            };
+            if std::env::var_os("WAYLAND_DISPLAY").is_some()
+                && let Some(bytes) = try_img("wl-paste", &["--type", "image/png"])
             {
-                let try_img = |prog: &str, args: &[&str]| -> Option<Vec<u8>> {
-                    let out = std::process::Command::new(prog).args(args).output().ok()?;
-                    (out.status.success() && out.stdout.len() > 8).then_some(out.stdout)
-                };
-                if std::env::var_os("WAYLAND_DISPLAY").is_some()
-                    && let Some(bytes) = try_img("wl-paste", &["--type", "image/png"])
-                {
-                    return Some(bytes);
-                }
-                if let Some(bytes) =
-                    try_img("xclip", &["-o", "-selection", "clipboard", "-t", "image/png"])
-                {
-                    return Some(bytes);
-                }
+                return Some(bytes);
+            }
+            if let Some(bytes) =
+                try_img("xclip", &["-o", "-selection", "clipboard", "-t", "image/png"])
+            {
+                return Some(bytes);
             }
             None
         }
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "macos"))]
         {
             None
         }
@@ -778,6 +922,8 @@ pub use imp::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use imp::no_window_cmd;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub use imp::pick_file;
 #[cfg(target_arch = "wasm32")]
 pub use imp::{
     blur_web_ime, close_web_video_viewer, configure_web_ime, configure_web_media, decode_web_image,

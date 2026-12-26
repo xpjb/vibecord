@@ -86,6 +86,7 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     );
     let info: vibecord_proto::ServerInfo = info_resp.json().await.unwrap();
     assert_eq!(info.protocol_version, vibecord_proto::PROTOCOL_VERSION);
+    assert_eq!(info.server_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(info.server_name, "Leeknet");
     let rel_html = http
         .get(format!("{pub_url}/releases"))

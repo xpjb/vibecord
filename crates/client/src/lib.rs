@@ -3,6 +3,7 @@ mod android;
 pub mod app;
 pub mod editor;
 pub mod icons;
+pub mod img;
 pub mod net;
 pub mod platform;
 pub mod render;
@@ -24,18 +25,15 @@ use chad::{Config, RedrawMode};
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn run_native() -> Result<(), String> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     updater::cleanup_old_binary();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let icon = image::load_from_memory(include_bytes!("../../../assets/icon-64.png"))
+    let icon = img::decode_rgba(include_bytes!("../../../assets/icon-64.png"))
         .ok()
-        .map(|img| {
-            let rgba = img.to_rgba8();
-            let (width, height) = rgba.dimensions();
-            chad::AppIcon {
-                rgba: rgba.into_raw(),
-                width,
-                height,
-            }
+        .map(|decoded| chad::AppIcon {
+            rgba: decoded.data,
+            width: decoded.width,
+            height: decoded.height,
         });
     let cfg = Config {
         title: "Vibecord".into(),

@@ -345,6 +345,8 @@ pub struct DeviceInfo {
 pub struct ServerInfo {
     #[serde(default = "default_protocol_version")]
     pub protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
     pub server_name: String,
     pub public_url: String,
     #[serde(default)]

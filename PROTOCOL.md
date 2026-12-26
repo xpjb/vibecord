@@ -10,7 +10,8 @@ Want a protocol change or addition for a third-party client? Open a PR against [
 
 ## 1. Versioning & Compatibility
 
-- `PROTOCOL_VERSION` (currently `1`) is returned by `GET /api/info` (`ServerInfo.protocol_version`) and `ServerFrame::Hello.protocol_version`.
+- `PROTOCOL_VERSION` (currently `1`) is returned by `GET /api/info` (`ServerInfo.protocol_version`) and `ServerFrame::Hello.protocol_version`. It only increments on wire-breaking changes (`vibecord-proto` crate major tracks `PROTOCOL_VERSION`).
+- `vibecord-server` (`ServerInfo.server_version`) and `vibecord-client` are versioned independently of each other and of `PROTOCOL_VERSION`.
 - Clients MUST ignore unknown JSON fields and unknown `ServerFrame` variants so servers can add optional features without breaking third-party clients.
 - All public `/api/*` routes return CORS headers (`Access-Control-Allow-Origin: *`, `OPTIONS` preflight -> `204`) so third-party web clients work cross-origin.
 

@@ -1413,17 +1413,11 @@ impl VibecordApp {
         self.upload_target = target;
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         {
-            let mut dialog = rfd::FileDialog::new();
-            if matches!(
+            let images_only = matches!(
                 target,
                 UploadTarget::Avatar | UploadTarget::ForumThumbnail | UploadTarget::CustomEmoji
-            ) {
-                dialog = dialog.add_filter(
-                    "Images",
-                    &["png", "jpg", "jpeg", "webp", "gif", "avif", "bmp"],
-                );
-            }
-            if let Some(path) = dialog.pick_file() {
+            );
+            if let Some(path) = crate::platform::pick_file(images_only) {
                 if let Ok(bytes) = std::fs::read(&path) {
                     let filename = path
                         .file_name()
@@ -14501,119 +14495,114 @@ fn process_emoji_image(
     remove_bg: bool,
     tolerance: u8,
 ) -> Result<(Vec<u8>, &'static str, &'static str), String> {
-    use image::AnimationDecoder;
     // Animated GIF path: preserve animation while downscaling cleanly and keying corners.
     if raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a") {
-        if let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(raw)) {
-            if let Ok(frames) = dec.into_frames().collect_frames() {
-                if frames.len() > 1 {
-                    const MAX_GIF_DIM: u32 = 160;
-                    const MAX_GIF_FRAMES: usize = 90;
-                    let stride = (frames.len() + MAX_GIF_FRAMES - 1) / MAX_GIF_FRAMES;
-                    let f0 = frames[0].buffer();
-                    let (sw, sh) = f0.dimensions();
-                    let (tw, th) = if sw > MAX_GIF_DIM || sh > MAX_GIF_DIM {
-                        let scale = (MAX_GIF_DIM as f32 / sw.max(sh) as f32).min(1.0);
-                        (
-                            ((sw as f32 * scale).round() as u32).max(1),
-                            ((sh as f32 * scale).round() as u32).max(1),
+        if let Ok((sw, sh, frames)) = crate::img::decode_gif(raw, 240, 48 * 1024 * 1024) {
+            if frames.len() > 1 {
+                const MAX_GIF_DIM: u32 = 160;
+                const MAX_GIF_FRAMES: usize = 90;
+                let stride = (frames.len() + MAX_GIF_FRAMES - 1) / MAX_GIF_FRAMES;
+                let (tw, th) = if sw > MAX_GIF_DIM || sh > MAX_GIF_DIM {
+                    let scale = (MAX_GIF_DIM as f32 / sw.max(sh) as f32).min(1.0);
+                    (
+                        ((sw as f32 * scale).round() as u32).max(1),
+                        ((sh as f32 * scale).round() as u32).max(1),
+                    )
+                } else {
+                    (sw, sh)
+                };
+                let mut bg_rgb = None;
+                if remove_bg {
+                    let f0 = &frames[0].rgba;
+                    let mut sum = [0u32; 3];
+                    let mut cnt = 0u32;
+                    for (cx, cy) in [
+                        (0, 0),
+                        (sw.saturating_sub(1), 0),
+                        (0, sh.saturating_sub(1)),
+                        (sw.saturating_sub(1), sh.saturating_sub(1)),
+                    ] {
+                        let i = (cy as usize * sw as usize + cx as usize) * 4;
+                        if f0[i + 3] > 200 {
+                            sum[0] += f0[i] as u32;
+                            sum[1] += f0[i + 1] as u32;
+                            sum[2] += f0[i + 2] as u32;
+                            cnt += 1;
+                        }
+                    }
+                    if cnt > 0 {
+                        bg_rgb = Some([
+                            (sum[0] / cnt) as u8,
+                            (sum[1] / cnt) as u8,
+                            (sum[2] / cnt) as u8,
+                        ]);
+                    }
+                }
+                let mut out_frames = Vec::with_capacity((frames.len() + stride - 1) / stride);
+                for (idx, frame) in frames.into_iter().enumerate() {
+                    if idx % stride != 0 {
+                        continue;
+                    }
+                    let mut buf = if tw != sw || th != sh {
+                        crate::img::resize_rgba(
+                            sw,
+                            sh,
+                            &frame.rgba,
+                            tw,
+                            th,
+                            crate::img::Filter::Lanczos3,
                         )
                     } else {
-                        (sw, sh)
+                        frame.rgba
                     };
-                    let mut bg_rgb = None;
                     if remove_bg {
-                        let mut sum = [0u32; 3];
-                        let mut cnt = 0u32;
-                        for (cx, cy) in [
-                            (0, 0),
-                            (sw.saturating_sub(1), 0),
-                            (0, sh.saturating_sub(1)),
-                            (sw.saturating_sub(1), sh.saturating_sub(1)),
-                        ] {
-                            let p = f0.get_pixel(cx, cy).0;
-                            if p[3] > 200 {
-                                sum[0] += p[0] as u32;
-                                sum[1] += p[1] as u32;
-                                sum[2] += p[2] as u32;
-                                cnt += 1;
-                            }
-                        }
-                        if cnt > 0 {
-                            bg_rgb = Some([
-                                (sum[0] / cnt) as u8,
-                                (sum[1] / cnt) as u8,
-                                (sum[2] / cnt) as u8,
-                            ]);
-                        }
+                        remove_corner_bg(tw, th, &mut buf, bg_rgb, tolerance);
                     }
-                    let mut out_frames = Vec::with_capacity((frames.len() + stride - 1) / stride);
-                    for (idx, frame) in frames.into_iter().enumerate() {
-                        if idx % stride != 0 {
-                            continue;
-                        }
-                        let (num, den) = frame.delay().numer_denom_ms();
-                        let delay = image::Delay::from_numer_denom_ms(
-                            num.saturating_mul(stride as u32),
-                            den.max(1),
-                        );
-                        let mut buf = if tw != sw || th != sh {
-                            image::imageops::resize(
-                                frame.buffer(),
-                                tw,
-                                th,
-                                image::imageops::FilterType::Lanczos3,
-                            )
-                        } else {
-                            frame.into_buffer()
-                        };
-                        if remove_bg {
-                            remove_corner_bg(&mut buf, bg_rgb, tolerance);
-                        }
-                        out_frames.push(image::Frame::from_parts(buf, 0, 0, delay));
-                    }
-                    let mut out = Vec::new();
-                    {
-                        let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut out, 10);
-                        enc.set_repeat(image::codecs::gif::Repeat::Infinite)
-                            .map_err(|e| format!("GIF encode failed: {e}"))?;
-                        enc.encode_frames(out_frames)
-                            .map_err(|e| format!("GIF encode failed: {e}"))?;
-                    }
-                    return Ok((out, "emoji.gif", "image/gif"));
+                    out_frames.push(crate::img::GifFrame {
+                        rgba: buf,
+                        delay_ms: frame.delay_ms.saturating_mul(stride as u32),
+                    });
                 }
+                let out = crate::img::encode_gif(tw, th, &out_frames, 10)?;
+                return Ok((out, "emoji.gif", "image/gif"));
             }
         }
     }
 
-    let img = image::load_from_memory(raw)
-        .map_err(|_| "Unsupported or corrupted image (use PNG, WebP, JPG, or GIF)".to_owned())?
-        .to_rgba8();
+    let decoded = crate::img::decode_rgba(raw)?;
     const MAX_STATIC_DIM: u32 = 256;
-    let (sw, sh) = img.dimensions();
-    let mut img = if sw > MAX_STATIC_DIM || sh > MAX_STATIC_DIM {
+    let (sw, sh) = (decoded.width, decoded.height);
+    let (tw, th, mut rgba) = if sw > MAX_STATIC_DIM || sh > MAX_STATIC_DIM {
         let scale = (MAX_STATIC_DIM as f32 / sw.max(sh) as f32).min(1.0);
         let tw = ((sw as f32 * scale).round() as u32).max(1);
         let th = ((sh as f32 * scale).round() as u32).max(1);
-        image::imageops::resize(&img, tw, th, image::imageops::FilterType::Lanczos3)
+        let resized = crate::img::resize_rgba(
+            sw,
+            sh,
+            &decoded.data,
+            tw,
+            th,
+            crate::img::Filter::Lanczos3,
+        );
+        (tw, th, resized)
     } else {
-        img
+        (sw, sh, decoded.data)
     };
     if remove_bg {
-        remove_corner_bg(&mut img, None, tolerance);
+        remove_corner_bg(tw, th, &mut rgba, None, tolerance);
     }
-    let mut out = Vec::new();
-    image::DynamicImage::ImageRgba8(img)
-        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    let out = crate::img::encode_png(tw, th, &rgba)?;
     Ok((out, "emoji.png", "image/png"))
 }
 
-fn remove_corner_bg(img: &mut image::RgbaImage, fixed_bg: Option<[u8; 3]>, tolerance: u8) {
-    let (w, h) = img.dimensions();
+fn remove_corner_bg(w: u32, h: u32, rgba: &mut [u8], fixed_bg: Option<[u8; 3]>, tolerance: u8) {
     if w == 0 || h == 0 {
         return;
     }
+    let px_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = (y as usize * w as usize + x as usize) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
     let bg = if let Some(c) = fixed_bg {
         c
     } else {
@@ -14625,7 +14614,7 @@ fn remove_corner_bg(img: &mut image::RgbaImage, fixed_bg: Option<[u8; 3]>, toler
             (0, h - 1),
             (w - 1, h - 1),
         ] {
-            let p = img.get_pixel(cx, cy).0;
+            let p = px_at(rgba, cx, cy);
             if p[3] > 200 {
                 sum[0] += p[0] as u32;
                 sum[1] += p[1] as u32;
@@ -14653,28 +14642,32 @@ fn remove_corner_bg(img: &mut image::RgbaImage, fixed_bg: Option<[u8; 3]>, toler
 
     let mut visited = vec![false; (w * h) as usize];
     let mut queue = std::collections::VecDeque::new();
-    let push_seed = |x: u32, y: u32, visited: &mut [bool], queue: &mut std::collections::VecDeque<(u32, u32)>| {
+    let push_seed = |x: u32,
+                     y: u32,
+                     rgba: &[u8],
+                     visited: &mut [bool],
+                     queue: &mut std::collections::VecDeque<(u32, u32)>| {
         let idx = (y * w + x) as usize;
         if visited[idx] {
             return;
         }
-        let p = img.get_pixel(x, y).0;
+        let p = px_at(rgba, x, y);
         if p[3] < 16 || dist_of(p) <= tol_f {
             visited[idx] = true;
             queue.push_back((x, y));
         }
     };
     for x in 0..w {
-        push_seed(x, 0, &mut visited, &mut queue);
-        push_seed(x, h - 1, &mut visited, &mut queue);
+        push_seed(x, 0, rgba, &mut visited, &mut queue);
+        push_seed(x, h - 1, rgba, &mut visited, &mut queue);
     }
     for y in 0..h {
-        push_seed(0, y, &mut visited, &mut queue);
-        push_seed(w - 1, y, &mut visited, &mut queue);
+        push_seed(0, y, rgba, &mut visited, &mut queue);
+        push_seed(w - 1, y, rgba, &mut visited, &mut queue);
     }
 
     while let Some((x, y)) = queue.pop_front() {
-        img.get_pixel_mut(x, y).0[3] = 0;
+        rgba[(y as usize * w as usize + x as usize) * 4 + 3] = 0;
         let nbrs = [
             (x.wrapping_sub(1), y, x > 0),
             (x + 1, y, x + 1 < w),
@@ -14689,7 +14682,7 @@ fn remove_corner_bg(img: &mut image::RgbaImage, fixed_bg: Option<[u8; 3]>, toler
             if visited[nidx] {
                 continue;
             }
-            let p = img.get_pixel(nx, ny).0;
+            let p = px_at(rgba, nx, ny);
             if p[3] < 16 || dist_of(p) <= tol_f {
                 visited[nidx] = true;
                 queue.push_back((nx, ny));
@@ -14728,15 +14721,16 @@ fn remove_corner_bg(img: &mut image::RgbaImage, fixed_bg: Option<[u8; 3]>, toler
             if !touches_bg {
                 continue;
             }
-            let px = img.get_pixel_mut(x, y);
-            let d = dist_of(px.0);
+            let i = idx * 4;
+            let p = [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
+            let d = dist_of(p);
             if d < feather_hi {
                 let t = ((d - feather_lo) / (feather_hi - feather_lo).max(1.0)).clamp(0.0, 1.0);
-                px.0[3] = (px.0[3] as f32 * t).round() as u8;
+                rgba[i + 3] = (p[3] as f32 * t).round() as u8;
                 if t > 0.15 && t < 0.98 {
                     for c in 0..3 {
-                        let fg = (px.0[c] as f32 - (1.0 - t) * bg[c] as f32) / t;
-                        px.0[c] = fg.clamp(0.0, 255.0).round() as u8;
+                        let fg = (p[c] as f32 - (1.0 - t) * bg[c] as f32) / t;
+                        rgba[i + c] = fg.clamp(0.0, 255.0).round() as u8;
                     }
                 }
             }
@@ -14757,25 +14751,24 @@ mod tests {
 
     #[test]
     fn process_emoji_image_resamples_and_removes_corner_bg() {
-        let mut src = image::RgbaImage::from_pixel(600, 400, image::Rgba([255, 255, 255, 255]));
+        let mut src = vec![255u8; 600 * 400 * 4];
         for y in 120..280 {
             for x in 180..420 {
-                src.put_pixel(x, y, image::Rgba([20, 180, 240, 255]));
+                let i = (y * 600 + x) * 4;
+                src[i..i + 4].copy_from_slice(&[20, 180, 240, 255]);
             }
         }
-        let mut raw = Vec::new();
-        image::DynamicImage::ImageRgba8(src)
-            .write_to(&mut std::io::Cursor::new(&mut raw), image::ImageFormat::Png)
-            .unwrap();
+        let raw = crate::img::encode_png(600, 400, &src).unwrap();
 
         let (out, filename, mime) = process_emoji_image(&raw, true, 18).unwrap();
         assert_eq!(filename, "emoji.png");
         assert_eq!(mime, "image/png");
-        let decoded = image::load_from_memory(&out).unwrap().to_rgba8();
-        assert_eq!(decoded.width(), 256);
-        assert!(decoded.height() <= 256);
-        assert_eq!(decoded.get_pixel(0, 0).0[3], 0);
-        assert_eq!(decoded.get_pixel(128, decoded.height() / 2).0[3], 255);
+        let decoded = crate::img::decode_rgba(&out).unwrap();
+        assert_eq!(decoded.width, 256);
+        assert!(decoded.height <= 256);
+        assert_eq!(decoded.data[3], 0);
+        let mid = ((decoded.height / 2) as usize * decoded.width as usize + 128) * 4;
+        assert_eq!(decoded.data[mid + 3], 255);
     }
 
     #[test]

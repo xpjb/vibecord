@@ -33,3 +33,4 @@ barkdown = { path = "../barkdown" }
 [profile.release]
 strip = true
 lto = "thin"
+panic = "abort"

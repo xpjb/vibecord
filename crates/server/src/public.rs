@@ -82,6 +82,7 @@ async fn api_cors(req: Request, next: Next) -> Response {
 async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
     Json(ServerInfo {
         protocol_version: PROTOCOL_VERSION,
+        server_version: Some(env!("CARGO_PKG_VERSION").into()),
         server_name: state.server_name.clone(),
         public_url: state.public_url.clone(),
         auth_modes: vec!["invite".into(), "passphrase".into()],
@@ -1205,12 +1206,13 @@ async fn serve_releases_index(State(state): State<Arc<AppState>>) -> Response {
 </head>
 <body>
 <h1>{heading}</h1>
-<p><a href="{base_url}/">web client</a> | <a href="https://github.com/xpjb/vibecord">github</a> | protocol v{proto}</p>
+<p><a href="{base_url}/">web client</a> | <a href="https://github.com/xpjb/vibecord">github</a> | server v{server_ver} | protocol v{proto}</p>
 <ul>
 {rows}
 </ul>
 </body>
 </html>"#,
+        server_ver = env!("CARGO_PKG_VERSION"),
         proto = PROTOCOL_VERSION,
     );
 

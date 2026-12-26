@@ -942,31 +942,14 @@ impl Renderer {
             return true;
         }
         if encoded.len() >= 6 && (&encoded[..6] == b"GIF89a" || &encoded[..6] == b"GIF87a") {
-            use image::AnimationDecoder;
-            if let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(encoded)) {
-                let mut frames = Vec::new();
-                let mut total_bytes = 0usize;
-                let mut dims = (0u32, 0u32);
-                for frame_res in dec.into_frames() {
-                    let Ok(frame) = frame_res else { break };
-                    let (num, den) = frame.delay().numer_denom_ms();
-                    let delay_ms = if den == 0 { 100.0 } else { (num as f64 / den as f64).max(20.0) };
-                    let buf = frame.into_buffer();
-                    let (w, h) = buf.dimensions();
-                    if w == 0 || h == 0 {
-                        continue;
-                    }
-                    dims = (w, h);
-                    let raw = buf.into_raw();
-                    total_bytes += raw.len();
-                    frames.push((raw, delay_ms / 1000.0));
-                    if frames.len() >= 120 || total_bytes >= 24 * 1024 * 1024 {
-                        break;
-                    }
-                }
+            if let Ok((w, h, gif_frames)) = crate::img::decode_gif(encoded, 120, 24 * 1024 * 1024) {
                 let max_dim = ctx.device.limits().max_texture_dimension_2d.max(1);
-                if !frames.is_empty() && dims.0 > 0 && dims.1 > 0 && dims.0 <= max_dim && dims.1 <= max_dim {
-                    self.upload_rgba(ctx, id.clone(), dims.0, dims.1, &frames[0].0);
+                if !gif_frames.is_empty() && w > 0 && h > 0 && w <= max_dim && h <= max_dim {
+                    let frames: Vec<(Vec<u8>, f64)> = gif_frames
+                        .into_iter()
+                        .map(|f| (f.rgba, f.delay_ms as f64 / 1000.0))
+                        .collect();
+                    self.upload_rgba(ctx, id.clone(), w, h, &frames[0].0);
                     if frames.len() > 1 {
                         let first_delay = frames[0].1;
                         self.gifs.insert(
@@ -975,7 +958,7 @@ impl Renderer {
                                 frames,
                                 current: 0,
                                 next_at: first_delay,
-                                size: dims,
+                                size: (w, h),
                             },
                         );
                     }
@@ -983,15 +966,13 @@ impl Renderer {
                 }
             }
         }
-        let Ok(img) = image::load_from_memory(encoded) else {
+        let Ok(decoded) = crate::img::decode_rgba(encoded) else {
             return false;
         };
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        if w == 0 || h == 0 {
+        if decoded.width == 0 || decoded.height == 0 {
             return false;
         }
-        self.upload_rgba(ctx, id, w, h, &rgba);
+        self.upload_rgba(ctx, id, decoded.width, decoded.height, &decoded.data);
         true
     }
 
@@ -1005,16 +986,14 @@ impl Renderer {
             let scale = (max_dim as f32 / w as f32).min(max_dim as f32 / h as f32);
             let nw = ((w as f32 * scale).floor() as u32).clamp(1, max_dim);
             let nh = ((h as f32 * scale).floor() as u32).clamp(1, max_dim);
-            let Some(src) = image::RgbaImage::from_raw(
+            resized_buf = crate::img::resize_rgba(
                 w,
                 h,
-                rgba[..(w as usize) * (h as usize) * 4].to_vec(),
-            ) else {
-                return;
-            };
-            resized_buf =
-                image::imageops::resize(&src, nw, nh, image::imageops::FilterType::Triangle)
-                    .into_raw();
+                &rgba[..(w as usize) * (h as usize) * 4],
+                nw,
+                nh,
+                crate::img::Filter::Bilinear,
+            );
             (nw, nh, resized_buf.as_slice())
         } else {
             (w, h, &rgba[..(w as usize) * (h as usize) * 4])
@@ -1090,11 +1069,11 @@ impl Renderer {
     }
 
     pub fn update_stream_frame(&mut self, ctx: &Ctx, device_id: &str, encoded: &[u8]) -> bool {
-        let Ok(img) = image::load_from_memory(encoded) else {
+        let Ok(decoded) = crate::img::decode_rgba(encoded) else {
             return false;
         };
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
+        let (w, h) = (decoded.width, decoded.height);
+        let rgba = decoded.data;
         if w == 0 || h == 0 {
             return false;
         }

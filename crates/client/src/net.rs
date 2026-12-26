@@ -150,6 +150,8 @@ mod imp {
 
     impl NetClient {
         pub fn new(waker: Waker) -> Self {
+            #[cfg(not(target_os = "android"))]
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let (cmd_tx, mut cmd_rx) = async_mpsc::unbounded_channel::<NetCommand>();
             let (ev_tx, ev_rx) = mpsc::channel::<NetEvent>();
 
