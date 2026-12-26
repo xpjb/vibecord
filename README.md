@@ -1,11 +1,11 @@
-# Ripcord
+# Vibecord
 
-Single-node Discord replacement built in Rust (originally prototyped as `vibenet`).
+Single-node Discord replacement built in Rust.
 
-- **Public surface**: single binary (`vibenetd`) behind Caddy for public TLS, serving the WebSocket wire protocol, attachment API, and the compiled WASM WebGPU client.
-- **Admin surface**: separate local / Tailnet-only port (`--admin-listen`) with a built-in dashboard for one-time invite links (`/#invite=...`), device pairing, instant revocation, and `text` / `forum` channel management.
-- **Client**: one paint-walk + handle-event codebase (`chad` + `sanscale` grayscale text quality + `barkdown` without `syntect`) compiling to both native desktop (multi-server) and WebGPU WASM.
-- **First-class bots**: bots redeem a bot invite and speak the exact same WebSocket wire protocol as human clients.
+- **Public surface**: single binary (`vibenetd`) behind Caddy for TLS, serving the WebSocket wire protocol, attachment API, native release downloads, and the compiled WebGPU WASM client.
+- **Admin surface**: separate local / Tailnet-only port (`--admin-listen`) with a built-in dashboard for one-time invite links (`/#invite=...`), device pairing, instant revocation, feedback triage, and `text` / `forum` / `voice` channel management.
+- **Client**: one codebase (`chad` + `sanscale` + `barkdown`) compiling to Linux, Windows, Android, and WebGPU WASM, with text/forum channels, threads, attachments, custom emojis (static + animated GIF), and voice/screen-share.
+- **Third-party clients & bots**: bots and external clients speak the same HTTP + WebSocket JSON wire protocol defined in [crates/proto/src/lib.rs](crates/proto/src/lib.rs) and [crates/server/src/public.rs](crates/server/src/public.rs).
 
 ## Build Web Client & Run Server
 
@@ -19,10 +19,14 @@ cargo run -p vibenet-server -- \
 
 Open `http://127.0.0.1:8081` (or your Tailnet admin address) to create channels and generate one-time user/bot invites. Front `127.0.0.1:8080` with Caddy using [deploy/Caddyfile.example](deploy/Caddyfile.example).
 
-## Native Desktop Client
+## Native & Mobile Clients
 
 ```sh
+# Desktop (Linux / Windows)
 cargo run -p vibenet-client --bin vibenet
+
+# Android APK
+./scripts/build-android.sh
 ```
 
 ## Bot Examples (Including Qwenbot)
