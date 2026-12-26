@@ -18,6 +18,8 @@ struct ReleaseAsset {
     file: String,
     #[serde(default)]
     sha256: String,
+    #[serde(default)]
+    size: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -25,6 +27,7 @@ pub struct UpdateAvailable {
     pub version: String,
     pub download_url: String,
     pub sha256: Option<String>,
+    pub size: u64,
     pub can_self_replace: bool,
 }
 
@@ -161,6 +164,7 @@ mod imp {
                                 let sha256 = asset
                                     .map(|a| a.sha256.trim().to_owned())
                                     .filter(|s| !s.is_empty());
+                                let size = asset.map_or(0, |a| a.size);
 
                                 #[cfg(not(target_os = "android"))]
                                 let can_self_replace = asset.is_some()
@@ -183,6 +187,7 @@ mod imp {
                                     version: manifest.version,
                                     download_url,
                                     sha256,
+                                    size,
                                     can_self_replace,
                                 })
                             })
@@ -249,7 +254,11 @@ mod imp {
                                         resp.status().as_u16()
                                     ));
                                 }
-                                let total = resp.content_length().unwrap_or(0);
+                                let total = if info.size > 0 {
+                                    info.size
+                                } else {
+                                    resp.content_length().unwrap_or(0)
+                                };
                                 let mut file = std::fs::File::create(&new_path)
                                     .map_err(|e| format!("Cannot write {}: {e}", new_path.display()))?;
                                 let mut hasher = Sha256::new();
@@ -418,6 +427,7 @@ mod imp {
                         version: manifest.version,
                         download_url: String::new(),
                         sha256: None,
+                        size: 0,
                         can_self_replace: false,
                     })
                 }

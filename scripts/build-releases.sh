@@ -21,6 +21,11 @@ chmod 644 dist/Vibecord-windows-x86_64.exe dist/Vibecord-arm64.apk
 
 (cd dist && sha256sum Vibecord-arm64.apk Vibecord-linux-x86_64 Vibecord-windows-x86_64.exe vibecord-server-linux-x86_64 > SHA256SUMS.txt)
 
+for f in dist/Vibecord-linux-x86_64 dist/Vibecord-windows-x86_64.exe dist/vibecord-server-linux-x86_64; do
+    gzip -6 -c "$f" > "$f.gz"
+    chmod 644 "$f.gz"
+done
+
 python3 - "$VERSION" <<'PY'
 import hashlib, json, pathlib, sys
 version = sys.argv[1]
@@ -33,9 +38,11 @@ mapping = {
 for key, fname in mapping.items():
     p = pathlib.Path("dist") / fname
     if p.exists():
+        raw = p.read_bytes()
         assets[key] = {
             "file": fname,
-            "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "size": len(raw),
         }
 manifest = {"version": version, "assets": assets}
 pathlib.Path("dist/latest.json").write_text(json.dumps(manifest, indent=2) + "\n")

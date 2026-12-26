@@ -1148,7 +1148,7 @@ async fn serve_releases_index(State(state): State<Arc<AppState>>) -> Response {
             if let Ok(meta) = entry.metadata().await {
                 if meta.is_file() {
                     if let Some(name) = entry.file_name().to_str() {
-                        if !name.starts_with('.') {
+                        if !name.starts_with('.') && !name.ends_with(".gz") {
                             files.push((name.to_owned(), meta.len()));
                         }
                     }
@@ -1157,6 +1157,16 @@ async fn serve_releases_index(State(state): State<Arc<AppState>>) -> Response {
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let version_tag = fs::read_to_string(state.releases_dir.join("latest.json"))
+        .await
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(str::to_owned));
+    let heading = match &version_tag {
+        Some(v) => format!("Vibecord Releases — v{}", html_escape(v)),
+        None => "Vibecord Releases".to_owned(),
+    };
 
     let base_url = html_escape(state.public_url.trim_end_matches('/'));
     let rows = if files.is_empty() {
@@ -1185,7 +1195,7 @@ async fn serve_releases_index(State(state): State<Arc<AppState>>) -> Response {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Vibecord Releases</title>
+<title>{heading}</title>
 <style>
   :root {{ color-scheme: dark; }}
   body {{ margin:24px; background:#11151c; color:#d8e2f0; font:14px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace; }}
@@ -1194,18 +1204,20 @@ async fn serve_releases_index(State(state): State<Arc<AppState>>) -> Response {
 </style>
 </head>
 <body>
-<h1>Vibecord Releases</h1>
-<p><a href="{base_url}/">web client</a> | <a href="https://github.com/xpjb/vibecord">github</a></p>
+<h1>{heading}</h1>
+<p><a href="{base_url}/">web client</a> | <a href="https://github.com/xpjb/vibecord">github</a> | protocol v{proto}</p>
 <ul>
 {rows}
 </ul>
 </body>
-</html>"#
+</html>"#,
+        proto = PROTOCOL_VERSION,
     );
 
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
         .header("X-Content-Type-Options", "nosniff")
         .body(Body::from(html))
         .unwrap()
@@ -1213,6 +1225,7 @@ async fn serve_releases_index(State(state): State<Arc<AppState>>) -> Response {
 
 async fn serve_release_file(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(file): Path<String>,
 ) -> Response {
     let Some(rel) = safe_rel_path(&file) else {
@@ -1222,40 +1235,66 @@ async fn serve_release_file(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let path = state.releases_dir.join(&rel);
-    match fs::read(&path).await {
-        Ok(bytes) => {
-            if file == "latest.json" {
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-                    .header(header::CACHE_CONTROL, "no-cache")
-                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .header("X-Content-Type-Options", "nosniff")
-                    .body(Body::from(bytes))
-                    .unwrap();
-            }
-            if file == "SHA256SUMS.txt" {
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .header(header::CACHE_CONTROL, "no-cache")
-                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .header("X-Content-Type-Options", "nosniff")
-                    .body(Body::from(bytes))
-                    .unwrap();
-            }
-            let safe_name = file.replace(['"', '\\', '\r', '\n', '/'], "_");
-            Response::builder()
+    if file == "latest.json" {
+        return match fs::read(&path).await {
+            Ok(bytes) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("X-Content-Type-Options", "nosniff")
+                .body(Body::from(bytes))
+                .unwrap(),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    if file == "SHA256SUMS.txt" {
+        return match fs::read(&path).await {
+            Ok(bytes) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("X-Content-Type-Options", "nosniff")
+                .body(Body::from(bytes))
+                .unwrap(),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    let accepts_gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|enc| enc.trim().starts_with("gzip")));
+    let safe_name = file.replace(['"', '\\', '\r', '\n', '/'], "_");
+    if accepts_gzip && !file.ends_with(".gz") && !file.ends_with(".apk") {
+        let gz_path = state.releases_dir.join(format!("{file}.gz"));
+        if let Ok(bytes) = fs::read(&gz_path).await {
+            return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_ENCODING, "gzip")
+                .header(header::VARY, "Accept-Encoding")
                 .header(
                     header::CONTENT_DISPOSITION,
                     format!("attachment; filename=\"{safe_name}\""),
                 )
                 .header("X-Content-Type-Options", "nosniff")
                 .body(Body::from(bytes))
-                .unwrap()
+                .unwrap();
         }
+    }
+    match fs::read(&path).await {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::VARY, "Accept-Encoding")
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{safe_name}\""),
+            )
+            .header("X-Content-Type-Options", "nosniff")
+            .body(Body::from(bytes))
+            .unwrap(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
