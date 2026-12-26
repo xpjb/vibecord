@@ -9855,13 +9855,22 @@ impl ChadApp for VibecordApp {
                         if y0 + h <= clip.y || y0 >= clip.y + clip.height {
                             continue;
                         }
-                        if !lay.grouped && y0 >= last_badge_bot + 1.0 * s {
+                        if !lay.grouped {
+                            let desired = y0 + 0.5 * s;
+                            let min_clear = last_badge_bot + 1.0 * s;
+                            let ay = if desired >= min_clear {
+                                desired
+                            } else if min_clear + badge_d <= y0 + h {
+                                min_clear
+                            } else {
+                                desired
+                            };
                             let (handle, av_id) = match self.members.get(&msg.author_id) {
                                 Some(m) => (m.handle.clone(), m.avatar_attachment_id.clone()),
                                 None => ("?".to_owned(), None),
                             };
-                            mini_avatars.push((y0, handle, av_id, lay.is_bot));
-                            last_badge_bot = y0 + badge_d;
+                            mini_avatars.push((ay, handle, av_id, lay.is_bot));
+                            last_badge_bot = last_badge_bot.max(ay + badge_d);
                         }
                         let mut att_stamp: u64 = 0;
                         for (i, att) in msg.attachments.iter().enumerate() {
@@ -9985,7 +9994,7 @@ impl ChadApp for VibecordApp {
                         let ax = g.track.x + 2.0 * s;
                         let ring_pad = 1.0 * s;
                         for (ay, handle, av_id, is_bot) in mini_avatars {
-                            let av_r = Rect::new(ax, ay + 0.5 * s, badge_d, badge_d);
+                            let av_r = Rect::new(ax, ay, badge_d, badge_d);
                             let ring = Rect::new(
                                 av_r.x - ring_pad,
                                 av_r.y - ring_pad,
