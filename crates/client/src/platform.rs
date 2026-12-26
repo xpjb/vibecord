@@ -1,3 +1,15 @@
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VoiceCue {
+    Join,
+    Leave,
+    PeerJoin,
+    PeerLeave,
+    Mute,
+    Unmute,
+    Deafen,
+    Undeafen,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use std::sync::{
@@ -215,45 +227,183 @@ mod imp {
         }
     }
 
+    pub fn play_voice_cue(cue: super::VoiceCue) {
+        #[cfg(target_os = "android")]
+        let _ = cue;
+        #[cfg(not(target_os = "android"))]
+        {
+            std::thread::Builder::new()
+                .name("vibecord-cue".into())
+                .spawn(move || {
+                    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+                    let host = cpal::default_host();
+                    let Some(device) = host.default_output_device() else {
+                        return;
+                    };
+                    let Ok(def_cfg) = device.default_output_config() else {
+                        return;
+                    };
+                    let sr = def_cfg.sample_rate().0 as f32;
+                    let ch = def_cfg.channels() as usize;
+                    let notes: &[(f32, f32, f32)] = match cue {
+                        super::VoiceCue::Join => &[(523.25, 0.0, 0.075), (659.25, 0.065, 0.11)],
+                        super::VoiceCue::Leave => &[(493.88, 0.0, 0.075), (349.23, 0.065, 0.115)],
+                        super::VoiceCue::PeerJoin => &[(587.33, 0.0, 0.06), (783.99, 0.055, 0.085)],
+                        super::VoiceCue::PeerLeave => &[(523.25, 0.0, 0.06), (392.0, 0.055, 0.085)],
+                        super::VoiceCue::Mute => &[(330.0, 0.0, 0.05), (247.0, 0.045, 0.065)],
+                        super::VoiceCue::Unmute => &[(392.0, 0.0, 0.05), (523.25, 0.045, 0.065)],
+                        super::VoiceCue::Deafen => &[(293.66, 0.0, 0.06), (196.0, 0.055, 0.085)],
+                        super::VoiceCue::Undeafen => &[(293.66, 0.0, 0.06), (440.0, 0.055, 0.085)],
+                    };
+                    let total_secs = notes
+                        .iter()
+                        .map(|(_, d, dur)| d + dur)
+                        .fold(0.0f32, f32::max)
+                        + 0.02;
+                    let total_frames = (total_secs * sr).ceil() as usize;
+                    let mut mono = vec![0.0f32; total_frames];
+                    for &(freq, delay, dur) in notes {
+                        let start = (delay * sr) as usize;
+                        let len = (dur * sr) as usize;
+                        let attack = (0.012 * sr).max(1.0);
+                        for i in 0..len {
+                            let idx = start + i;
+                            if idx >= total_frames {
+                                break;
+                            }
+                            let t = i as f32 / sr;
+                            let env = if (i as f32) < attack {
+                                (i as f32) / attack
+                            } else {
+                                let rem = 1.0 - ((i as f32 - attack) / (len as f32 - attack).max(1.0));
+                                rem.clamp(0.0, 1.0).powi(2)
+                            };
+                            mono[idx] += (2.0 * std::f32::consts::PI * freq * t).sin() * 0.16 * env;
+                        }
+                    }
+                    let pos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let pos_cb = pos.clone();
+                    let cfg: cpal::StreamConfig = def_cfg.into();
+                    let Ok(stream) = device.build_output_stream(
+                        &cfg,
+                        move |out: &mut [f32], _| {
+                            let mut idx = pos_cb.load(Ordering::Relaxed);
+                            for frame in out.chunks_mut(ch) {
+                                let sample = mono.get(idx).copied().unwrap_or(0.0);
+                                for s in frame.iter_mut() {
+                                    *s = sample;
+                                }
+                                idx = idx.saturating_add(1);
+                            }
+                            pos_cb.store(idx, Ordering::Relaxed);
+                        },
+                        |_| {},
+                        None,
+                    ) else {
+                        return;
+                    };
+                    if stream.play().is_ok() {
+                        std::thread::sleep(std::time::Duration::from_secs_f32(total_secs + 0.05));
+                    }
+                })
+                .ok();
+        }
+    }
+
     type StreamChangedCb = Arc<dyn Fn(bool) + Send + Sync>;
     type StreamFrameCb = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+    type SignalCb = Arc<dyn Fn(String, RtcSignalPayload) + Send + Sync>;
+    type SpeakingCb = Arc<dyn Fn(String, bool) + Send + Sync>;
 
     #[derive(Default)]
     pub struct VoiceBridge {
+        self_device_id: String,
+        ice_servers: Vec<IceServer>,
         stop_capture: Option<Arc<AtomicBool>>,
+        on_signal: Option<SignalCb>,
         on_stream_changed: Option<StreamChangedCb>,
         on_stream_frame: Option<StreamFrameCb>,
+        on_speaking: Option<SpeakingCb>,
+        #[cfg(not(target_os = "android"))]
+        desktop_voice: crate::voice::DesktopVoice,
     }
 
     impl VoiceBridge {
         pub fn configure(
             &mut self,
-            _self_device_id: &str,
-            _ice_servers: &[IceServer],
-            _on_signal: impl Fn(String, RtcSignalPayload) + Send + Sync + 'static,
+            self_device_id: &str,
+            ice_servers: &[IceServer],
+            on_signal: impl Fn(String, RtcSignalPayload) + Send + Sync + 'static,
             on_stream_changed: impl Fn(bool) + Send + Sync + 'static,
             on_stream_frame: impl Fn(Vec<u8>) + Send + Sync + 'static,
+            on_speaking: impl Fn(String, bool) + Send + Sync + 'static,
         ) {
             self.stop_capture_thread();
+            #[cfg(not(target_os = "android"))]
+            self.desktop_voice.stop();
+            self.self_device_id = self_device_id.to_owned();
+            self.ice_servers = ice_servers.to_vec();
+            self.on_signal = Some(Arc::new(on_signal));
             self.on_stream_changed = Some(Arc::new(on_stream_changed));
             self.on_stream_frame = Some(Arc::new(on_stream_frame));
+            self.on_speaking = Some(Arc::new(on_speaking));
         }
 
-        pub fn join(&self, _peer_device_ids: &[String]) {}
-        pub fn sync_peers(&self, _peer_device_ids: &[String]) {}
+        pub fn join(&mut self, peer_device_ids: &[String]) {
+            #[cfg(target_os = "android")]
+            let _ = peer_device_ids;
+            #[cfg(not(target_os = "android"))]
+            if let (Some(on_sig), Some(on_spk)) = (self.on_signal.clone(), self.on_speaking.clone())
+            {
+                self.desktop_voice.start(
+                    self.self_device_id.clone(),
+                    self.ice_servers.clone(),
+                    peer_device_ids.to_vec(),
+                    on_sig,
+                    on_spk,
+                );
+            }
+        }
+
+        pub fn sync_peers(&self, peer_device_ids: &[String]) {
+            #[cfg(target_os = "android")]
+            let _ = peer_device_ids;
+            #[cfg(not(target_os = "android"))]
+            self.desktop_voice.sync_peers(peer_device_ids);
+        }
 
         pub fn leave(&mut self) {
             self.stop_capture_thread();
+            #[cfg(not(target_os = "android"))]
+            self.desktop_voice.stop();
         }
 
-        pub fn set_muted(&self, _muted: bool) {}
-        pub fn set_deafened(&self, _deafened: bool) {}
-        pub fn handle_signal(&self, _from_device_id: &str, _payload: &RtcSignalPayload) {}
+        pub fn set_muted(&self, muted: bool) {
+            #[cfg(target_os = "android")]
+            let _ = muted;
+            #[cfg(not(target_os = "android"))]
+            self.desktop_voice.set_muted(muted);
+        }
+
+        pub fn set_deafened(&self, deafened: bool) {
+            #[cfg(target_os = "android")]
+            let _ = deafened;
+            #[cfg(not(target_os = "android"))]
+            self.desktop_voice.set_deafened(deafened);
+        }
+
+        pub fn handle_signal(&self, from_device_id: &str, payload: &RtcSignalPayload) {
+            #[cfg(target_os = "android")]
+            let _ = (from_device_id, payload);
+            #[cfg(not(target_os = "android"))]
+            self.desktop_voice.handle_signal(from_device_id, payload);
+        }
+
         pub fn handle_relay_video(&self, _device_id: &str, _is_keyframe: bool, _annex_b: &[u8]) {}
         pub fn remove_relay_video(&self, _device_id: &str) {}
 
         pub fn supports_media(&self) -> bool {
-            false
+            !cfg!(target_os = "android")
         }
 
         pub fn supports_screen_share(&self) -> bool {
@@ -668,7 +818,10 @@ mod imp {
             send_signal: &js_sys::Function,
             on_stream_changed: &js_sys::Function,
             send_frame: &js_sys::Function,
+            on_speaking: &js_sys::Function,
         );
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = playCue)]
+        fn rtc_play_cue(name: &str);
         #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = joinVoice)]
         fn rtc_join_voice(peer_ids_json: &str);
         #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = syncPeers)]
@@ -904,6 +1057,20 @@ mod imp {
         _closures: Vec<JsValue>,
     }
 
+    pub fn play_voice_cue(cue: super::VoiceCue) {
+        let name = match cue {
+            super::VoiceCue::Join => "join",
+            super::VoiceCue::Leave => "leave",
+            super::VoiceCue::PeerJoin => "peer_join",
+            super::VoiceCue::PeerLeave => "peer_leave",
+            super::VoiceCue::Mute => "mute",
+            super::VoiceCue::Unmute => "unmute",
+            super::VoiceCue::Deafen => "deafen",
+            super::VoiceCue::Undeafen => "undeafen",
+        };
+        rtc_play_cue(name);
+    }
+
     impl VoiceBridge {
         pub fn configure(
             &mut self,
@@ -912,6 +1079,7 @@ mod imp {
             on_signal: impl Fn(String, RtcSignalPayload) + 'static,
             on_stream_changed: impl Fn(bool) + 'static,
             on_stream_frame: impl Fn(Vec<u8>) + 'static,
+            on_speaking: impl Fn(String, bool) + 'static,
         ) {
             self._closures.clear();
             let sig_cb = Closure::wrap(Box::new(move |to_device: String, payload_json: String| {
@@ -925,6 +1093,9 @@ mod imp {
             let frame_cb = Closure::wrap(Box::new(move |bytes: js_sys::Uint8Array| {
                 on_stream_frame(bytes.to_vec());
             }) as Box<dyn FnMut(js_sys::Uint8Array)>);
+            let speak_cb = Closure::wrap(Box::new(move |device_id: String, speaking: bool| {
+                on_speaking(device_id, speaking);
+            }) as Box<dyn FnMut(String, bool)>);
             let ice_json = serde_json::to_string(ice_servers).unwrap_or_else(|_| "[]".into());
             rtc_configure(
                 self_device_id,
@@ -932,13 +1103,15 @@ mod imp {
                 sig_cb.as_ref().unchecked_ref(),
                 stream_cb.as_ref().unchecked_ref(),
                 frame_cb.as_ref().unchecked_ref(),
+                speak_cb.as_ref().unchecked_ref(),
             );
             self._closures.push(sig_cb.into_js_value());
             self._closures.push(stream_cb.into_js_value());
             self._closures.push(frame_cb.into_js_value());
+            self._closures.push(speak_cb.into_js_value());
         }
 
-        pub fn join(&self, peer_device_ids: &[String]) {
+        pub fn join(&mut self, peer_device_ids: &[String]) {
             let json = serde_json::to_string(peer_device_ids).unwrap_or_else(|_| "[]".into());
             rtc_join_voice(&json);
         }
@@ -989,7 +1162,10 @@ mod imp {
     }
 }
 
-pub use imp::{VoiceBridge, extract_video_poster, open_temp_file, open_url, read_clipboard_png, save_file};
+pub use imp::{
+    VoiceBridge, extract_video_poster, open_temp_file, open_url, play_voice_cue,
+    read_clipboard_png, save_file,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use imp::no_window_cmd;
 #[cfg(target_arch = "wasm32")]

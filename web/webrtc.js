@@ -8,7 +8,11 @@ class VibecordRtc {
     this.sendSignal = null;
     this.onStreamChanged = null;
     this.sendFrame = null;
+    this.onSpeaking = null;
     this.localAudio = null;
+    this.audioCtx = null;
+    this.vadNodes = new Map(); // deviceId -> { source, analyser, buf, speaking, hold }
+    this.vadTimer = null;
     this.screenStream = null;
     this.captureTimer = null;
     this.captureVideo = null;
@@ -22,7 +26,7 @@ class VibecordRtc {
     this.videoHost = document.getElementById("stream-videos");
   }
 
-  configure(selfDeviceId, iceServersJson, sendSignal, onStreamChanged, sendFrame) {
+  configure(selfDeviceId, iceServersJson, sendSignal, onStreamChanged, sendFrame, onSpeaking) {
     this.selfDeviceId = selfDeviceId || "";
     try {
       const parsed = JSON.parse(iceServersJson);
@@ -33,6 +37,115 @@ class VibecordRtc {
     this.sendSignal = sendSignal;
     this.onStreamChanged = onStreamChanged;
     this.sendFrame = sendFrame || null;
+    this.onSpeaking = onSpeaking || null;
+  }
+
+  _ensureAudioCtx() {
+    if (!this.audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx) this.audioCtx = new Ctx();
+    }
+    if (this.audioCtx && this.audioCtx.state === "suspended") {
+      this.audioCtx.resume().catch(() => {});
+    }
+    return this.audioCtx;
+  }
+
+  playCue(name) {
+    const ctx = this._ensureAudioCtx();
+    if (!ctx) return;
+    const cues = {
+      join: [[523.25, 0.0, 0.075], [659.25, 0.065, 0.11]],
+      leave: [[493.88, 0.0, 0.075], [349.23, 0.065, 0.115]],
+      peer_join: [[587.33, 0.0, 0.06], [783.99, 0.055, 0.085]],
+      peer_leave: [[523.25, 0.0, 0.06], [392.0, 0.055, 0.085]],
+      mute: [[330.0, 0.0, 0.05], [247.0, 0.045, 0.065]],
+      unmute: [[392.0, 0.0, 0.05], [523.25, 0.045, 0.065]],
+      deafen: [[293.66, 0.0, 0.06], [196.0, 0.055, 0.085]],
+      undeafen: [[293.66, 0.0, 0.06], [440.0, 0.055, 0.085]],
+    };
+    const notes = cues[name];
+    if (!notes) return;
+    const now = ctx.currentTime + 0.005;
+    for (const [freq, delay, dur] of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + delay);
+      gain.gain.setValueAtTime(0.0001, now + delay);
+      gain.gain.linearRampToValueAtTime(0.14, now + delay + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + delay + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + delay);
+      osc.stop(now + delay + dur + 0.015);
+    }
+  }
+
+  _attachVad(deviceId, stream) {
+    if (!deviceId || !stream) return;
+    this._detachVad(deviceId);
+    const ctx = this._ensureAudioCtx();
+    if (!ctx) return;
+    try {
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      this.vadNodes.set(deviceId, {
+        source,
+        analyser,
+        buf: new Float32Array(analyser.fftSize),
+        speaking: false,
+        hold: 0,
+      });
+      this._ensureVadLoop();
+    } catch {}
+  }
+
+  _detachVad(deviceId) {
+    const node = this.vadNodes.get(deviceId);
+    if (!node) return;
+    this.vadNodes.delete(deviceId);
+    try { node.source.disconnect(); } catch {}
+    if (node.speaking && this.onSpeaking) {
+      this.onSpeaking(deviceId, false);
+    }
+    if (this.vadNodes.size === 0 && this.vadTimer) {
+      clearInterval(this.vadTimer);
+      this.vadTimer = null;
+    }
+  }
+
+  _ensureVadLoop() {
+    if (this.vadTimer) return;
+    this.vadTimer = window.setInterval(() => {
+      for (const [id, node] of this.vadNodes) {
+        let active = false;
+        if (!(id === this.selfDeviceId && this.muted)) {
+          node.analyser.getFloatTimeDomainData(node.buf);
+          let sum = 0;
+          for (let i = 0; i < node.buf.length; i++) {
+            const v = node.buf[i];
+            sum += v * v;
+          }
+          const rms = Math.sqrt(sum / node.buf.length);
+          if (rms > 0.018) {
+            node.hold = 4;
+            active = true;
+          } else if (node.hold > 0) {
+            node.hold -= 1;
+            active = true;
+          }
+        } else {
+          node.hold = 0;
+        }
+        if (active !== node.speaking) {
+          node.speaking = active;
+          if (this.onSpeaking) this.onSpeaking(id, active);
+        }
+      }
+    }, 80);
   }
 
   async joinVoice(peerDeviceIdsJson) {
@@ -44,6 +157,9 @@ class VibecordRtc {
         });
         for (const t of this.localAudio.getAudioTracks()) {
           t.enabled = !this.muted;
+        }
+        if (this.selfDeviceId) {
+          this._attachVad(this.selfDeviceId, this.localAudio);
         }
       } catch (err) {
         console.warn("Microphone unavailable; joining voice listen-only:", err);
@@ -74,6 +190,9 @@ class VibecordRtc {
 
   leaveVoice() {
     this._stopRelayCapture();
+    for (const id of Array.from(this.vadNodes.keys())) {
+      this._detachVad(id);
+    }
     for (const [id] of Array.from(this.relayDecoders)) {
       this.removeRelayVideo(id);
     }
@@ -413,6 +532,7 @@ class VibecordRtc {
           peer.audioEl = audio;
         }
         peer.audioEl.srcObject = stream;
+        this._attachVad(deviceId, stream);
       } else if (ev.track.kind === "video") {
         this._mountVideo(deviceId, peer, stream);
         ev.track.addEventListener("ended", () => this._unmountVideo(peer));
@@ -477,6 +597,7 @@ class VibecordRtc {
   }
 
   _closePeer(deviceId) {
+    this._detachVad(deviceId);
     const peer = this.peers.get(deviceId);
     if (!peer) return;
     this.peers.delete(deviceId);

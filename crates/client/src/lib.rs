@@ -12,6 +12,8 @@ pub mod translate;
 pub mod ui;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub mod video;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub mod voice;
 
 pub use app::VibecordApp;
 pub use render::FontPack;

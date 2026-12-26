@@ -3,7 +3,8 @@ use crate::{
     icons::Icon,
     net::{NetClient, NetCommand, NetEvent, StreamCodec},
     platform::{
-        VoiceBridge, extract_video_poster, open_temp_file, open_url, read_clipboard_png, save_file,
+        VoiceBridge, VoiceCue, extract_video_poster, open_temp_file, open_url, play_voice_cue,
+        read_clipboard_png, save_file,
     },
     render::{FontPack, Layer, Renderer, avatar_color, color, color_alpha, contains, intersect},
     scroll::{
@@ -1028,6 +1029,7 @@ impl VibecordApp {
             return;
         }
         self.voice.leave();
+        self.speaking_devices.clear();
         for dev in self.active_streams.drain(..) {
             self.renderer.remove_stream(&dev);
             self.voice.remove_relay_video(&dev);
@@ -1042,6 +1044,7 @@ impl VibecordApp {
         }));
         let peer_ids = self.voice_peers_in(&channel_id);
         self.voice.join(&peer_ids);
+        play_voice_cue(VoiceCue::Join);
         if self.voice.supports_media() {
             self.set_toast("Connected to voice channel".into());
         } else if self.voice.supports_screen_share() {
@@ -1054,12 +1057,14 @@ impl VibecordApp {
     fn leave_voice_channel(&mut self) {
         if self.active_voice_channel_id.take().is_some() {
             self.voice.leave();
+            self.speaking_devices.clear();
             self.voice_streaming = false;
             for dev in self.active_streams.drain(..) {
                 self.renderer.remove_stream(&dev);
             }
             self.stream_hidden = false;
             self.net.send(NetCommand::Send(ClientFrame::VoiceLeave));
+            play_voice_cue(VoiceCue::Leave);
         }
     }
 
@@ -2284,6 +2289,8 @@ impl VibecordApp {
                 let waker_st = self.waker.clone();
                 let actions_fr = self.local_actions.clone();
                 let waker_fr = self.waker.clone();
+                let actions_sp = self.local_actions.clone();
+                let waker_sp = self.waker.clone();
                 self.voice.configure(
                     &device_id,
                     &ice_servers,
@@ -2310,6 +2317,16 @@ impl VibecordApp {
                             .unwrap()
                             .push(LocalAction::SendStreamFrame(jpeg));
                         waker_fr.wake();
+                    },
+                    move |dev_id, speaking| {
+                        actions_sp
+                            .lock()
+                            .unwrap()
+                            .push(LocalAction::VoiceSpeaking {
+                                device_id: dev_id,
+                                speaking,
+                            });
+                        waker_sp.wake();
                     },
                 );
 
@@ -2719,9 +2736,23 @@ impl VibecordApp {
                 self.online_members.remove(&member_id);
             }
             ServerFrame::VoiceUpdated { participants } => {
+                let prev_peers: HashSet<String> = self
+                    .active_voice_channel_id
+                    .as_deref()
+                    .map(|ch_id| self.voice_peers_in(ch_id).into_iter().collect())
+                    .unwrap_or_default();
                 self.voice_participants = participants;
                 if let Some(ch_id) = self.active_voice_channel_id.clone() {
                     let peers = self.voice_peers_in(&ch_id);
+                    let next_peers: HashSet<String> = peers.iter().cloned().collect();
+                    if next_peers.iter().any(|id| !prev_peers.contains(id)) {
+                        play_voice_cue(VoiceCue::PeerJoin);
+                    } else if prev_peers.iter().any(|id| !next_peers.contains(id)) {
+                        play_voice_cue(VoiceCue::PeerLeave);
+                    }
+                    let self_dev = self.self_device_id.as_deref().unwrap_or("");
+                    self.speaking_devices
+                        .retain(|id| id == self_dev || next_peers.contains(id));
                     self.voice.sync_peers(&peers);
                     let live_devs: HashSet<&str> = self
                         .voice_participants
@@ -3418,13 +3449,28 @@ impl VibecordApp {
             Hit::VoiceChannel(id) => self.join_voice_channel(id),
             Hit::VoiceMute => {
                 self.voice_muted = !self.voice_muted;
+                if self.voice_muted
+                    && let Some(dev) = &self.self_device_id
+                {
+                    self.speaking_devices.remove(dev);
+                }
                 self.voice.set_muted(self.voice_muted);
                 self.send_voice_state();
+                play_voice_cue(if self.voice_muted {
+                    VoiceCue::Mute
+                } else {
+                    VoiceCue::Unmute
+                });
             }
             Hit::VoiceDeafen => {
                 self.voice_deafened = !self.voice_deafened;
                 self.voice.set_deafened(self.voice_deafened);
                 self.send_voice_state();
+                play_voice_cue(if self.voice_deafened {
+                    VoiceCue::Deafen
+                } else {
+                    VoiceCue::Undeafen
+                });
             }
             Hit::VoiceShare => {
                 match self.voice.toggle_screen_share() {
@@ -9793,34 +9839,109 @@ impl ChadApp for VibecordApp {
                 y += 32.0 * s;
 
                 for vp in voice_parts.iter().filter(|p| p.channel_id == ch.id) {
-                    let row = Rect::new(sb.x + 24.0 * s, y, sb.width - 32.0 * s, 22.0 * s);
-                    let name = self
-                        .members
-                        .get(&vp.member_id)
-                        .map(|m| m.handle.as_str())
-                        .unwrap_or("member");
-                    let d = 7.0 * s;
-                    layer.rounded(
-                        Rect::new(row.x, row.y + (row.height - d) * 0.5, d, d),
-                        [d * 0.5; 4],
-                        color(if vp.muted { 0xc97070 } else { 0x57c985 }),
-                        list_clip,
-                    );
-                    let mut tags = String::new();
-                    if vp.streaming {
-                        tags.push_str("  LIVE");
+                    let row = Rect::new(sb.x + 18.0 * s, y, sb.width - 26.0 * s, 28.0 * s);
+                    let (name, avatar_id, is_bot) = match self.members.get(&vp.member_id) {
+                        Some(m) => (
+                            m.handle.clone(),
+                            m.avatar_attachment_id.clone(),
+                            m.kind == MemberKind::Bot,
+                        ),
+                        None => ("member".to_owned(), None, false),
+                    };
+                    let speaking = !vp.muted && self.speaking_devices.contains(&vp.device_id);
+                    let row_clip = intersect(row, list_clip);
+                    if speaking {
+                        layer.rounded(row, [6.0 * s; 4], color_alpha(0x3ee080, 0.10), row_clip);
                     }
-                    self.renderer.centered_label(
-                        &mut layer,
-                        &format!("{name}{tags}"),
-                        Rect::new(row.x + 12.0 * s, row.y, row.width - 12.0 * s, row.height),
-                        12.0 * s,
-                        color(if vp.streaming { 0xf5b378 } else { 0xb5c6db }),
-                        vp.streaming,
-                        false,
-                        list_clip,
+                    let av_d = 20.0 * s;
+                    let av_r = Rect::new(
+                        row.x + 4.0 * s,
+                        row.y + (row.height - av_d) * 0.5,
+                        av_d,
+                        av_d,
                     );
-                    y += 22.0 * s;
+                    if speaking {
+                        let pad = 2.0 * s;
+                        let ring = Rect::new(
+                            av_r.x - pad,
+                            av_r.y - pad,
+                            av_r.width + pad * 2.0,
+                            av_r.height + pad * 2.0,
+                        );
+                        layer.rounded(ring, [ring.width * 0.5; 4], color(0x3ee080), row_clip);
+                    }
+                    self.paint_avatar(
+                        &mut layer,
+                        av_r,
+                        &name,
+                        avatar_id.as_deref(),
+                        is_bot,
+                        10.0 * s,
+                        row_clip,
+                    );
+
+                    // Right-aligned compact status icons (LIVE, Deafen, Mute)
+                    let mut right_x = row.x + row.width - 4.0 * s;
+                    let st_isz = 13.0 * s;
+                    if vp.deafened {
+                        right_x -= st_isz + 3.0 * s;
+                        layer.icon(
+                            Icon::HeadphonesOff,
+                            0xeb7882,
+                            Rect::new(right_x, row.y + (row.height - st_isz) * 0.5, st_isz, st_isz),
+                            row_clip,
+                        );
+                    }
+                    if vp.muted {
+                        right_x -= st_isz + 3.0 * s;
+                        layer.icon(
+                            Icon::MicOff,
+                            0xeb7882,
+                            Rect::new(right_x, row.y + (row.height - st_isz) * 0.5, st_isz, st_isz),
+                            row_clip,
+                        );
+                    }
+                    if vp.streaming {
+                        let live_w = 34.0 * s;
+                        let live_h = 15.0 * s;
+                        right_x -= live_w + 4.0 * s;
+                        let live_r = Rect::new(
+                            right_x,
+                            row.y + (row.height - live_h) * 0.5,
+                            live_w,
+                            live_h,
+                        );
+                        layer.rounded(live_r, [4.0 * s; 4], color(0xc93b4b), row_clip);
+                        self.renderer.centered_label(
+                            &mut layer,
+                            "LIVE",
+                            live_r,
+                            9.0 * s,
+                            color(0xffffff),
+                            true,
+                            true,
+                            row_clip,
+                        );
+                    }
+
+                    let name_x = av_r.x + av_r.width + 8.0 * s;
+                    self.renderer.centered_label_fit(
+                        &mut layer,
+                        &name,
+                        Rect::new(name_x, row.y, (right_x - name_x - 4.0 * s).max(16.0), row.height),
+                        12.5 * s,
+                        color(if speaking {
+                            0xeffbf4
+                        } else if vp.streaming {
+                            0xf5b378
+                        } else {
+                            0xc2d1e4
+                        }),
+                        speaking || vp.streaming,
+                        false,
+                        row_clip,
+                    );
+                    y += 28.0 * s;
                 }
             }
 
@@ -9917,12 +10038,30 @@ impl ChadApp for VibecordApp {
                     .find(|c| c.id == vch_id)
                     .map(|c| c.name.as_str())
                     .unwrap_or("voice");
-                self.renderer.centered_label(
+                let self_speaking = !self.voice_muted
+                    && self
+                        .self_device_id
+                        .as_deref()
+                        .is_some_and(|id| self.speaking_devices.contains(id));
+                let dot_d = 8.0 * s;
+                layer.rounded(
+                    Rect::new(vbar.x + 12.0 * s, vbar.y + 10.0 * s, dot_d, dot_d),
+                    [dot_d * 0.5; 4],
+                    color(if self.voice_muted {
+                        0xeb7882
+                    } else if self_speaking {
+                        0x3ee080
+                    } else {
+                        0x3a6e53
+                    }),
+                    vbar,
+                );
+                self.renderer.centered_label_fit(
                     &mut layer,
                     &format!("Voice Connected · {vname}"),
-                    Rect::new(vbar.x + 12.0 * s, vbar.y + 4.0 * s, vbar.width - 24.0 * s, 20.0 * s),
+                    Rect::new(vbar.x + 25.0 * s, vbar.y + 4.0 * s, vbar.width - 37.0 * s, 20.0 * s),
                     11.5 * s,
-                    color(0x7be8a8),
+                    color(if self_speaking { 0x9cf7bf } else { 0x7be8a8 }),
                     true,
                     false,
                     vbar,

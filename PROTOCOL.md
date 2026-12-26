@@ -41,7 +41,8 @@ Authenticated routes require `Authorization: Bearer <access_token>`. Error respo
 3. Server responds with `ServerFrame::Hello { ... }` containing the initial snapshot (channels, members, online IDs, recent threads, pinned threads, custom emojis, voice participants, ICE servers).
 4. All subsequent JSON text frames are tagged with `"type"` in `snake_case` (`ClientFrame` / `ServerFrame` in [crates/proto/src/lib.rs](crates/proto/src/lib.rs)).
 5. Keepalive: send `ClientFrame::Ping`; server replies `ServerFrame::Pong`.
-6. History pagination: send `ClientFrame::Subscribe { channel_id, thread_id, before_seq, limit }`; server replies `ServerFrame::History { messages, has_more, pinned_messages, .. }`.
+6. History pagination & catch-up: send `ClientFrame::Subscribe { channel_id, thread_id, before_seq, after_seq, limit }` (`before_seq` loads older messages backward; `after_seq` loads newer messages forward on reconnect); server replies `ServerFrame::History { messages, has_more, pinned_messages, .. }`.
+7. Cross-device read state: `ServerFrame::Hello.read_states` maps `channel_id -> last_read_seq`. Send `ClientFrame::MarkRead { channel_id, seq }` as messages are viewed; the server persists it and syncs your other sessions via `ServerFrame::ReadStateUpdated`.
 
 ---
 
@@ -52,10 +53,10 @@ A minimal third-party client or bot only needs:
 - `/ws` with `Auth`, `Subscribe`, `SendMessage`, `Ping`, and handling `Hello`, `History`, `MessageCreated`
 
 Everything else is **optional** and can be ignored safely:
-- **Rich text & custom emojis (rendering layer)**: Message bodies are plain UTF-8 text (official client renders CommonMark/GFM Markdown). Custom server emojis are listed in `Hello.custom_emojis` (and kept fresh via `EmojiCreated` / `EmojiUpdated` / `EmojiDeleted`). Both inline text and `ToggleReaction.emoji` use `:name:` shortcodes (case-insensitive on send; normalized to lowercase `:name:` by the server, matching Unicode emoji reactions uniformly). A client that does not render custom emojis can simply show `:name:` as text.
+- **Rich text & custom emojis (rendering layer)**: Message bodies are plain UTF-8 text (official client renders CommonMark/GFM Markdown). Custom server emojis are listed in `Hello.custom_emojis` (and kept fresh via `EmojiCreated` / `EmojiUpdated` / `EmojiDeleted`). Clients render both Discord-style `<:name:id>` / `<a:name:id>` tokens (resolved by stable `id`, surviving renames) and `:name:` shortcodes. `ToggleReaction.emoji` accepts Unicode emoji, `:name:`, or `<:name:id>` (server canonicalizes matching `:name:` reactions to `<:name:id>`). A client that does not render custom emojis can simply show the text token.
 - **Attachments**: Upload via `POST /api/attachments` first, then pass the returned `attachment.id` in `SendMessage.attachment_ids`, `CreateThread.attachment_ids`, `UpdateAvatar`, or `CreateEmoji`/`UpdateEmoji`.
 - **Threads / Forums**: `ChannelKind::Forum` channels use `ListThreads`, `CreateThread`, and `Subscribe` / `SendMessage` with `thread_id: Some(...)`.
-- **Voice & Screen-Share (optional / provisional)**:
+- **Voice & Screen-Share (optional)**:
   - Presence in voice channels uses `VoiceJoin`, `VoiceLeave`, `VoiceState`, and `ServerFrame::VoiceUpdated`.
-  - Peer WebRTC signaling currently rides inside `ClientFrame::RtcSignal` / `ServerFrame::RtcSignal` (`{ sdp }` / `{ candidate }` JSON payloads; see [web/webrtc.js](web/webrtc.js)).
-  - Native desktop screen-share currently also uses a provisional binary WebSocket relay (`hub.rs:relay_voice_binary`). Voice/video transport is subject to unification before being frozen for third-party clients.
+  - Voice audio uses standard P2P WebRTC (Opus 48 kHz) signaled via typed `ClientFrame::RtcSignal` / `ServerFrame::RtcSignal` (`RtcSignalPayload::Sdp` / `RtcSignalPayload::Candidate` in [crates/proto/src/lib.rs](crates/proto/src/lib.rs)) across both Web and Desktop (`str0m`).
+  - Native desktop screen-share currently still uses a provisional binary WebSocket relay (`hub.rs:relay_voice_binary`) until video is unified on WebRTC.
