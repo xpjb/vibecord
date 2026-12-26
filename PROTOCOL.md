@@ -58,5 +58,4 @@ Everything else is **optional** and can be ignored safely:
 - **Threads / Forums**: `ChannelKind::Forum` channels use `ListThreads`, `CreateThread`, and `Subscribe` / `SendMessage` with `thread_id: Some(...)`.
 - **Voice & Screen-Share (optional)**:
   - Presence in voice channels uses `VoiceJoin`, `VoiceLeave`, `VoiceState`, and `ServerFrame::VoiceUpdated`.
-  - Voice audio uses standard P2P WebRTC (Opus 48 kHz) signaled via typed `ClientFrame::RtcSignal` / `ServerFrame::RtcSignal` (`RtcSignalPayload::Sdp` / `RtcSignalPayload::Candidate` in [crates/proto/src/lib.rs](crates/proto/src/lib.rs)) across both Web and Desktop (`str0m`).
-  - Native desktop screen-share currently still uses a provisional binary WebSocket relay (`hub.rs:relay_voice_binary`) until video is unified on WebRTC.
+  - Both voice audio (Opus 48 kHz) and screen-share video (H.264) use standard P2P WebRTC signaled over `/ws` via typed `ClientFrame::RtcSignal` / `ServerFrame::RtcSignal` (`RtcSignalPayload::Sdp` / `RtcSignalPayload::Candidate` in [crates/proto/src/lib.rs](crates/proto/src/lib.rs)). There are no custom binary WebSocket frames.

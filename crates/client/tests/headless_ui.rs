@@ -185,25 +185,12 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
     let chat_rgba = app.read_rgba8().expect("read chat frame");
     assert_ne!(chat_rgba, modal_rgba);
 
-    // 3. Real H.264 encode -> decode -> GPU YUV420 shader live stream stage renders cleanly.
-    let (sw, sh) = (320usize, 180usize);
-    let mut rgb = vec![0u8; sw * sh * 3];
-    for y in 0..sh {
-        for x in 0..sw {
-            let i = (y * sw + x) * 3;
-            rgb[i] = ((x * 255) / sw) as u8;
-            rgb[i + 1] = ((y * 255) / sh) as u8;
-            rgb[i + 2] = 180;
-        }
-    }
-    let yuv = openh264::formats::YUVBuffer::from_rgb8_source(
-        openh264::formats::RgbSliceU8::new(&rgb, (sw, sh)),
-    );
-    let mut enc = openh264::encoder::Encoder::new().expect("openh264 encoder");
-    let bs = enc.encode(&yuv).expect("encode h264 frame");
-    let annex_b = bs.to_vec();
-    assert!(!annex_b.is_empty());
-    assert!(app.app.inject_demo_h264_stream(&app.ctx, "dev-alex", &annex_b));
+    // 3. GPU YUV420 live stream stage renders cleanly.
+    let (sw, sh) = (320u32, 180u32);
+    let y_plane = vec![180u8; (sw * sh) as usize];
+    let u_plane = vec![100u8; ((sw / 2) * (sh / 2)) as usize];
+    let v_plane = vec![160u8; ((sw / 2) * (sh / 2)) as usize];
+    assert!(app.app.inject_demo_yuv_stream(&app.ctx, "dev-alex", sw, sh, &y_plane, &u_plane, &v_plane));
     app.step(1.0 / 60.0);
     let stream_rgba = app.read_rgba8().expect("read live stream frame");
     assert_ne!(stream_rgba, chat_rgba);

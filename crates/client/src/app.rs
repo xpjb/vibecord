@@ -1,7 +1,7 @@
 use crate::{
     editor::Editor,
     icons::Icon,
-    net::{NetClient, NetCommand, NetEvent, StreamCodec},
+    net::{NetClient, NetCommand, NetEvent},
     platform::{
         VoiceBridge, VoiceCue, extract_video_poster, open_temp_file, open_url, play_voice_cue,
         read_clipboard_png, save_file,
@@ -62,7 +62,11 @@ enum LocalAction {
         speaking: bool,
     },
     StreamChanged(bool),
-    SendStreamFrame(Vec<u8>),
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    VideoStreamFrame {
+        device_id: String,
+        frame: crate::video::YuvFrame,
+    },
     #[cfg(target_arch = "wasm32")]
     ImeSync {
         text: String,
@@ -887,8 +891,18 @@ impl VibecordApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn inject_demo_h264_stream(&mut self, ctx: &Ctx, device_id: &str, annex_b: &[u8]) -> bool {
-        if self.renderer.update_h264_frame(ctx, device_id, annex_b) {
+    pub fn inject_demo_yuv_stream(
+        &mut self,
+        ctx: &Ctx,
+        device_id: &str,
+        w: u32,
+        h: u32,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+    ) -> bool {
+        let key = format!("stream:{device_id}");
+        if self.renderer.update_yuv420_frame(ctx, &key, w, h, y, u, v) {
             if !self.active_streams.iter().any(|d| d == device_id) {
                 self.active_streams.push(device_id.to_owned());
                 self.stream_hidden = false;
@@ -918,7 +932,6 @@ impl VibecordApp {
         self.active_voice_channel_id = None;
         for dev in self.active_streams.drain(..) {
             self.renderer.remove_stream(&dev);
-            self.voice.remove_relay_video(&dev);
         }
         self.stream_hidden = false;
         self.threads.clear();
@@ -1032,7 +1045,6 @@ impl VibecordApp {
         self.speaking_devices.clear();
         for dev in self.active_streams.drain(..) {
             self.renderer.remove_stream(&dev);
-            self.voice.remove_relay_video(&dev);
         }
         self.stream_hidden = false;
         self.active_voice_channel_id = Some(channel_id.clone());
@@ -1679,9 +1691,23 @@ impl VibecordApp {
                     self.voice_streaming = streaming;
                     self.send_voice_state();
                 }
-                LocalAction::SendStreamFrame(jpeg) => {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                LocalAction::VideoStreamFrame { device_id, frame } => {
                     if self.active_voice_channel_id.is_some() {
-                        self.net.send(NetCommand::SendBinary(jpeg));
+                        let key = format!("stream:{device_id}");
+                        if self.renderer.update_yuv420_frame(
+                            ctx,
+                            &key,
+                            frame.width,
+                            frame.height,
+                            &frame.y,
+                            &frame.u,
+                            &frame.v,
+                        ) && !self.active_streams.iter().any(|d| d == &device_id)
+                        {
+                            self.active_streams.push(device_id);
+                            self.stream_hidden = false;
+                        }
                     }
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -2143,41 +2169,6 @@ impl VibecordApp {
                         }
                     }
                 }
-                NetEvent::StreamFrame {
-                    device_id,
-                    codec,
-                    keyframe,
-                    data,
-                } => {
-                    if self.active_voice_channel_id.is_some() {
-                        match codec {
-                            StreamCodec::H264 => {
-                                #[cfg(not(target_arch = "wasm32"))]
-                                {
-                                    let _ = keyframe;
-                                    if self.renderer.update_h264_frame(ctx, &device_id, &data)
-                                        && !self.active_streams.iter().any(|d| d == &device_id)
-                                    {
-                                        self.active_streams.push(device_id);
-                                        self.stream_hidden = false;
-                                    }
-                                }
-                                #[cfg(target_arch = "wasm32")]
-                                {
-                                    self.voice.handle_relay_video(&device_id, keyframe, &data);
-                                }
-                            }
-                            StreamCodec::Jpeg => {
-                                if self.renderer.update_stream_frame(ctx, &device_id, &data)
-                                    && !self.active_streams.iter().any(|d| d == &device_id)
-                                {
-                                    self.active_streams.push(device_id);
-                                    self.stream_hidden = false;
-                                }
-                            }
-                        }
-                    }
-                }
                 NetEvent::FeedbackSent => {
                     let return_connect = match self.modal.take() {
                         Some(Modal::Feedback {
@@ -2287,8 +2278,6 @@ impl VibecordApp {
                 let waker_sig = self.waker.clone();
                 let actions_st = self.local_actions.clone();
                 let waker_st = self.waker.clone();
-                let actions_fr = self.local_actions.clone();
-                let waker_fr = self.waker.clone();
                 let actions_sp = self.local_actions.clone();
                 let waker_sp = self.waker.clone();
                 self.voice.configure(
@@ -2311,13 +2300,6 @@ impl VibecordApp {
                             .push(LocalAction::StreamChanged(streaming));
                         waker_st.wake();
                     },
-                    move |jpeg| {
-                        actions_fr
-                            .lock()
-                            .unwrap()
-                            .push(LocalAction::SendStreamFrame(jpeg));
-                        waker_fr.wake();
-                    },
                     move |dev_id, speaking| {
                         actions_sp
                             .lock()
@@ -2329,6 +2311,18 @@ impl VibecordApp {
                         waker_sp.wake();
                     },
                 );
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                {
+                    let actions_vf = self.local_actions.clone();
+                    let waker_vf = self.waker.clone();
+                    self.voice.set_video_frame_cb(move |device_id, frame| {
+                        actions_vf
+                            .lock()
+                            .unwrap()
+                            .push(LocalAction::VideoStreamFrame { device_id, frame });
+                        waker_vf.wake();
+                    });
+                }
 
                 self.channels = channels;
                 self.custom_emojis = custom_emojis;
@@ -2769,7 +2763,6 @@ impl VibecordApp {
                     for dev in stale {
                         self.active_streams.retain(|d| d != &dev);
                         self.renderer.remove_stream(&dev);
-                        self.voice.remove_relay_video(&dev);
                     }
                 }
             }

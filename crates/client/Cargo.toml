@@ -33,7 +33,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
-openh264 = "0.9"
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 arboard = { version = "3", features = ["wayland-data-control"] }

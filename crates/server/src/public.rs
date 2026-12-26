@@ -1,4 +1,4 @@
-use crate::{AppState, db::StoreError, error_response, hub::Outbound};
+use crate::{AppState, db::StoreError, error_response};
 use axum::{
     Json, Router,
     body::Body,
@@ -453,12 +453,8 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
     }
 
     let send_task = tokio::spawn(async move {
-        while let Some(out) = out_rx.recv().await {
-            let res = match out {
-                Outbound::Frame(frame) => send_ws_frame(&mut ws_tx, &frame).await,
-                Outbound::Binary(bytes) => ws_tx.send(WsMessage::Binary(bytes.into())).await,
-            };
-            if res.is_err() {
+        while let Some(frame) = out_rx.recv().await {
+            if send_ws_frame(&mut ws_tx, &frame).await.is_err() {
                 break;
             }
         }
@@ -874,11 +870,6 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                             }
                         }
                     }
-                }
-            }
-            WsMessage::Binary(bytes) => {
-                if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
-                    state.hub.relay_voice_binary(session_id, bytes.to_vec());
                 }
             }
             WsMessage::Close(_) => break,

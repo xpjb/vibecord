@@ -1,9 +1,11 @@
+use crate::video::YuvFrame;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rusty_opus::{Application, OpusDecoder, OpusEncoder};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    io::ErrorKind,
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
+    process::{Child, ChildStdin, Stdio},
     sync::{
         Arc, Mutex, Once,
         atomic::{AtomicBool, Ordering},
@@ -30,6 +32,8 @@ static CRYPTO_INIT: Once = Once::new();
 
 pub type SignalCb = Arc<dyn Fn(String, RtcSignalPayload) + Send + Sync>;
 pub type SpeakingCb = Arc<dyn Fn(String, bool) + Send + Sync>;
+pub type VideoFrameCb = Arc<dyn Fn(String, YuvFrame) + Send + Sync>;
+pub type StreamChangedCb = Arc<dyn Fn(bool) + Send + Sync>;
 
 enum Cmd {
     SyncPeers(Vec<String>),
@@ -37,15 +41,129 @@ enum Cmd {
         from_device_id: String,
         payload: RtcSignalPayload,
     },
+    VideoAccessUnit(Vec<u8>),
     Stop,
+}
+
+struct H264DecoderPipe {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    _reader: JoinHandle<()>,
+}
+
+impl H264DecoderPipe {
+    fn spawn(peer_id: String, on_video: VideoFrameCb) -> Option<Self> {
+        let mut child = crate::platform::no_window_cmd("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-fflags",
+                "nobuffer",
+                "-flags",
+                "low_delay",
+                "-f",
+                "h264",
+                "-i",
+                "pipe:0",
+                "-f",
+                "yuv4mpegpipe",
+                "-pix_fmt",
+                "yuv420p",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take()?;
+        let reader = thread::Builder::new()
+            .name("vibecord-y4m-rx".into())
+            .spawn(move || {
+                let mut r = BufReader::new(stdout);
+                let mut header = String::new();
+                if r.read_line(&mut header).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut w = 0u32;
+                let mut h = 0u32;
+                for tok in header.split_whitespace() {
+                    if let Some(v) = tok.strip_prefix('W') {
+                        w = v.parse().unwrap_or(0);
+                    } else if let Some(v) = tok.strip_prefix('H') {
+                        h = v.parse().unwrap_or(0);
+                    }
+                }
+                if w < 2 || h < 2 {
+                    return;
+                }
+                let y_len = (w as usize) * (h as usize);
+                let c_len = ((w / 2) as usize) * ((h / 2) as usize);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if !line.starts_with("FRAME") {
+                        break;
+                    }
+                    let mut y = vec![0u8; y_len];
+                    let mut u = vec![0u8; c_len];
+                    let mut v = vec![0u8; c_len];
+                    if r.read_exact(&mut y).is_err()
+                        || r.read_exact(&mut u).is_err()
+                        || r.read_exact(&mut v).is_err()
+                    {
+                        break;
+                    }
+                    on_video(
+                        peer_id.clone(),
+                        YuvFrame {
+                            width: w,
+                            height: h,
+                            y,
+                            u,
+                            v,
+                        },
+                    );
+                }
+            })
+            .ok()?;
+        Some(Self {
+            child,
+            stdin,
+            _reader: reader,
+        })
+    }
+
+    fn write_annex_b(&mut self, data: &[u8]) {
+        if let Some(stdin) = self.stdin.as_mut() {
+            if stdin.write_all(data).is_err() {
+                self.stdin = None;
+            }
+        }
+    }
+}
+
+impl Drop for H264DecoderPipe {
+    fn drop(&mut self) {
+        self.stdin = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 struct Peer {
     rtc: Rtc,
     audio_mid: Option<Mid>,
+    video_mid: Option<Mid>,
     pending_offer: Option<SdpPendingOffer>,
     decoder: OpusDecoder,
-    rtp_samples: u64,
+    video_decoder: Option<H264DecoderPipe>,
+    rtp_audio_samples: u64,
+    rtp_video_pts: u64,
     speaking: bool,
     vad_hold: u8,
 }
@@ -53,6 +171,8 @@ struct Peer {
 pub struct DesktopVoice {
     cmd_tx: Option<mpsc::Sender<Cmd>>,
     thread: Option<JoinHandle<()>>,
+    stop_share: Option<Arc<AtomicBool>>,
+    on_stream_changed: Option<StreamChangedCb>,
     muted: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
 }
@@ -62,6 +182,8 @@ impl Default for DesktopVoice {
         Self {
             cmd_tx: None,
             thread: None,
+            stop_share: None,
+            on_stream_changed: None,
             muted: Arc::new(AtomicBool::new(false)),
             deafened: Arc::new(AtomicBool::new(false)),
         }
@@ -76,6 +198,8 @@ impl DesktopVoice {
         initial_peers: Vec<String>,
         on_signal: SignalCb,
         on_speaking: SpeakingCb,
+        on_video_frame: VideoFrameCb,
+        on_stream_changed: StreamChangedCb,
     ) {
         self.stop();
         CRYPTO_INIT.call_once(|| {
@@ -85,6 +209,7 @@ impl DesktopVoice {
         let _ = cmd_tx.send(Cmd::SyncPeers(initial_peers));
         let muted = self.muted.clone();
         let deafened = self.deafened.clone();
+        self.on_stream_changed = Some(on_stream_changed);
         let handle = thread::Builder::new()
             .name("vibecord-voice".into())
             .spawn(move || {
@@ -96,6 +221,7 @@ impl DesktopVoice {
                     deafened,
                     on_signal,
                     on_speaking,
+                    on_video_frame,
                 );
             })
             .ok();
@@ -118,6 +244,55 @@ impl DesktopVoice {
         }
     }
 
+    pub fn toggle_screen_share(&mut self) -> Result<bool, String> {
+        if let Some(flag) = self.stop_share.take() {
+            flag.store(true, Ordering::Relaxed);
+            if let Some(cb) = &self.on_stream_changed {
+                cb(false);
+            }
+            return Ok(false);
+        }
+        let Some(cmd_tx) = self.cmd_tx.clone() else {
+            return Err("Join a voice channel first".into());
+        };
+        let on_changed = self.on_stream_changed.clone();
+        let mut child = spawn_ffmpeg_screen_capture()?;
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Failed to capture ffmpeg output".into());
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        self.stop_share = Some(stop);
+        if let Some(cb) = &on_changed {
+            cb(true);
+        }
+        thread::Builder::new()
+            .name("vibecord-screen-tx".into())
+            .spawn(move || {
+                let mut raw = Vec::<u8>::with_capacity(128 * 1024);
+                let mut au = Vec::<u8>::with_capacity(64 * 1024);
+                let mut chunk = [0u8; 16384];
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match stdout.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&chunk[..n]);
+                            drain_annex_b_aus(&mut raw, &mut au, &cmd_tx);
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(cb) = &on_changed {
+                    cb(false);
+                }
+            })
+            .map_err(|e| format!("Screen share thread failed: {e}"))?;
+        Ok(true)
+    }
+
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
     }
@@ -127,6 +302,12 @@ impl DesktopVoice {
     }
 
     pub fn stop(&mut self) {
+        if let Some(flag) = self.stop_share.take() {
+            flag.store(true, Ordering::Relaxed);
+            if let Some(cb) = &self.on_stream_changed {
+                cb(false);
+            }
+        }
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(Cmd::Stop);
         }
@@ -142,6 +323,96 @@ impl Drop for DesktopVoice {
     }
 }
 
+fn spawn_ffmpeg_screen_capture() -> Result<Child, String> {
+    let mut cmd = crate::platform::no_window_cmd("ffmpeg");
+    cmd.args(["-loglevel", "error"]);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.args(["-f", "gdigrab", "-framerate", "30", "-i", "desktop"]);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".into());
+        cmd.args(["-f", "x11grab", "-framerate", "30", "-i", &display]);
+    }
+    cmd.args([
+        "-vf",
+        "scale='min(1280,iw)':-2,format=yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "zerolatency",
+        "-profile:v",
+        "baseline",
+        "-level",
+        "3.1",
+        "-g",
+        "60",
+        "-keyint_min",
+        "60",
+        "-sc_threshold",
+        "0",
+        "-b:v",
+        "2200k",
+        "-maxrate",
+        "2800k",
+        "-bufsize",
+        "1200k",
+        "-x264-params",
+        "repeat-headers=1:annexb=1",
+        "-f",
+        "h264",
+        "pipe:1",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    cmd.spawn()
+        .map_err(|_| "Screen share requires ffmpeg on PATH".to_owned())
+}
+
+fn drain_annex_b_aus(raw: &mut Vec<u8>, au: &mut Vec<u8>, cmd_tx: &mpsc::Sender<Cmd>) {
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i + 3 < raw.len() {
+        if raw[i] == 0 && raw[i + 1] == 0 {
+            if raw[i + 2] == 1 {
+                starts.push((i, 3));
+                i += 3;
+                continue;
+            } else if i + 3 < raw.len() && raw[i + 2] == 0 && raw[i + 3] == 1 {
+                starts.push((i, 4));
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if starts.len() < 2 {
+        return;
+    }
+    let last_start = starts.last().unwrap().0;
+    for w in starts.windows(2) {
+        let (s, sc_len) = w[0];
+        let e = w[1].0;
+        let nal = &raw[s..e];
+        if nal.len() <= sc_len {
+            continue;
+        }
+        let nal_type = nal[sc_len] & 0x1f;
+        let is_vcl = nal_type == 1 || nal_type == 5;
+        if is_vcl {
+            au.extend_from_slice(nal);
+            let _ = cmd_tx.send(Cmd::VideoAccessUnit(std::mem::take(au)));
+        } else if nal_type == 7 || nal_type == 8 {
+            au.extend_from_slice(nal);
+        }
+    }
+    raw.drain(..last_start);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_voice_loop(
     self_device_id: String,
     ice_servers: Vec<IceServer>,
@@ -150,8 +421,8 @@ fn run_voice_loop(
     deafened: Arc<AtomicBool>,
     on_signal: SignalCb,
     on_speaking: SpeakingCb,
+    on_video_frame: VideoFrameCb,
 ) {
-    // 1. Discover outbound local IPv4 without sending packets, then bind UDP socket.
     let local_ip = UdpSocket::bind("0.0.0.0:0")
         .and_then(|probe| {
             probe.connect("1.1.1.1:80")?;
@@ -172,15 +443,14 @@ fn run_voice_loop(
         Err(_) => return,
     };
 
-    // 2. Quick RFC 5389 STUN Binding Request on the same UDP socket to discover public NAT address.
+    // Quick RFC 5389 STUN Binding Request on the same UDP socket to discover public NAT address.
     let mut srflx_addr: Option<SocketAddr> = None;
-    let stun_targets: Vec<String> = ice_servers
+    let mut stun_list: Vec<String> = ice_servers
         .iter()
         .flat_map(|s| s.urls.iter())
         .filter_map(|u| u.strip_prefix("stun:"))
         .map(|s| s.split('?').next().unwrap_or(s).to_owned())
         .collect();
-    let mut stun_list = stun_targets;
     if stun_list.is_empty() {
         stun_list.push("stun.l.google.com:19302".into());
     }
@@ -193,8 +463,8 @@ fn run_voice_loop(
             continue;
         };
         let mut req = [0u8; 20];
-        req[0..2].copy_from_slice(&0x0001u16.to_be_bytes()); // Binding Request
-        req[4..8].copy_from_slice(&0x2112A442u32.to_be_bytes()); // Magic cookie
+        req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+        req[4..8].copy_from_slice(&0x2112A442u32.to_be_bytes());
         let ts = Instant::now().elapsed().as_nanos().to_le_bytes();
         req[8..20].copy_from_slice(&ts[..12]);
         if socket.send_to(&req, stun_addr).is_err() {
@@ -211,7 +481,6 @@ fn run_voice_loop(
                     if pos + attr_len > n {
                         break;
                     }
-                    // XOR-MAPPED-ADDRESS (0x0020) IPv4
                     if attr_type == 0x0020 && attr_len >= 8 && resp[pos + 1] == 0x01 {
                         let port = u16::from_be_bytes([resp[pos + 2], resp[pos + 3]]) ^ 0x2112;
                         let ip = Ipv4Addr::new(
@@ -230,7 +499,6 @@ fn run_voice_loop(
     }
     let _ = socket.set_nonblocking(true);
 
-    // 3. Open default microphone (48 kHz mono frames) + speaker playback mixer via cpal.
     let mic_queue: Arc<Mutex<VecDeque<[f32; OPUS_FRAME]>>> = Arc::new(Mutex::new(VecDeque::new()));
     let play_queues: Arc<Mutex<HashMap<String, VecDeque<f32>>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -389,16 +657,18 @@ fn run_voice_loop(
         Some(Peer {
             rtc,
             audio_mid: None,
+            video_mid: None,
             pending_offer: None,
             decoder,
-            rtp_samples: 0,
+            video_decoder: None,
+            rtp_audio_samples: 0,
+            rtp_video_pts: 0,
             speaking: false,
             vad_hold: 0,
         })
     };
 
     loop {
-        // A. Drain control commands
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 Cmd::Stop => {
@@ -411,6 +681,25 @@ fn run_voice_loop(
                         }
                     }
                     return;
+                }
+                Cmd::VideoAccessUnit(au) => {
+                    let ts_now = Instant::now();
+                    for peer in peers.values_mut() {
+                        let Some(mid) = peer.video_mid else {
+                            continue;
+                        };
+                        if let Some(writer) = peer.rtc.writer(mid) {
+                            let pt = writer
+                                .payload_params()
+                                .find(|p| p.spec().codec == Codec::H264)
+                                .map(|p| p.pt());
+                            if let Some(pt) = pt {
+                                let mt = MediaTime::new(peer.rtp_video_pts, Frequency::NINETY_KHZ);
+                                let _ = writer.write(pt, ts_now, mt, au.as_slice());
+                                peer.rtp_video_pts += 3000; // 30 fps at 90 kHz
+                            }
+                        }
+                    }
                 }
                 Cmd::SyncPeers(ids) => {
                     let keep: HashSet<String> = ids
@@ -439,15 +728,23 @@ fn run_voice_loop(
                         };
                         if self_device_id < pid {
                             let mut change = peer.rtc.sdp_api();
-                            let mid = change.add_media(
+                            let a_mid = change.add_media(
                                 MediaKind::Audio,
                                 Direction::SendRecv,
                                 None,
                                 None,
                                 None,
                             );
+                            let v_mid = change.add_media(
+                                MediaKind::Video,
+                                Direction::SendRecv,
+                                None,
+                                None,
+                                None,
+                            );
                             if let Some((offer, pending)) = change.apply() {
-                                peer.audio_mid = Some(mid);
+                                peer.audio_mid = Some(a_mid);
+                                peer.video_mid = Some(v_mid);
                                 peer.pending_offer = Some(pending);
                                 on_signal(
                                     pid.clone(),
@@ -516,7 +813,6 @@ fn run_voice_loop(
             }
         }
 
-        // B. Drain incoming UDP packets into matching str0m peer
         let now = Instant::now();
         loop {
             match socket.recv_from(&mut udp_buf) {
@@ -537,7 +833,6 @@ fn run_voice_loop(
             }
         }
 
-        // C. Drain mic frames: run local VAD and encode+send Opus RTP to all connected peers
         let is_muted = muted.load(Ordering::Relaxed);
         let mic_frames: Vec<[f32; OPUS_FRAME]> = if let Ok(mut q) = mic_queue.lock() {
             q.drain(..).collect()
@@ -579,10 +874,12 @@ fn run_voice_loop(
                                     .find(|p| p.spec().codec == Codec::Opus)
                                     .map(|p| p.pt());
                                 if let Some(pt) = pt {
-                                    let mt =
-                                        MediaTime::new(peer.rtp_samples, Frequency::FORTY_EIGHT_KHZ);
+                                    let mt = MediaTime::new(
+                                        peer.rtp_audio_samples,
+                                        Frequency::FORTY_EIGHT_KHZ,
+                                    );
                                     let _ = writer.write(pt, ts_now, mt, data);
-                                    peer.rtp_samples += OPUS_FRAME as u64;
+                                    peer.rtp_audio_samples += OPUS_FRAME as u64;
                                 }
                             }
                         }
@@ -591,7 +888,6 @@ fn run_voice_loop(
             }
         }
 
-        // D. Poll str0m outputs (transmit UDP + decode incoming Opus audio + remote VAD)
         let now = Instant::now();
         for (pid, peer) in peers.iter_mut() {
             let _ = peer.rtc.handle_input(Input::Timeout(now));
@@ -603,6 +899,9 @@ fn run_voice_loop(
                     Ok(Output::Event(ev)) => match ev {
                         Event::MediaAdded(m) if m.kind == MediaKind::Audio => {
                             peer.audio_mid = Some(m.mid);
+                        }
+                        Event::MediaAdded(m) if m.kind == MediaKind::Video => {
+                            peer.video_mid = Some(m.mid);
                         }
                         Event::MediaData(md) if md.params.spec().codec == Codec::Opus => {
                             if let Ok(n) = peer.decoder.decode(&md.data, OPUS_FRAME, &mut dec_pcm) {
@@ -630,6 +929,15 @@ fn run_voice_loop(
                                     }
                                     q.extend(samples.iter().copied());
                                 }
+                            }
+                        }
+                        Event::MediaData(md) if md.params.spec().codec == Codec::H264 => {
+                            if peer.video_decoder.is_none() {
+                                peer.video_decoder =
+                                    H264DecoderPipe::spawn(pid.clone(), on_video_frame.clone());
+                            }
+                            if let Some(dec) = peer.video_decoder.as_mut() {
+                                dec.write_annex_b(&md.data);
                             }
                         }
                         _ => {}

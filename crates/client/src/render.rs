@@ -583,8 +583,6 @@ pub struct Renderer {
     minimap_clock: u64,
     #[cfg(not(target_arch = "wasm32"))]
     yuv_streams: HashMap<String, CachedYuvStream>,
-    #[cfg(not(target_arch = "wasm32"))]
-    h264_decoders: HashMap<String, openh264::decoder::Decoder>,
     icon_cache: HashMap<(Icon, u32, u32), wgpu::BindGroup>,
     markdown: HashMap<String, CachedMarkdown>,
     scenes: HashMap<String, (Scene, Rect)>,
@@ -930,8 +928,6 @@ impl Renderer {
             minimap_clock: 0,
             #[cfg(not(target_arch = "wasm32"))]
             yuv_streams: HashMap::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            h264_decoders: HashMap::new(),
             icon_cache: HashMap::new(),
             markdown: HashMap::new(),
             scenes: HashMap::new(),
@@ -1187,141 +1183,6 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn update_h264_frame(&mut self, ctx: &Ctx, device_id: &str, annex_b: &[u8]) -> bool {
-        use openh264::formats::YUVSource;
-
-        if !self.h264_decoders.contains_key(device_id) {
-            let Ok(dec) = openh264::decoder::Decoder::new() else {
-                return false;
-            };
-            self.h264_decoders.insert(device_id.to_owned(), dec);
-        }
-        let decoder = self.h264_decoders.get_mut(device_id).unwrap();
-        let mut decoded_any = false;
-        let mut last_dims = (0u32, 0u32);
-        let mut last_strides = (0u32, 0u32, 0u32);
-        let mut y_plane = Vec::new();
-        let mut u_plane = Vec::new();
-        let mut v_plane = Vec::new();
-
-        for nal in openh264::nal_units(annex_b) {
-            if let Ok(Some(yuv)) = decoder.decode(nal) {
-                let (w, h) = yuv.dimensions();
-                if w >= 2 && h >= 2 {
-                    let (sy, su, sv) = yuv.strides();
-                    last_dims = (w as u32, h as u32);
-                    last_strides = (sy as u32, su as u32, sv as u32);
-                    y_plane.clear();
-                    y_plane.extend_from_slice(yuv.y());
-                    u_plane.clear();
-                    u_plane.extend_from_slice(yuv.u());
-                    v_plane.clear();
-                    v_plane.extend_from_slice(yuv.v());
-                    decoded_any = true;
-                }
-            }
-        }
-        if !decoded_any {
-            return false;
-        }
-        let (w, h) = last_dims;
-        let (sy, su, sv) = last_strides;
-        let cw = (w / 2).max(1);
-        let ch = (h / 2).max(1);
-        let key = format!("stream:{device_id}");
-        let needs_alloc = self
-            .yuv_streams
-            .get(&key)
-            .is_none_or(|s| s.size != (w, h));
-        if needs_alloc {
-            let mk_tex = |label, tw, th| {
-                ctx.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: tw,
-                        height: th,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::R8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                })
-            };
-            let y_tex = mk_tex("vibecord-stream-y", w, h);
-            let u_tex = mk_tex("vibecord-stream-u", cw, ch);
-            let v_tex = mk_tex("vibecord-stream-v", cw, ch);
-            let yv = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let uv = u_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let vv = v_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("vibecord-stream-yuv-bg"),
-                layout: &self.yuv_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&yv),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&uv),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&vv),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.image_sampler),
-                    },
-                ],
-            });
-            self.yuv_streams.insert(
-                key.clone(),
-                CachedYuvStream {
-                    y_tex,
-                    u_tex,
-                    v_tex,
-                    bind_group,
-                    size: (w, h),
-                },
-            );
-        }
-        let stream = self.yuv_streams.get(&key).unwrap();
-        let upload_plane = |tex: &wgpu::Texture, data: &[u8], stride: u32, pw: u32, ph: u32| {
-            let need = (stride as usize) * (ph as usize);
-            if data.len() < need {
-                return;
-            }
-            ctx.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &data[..need],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(stride),
-                    rows_per_image: Some(ph),
-                },
-                wgpu::Extent3d {
-                    width: pw,
-                    height: ph,
-                    depth_or_array_layers: 1,
-                },
-            );
-        };
-        upload_plane(&stream.y_tex, &y_plane, sy, w, h);
-        upload_plane(&stream.u_tex, &u_plane, su, cw, ch);
-        upload_plane(&stream.v_tex, &v_plane, sv, cw, ch);
-        true
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn update_yuv420_frame(
         &mut self,
         ctx: &Ctx,
@@ -1440,7 +1301,6 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.yuv_streams.remove(&key);
-            self.h264_decoders.remove(device_id);
         }
     }
 

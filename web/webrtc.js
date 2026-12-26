@@ -7,18 +7,12 @@ class VibecordRtc {
     this.iceServers = [{ urls: ["stun:stun.l.google.com:19302"] }];
     this.sendSignal = null;
     this.onStreamChanged = null;
-    this.sendFrame = null;
     this.onSpeaking = null;
     this.localAudio = null;
     this.audioCtx = null;
     this.vadNodes = new Map(); // deviceId -> { source, analyser, buf, speaking, hold }
     this.vadTimer = null;
     this.screenStream = null;
-    this.captureTimer = null;
-    this.captureVideo = null;
-    this.captureCanvas = null;
-    this.videoEncoder = null;
-    this.relayDecoders = new Map(); // deviceId -> { decoder, cardEl, canvas, ctx, needKey, ts }
     this.muted = false;
     this.deafened = false;
     this.peers = new Map(); // deviceId -> { pc, audioEl, videoEl, makingOffer }
@@ -26,7 +20,7 @@ class VibecordRtc {
     this.videoHost = document.getElementById("stream-videos");
   }
 
-  configure(selfDeviceId, iceServersJson, sendSignal, onStreamChanged, sendFrame, onSpeaking) {
+  configure(selfDeviceId, iceServersJson, sendSignal, onStreamChanged, onSpeaking) {
     this.selfDeviceId = selfDeviceId || "";
     try {
       const parsed = JSON.parse(iceServersJson);
@@ -36,7 +30,6 @@ class VibecordRtc {
     } catch {}
     this.sendSignal = sendSignal;
     this.onStreamChanged = onStreamChanged;
-    this.sendFrame = sendFrame || null;
     this.onSpeaking = onSpeaking || null;
   }
 
@@ -189,12 +182,8 @@ class VibecordRtc {
   }
 
   leaveVoice() {
-    this._stopRelayCapture();
     for (const id of Array.from(this.vadNodes.keys())) {
       this._detachVad(id);
-    }
-    for (const [id] of Array.from(this.relayDecoders)) {
-      this.removeRelayVideo(id);
     }
     for (const [id] of Array.from(this.peers)) {
       this._closePeer(id);
@@ -248,7 +237,6 @@ class VibecordRtc {
         }
         await this._renegotiate(id, peer);
       }
-      this._startRelayCapture(stream);
       if (this.onStreamChanged) this.onStreamChanged(true);
       return true;
     } catch (err) {
@@ -257,198 +245,7 @@ class VibecordRtc {
     }
   }
 
-  _startRelayCapture(stream) {
-    this._stopRelayCapture();
-    if (!this.sendFrame) return;
-    const video = document.createElement("video");
-    video.srcObject = stream;
-    video.muted = true;
-    video.playsInline = true;
-    video.play().catch(() => {});
-    this.captureVideo = video;
-
-    if (typeof VideoEncoder === "function" && typeof VideoFrame === "function") {
-      let frameIdx = 0;
-      let configuredW = 0;
-      let configuredH = 0;
-      const sendFrame = this.sendFrame;
-      this.captureTimer = window.setInterval(() => {
-        if (!this.screenStream || !video.videoWidth || !video.videoHeight) return;
-        const maxW = 1280;
-        const sc = Math.min(1, maxW / video.videoWidth);
-        const w = Math.max(16, Math.round(video.videoWidth * sc) & ~1);
-        const h = Math.max(16, Math.round(video.videoHeight * sc) & ~1);
-        if (!this.videoEncoder || configuredW !== w || configuredH !== h) {
-          if (this.videoEncoder) {
-            try { this.videoEncoder.close(); } catch {}
-          }
-          configuredW = w;
-          configuredH = h;
-          frameIdx = 0;
-          try {
-            const enc = new VideoEncoder({
-              output: (chunk) => {
-                if (!this.screenStream || !sendFrame) return;
-                const pkt = new Uint8Array(2 + chunk.byteLength);
-                pkt[0] = 0x02;
-                pkt[1] = chunk.type === "key" ? 1 : 0;
-                chunk.copyTo(pkt.subarray(2));
-                sendFrame(pkt);
-              },
-              error: (err) => console.warn("WebCodecs encode error:", err),
-            });
-            enc.configure({
-              codec: "avc1.42001f",
-              width: w,
-              height: h,
-              bitrate: 2_200_000,
-              framerate: 30,
-              hardwareAcceleration: "prefer-hardware",
-              latencyMode: "realtime",
-              avc: { format: "annexb" },
-            });
-            this.videoEncoder = enc;
-          } catch (err) {
-            console.warn("WebCodecs H.264 unavailable, falling back to JPEG:", err);
-            this.videoEncoder = null;
-            this._startJpegFallbackCapture(video);
-            return;
-          }
-        }
-        if (!this.videoEncoder || this.videoEncoder.state !== "configured") return;
-        if (this.videoEncoder.encodeQueueSize > 3) return;
-        try {
-          const vf = new VideoFrame(video, { timestamp: performance.now() * 1000 });
-          this.videoEncoder.encode(vf, { keyFrame: frameIdx % 60 === 0 });
-          vf.close();
-          frameIdx++;
-        } catch {}
-      }, 33);
-      return;
-    }
-
-    this._startJpegFallbackCapture(video);
-  }
-
-  _startJpegFallbackCapture(video) {
-    if (this.captureTimer) {
-      window.clearInterval(this.captureTimer);
-      this.captureTimer = null;
-    }
-    const canvas = document.createElement("canvas");
-    const ctx = canvas.getContext("2d");
-    this.captureCanvas = canvas;
-    let inflight = false;
-    this.captureTimer = window.setInterval(() => {
-      if (inflight || !this.screenStream || !video.videoWidth || !video.videoHeight) return;
-      const maxW = 960;
-      const scale = Math.min(1, maxW / video.videoWidth);
-      const w = Math.max(16, Math.round(video.videoWidth * scale));
-      const h = Math.max(16, Math.round(video.videoHeight * scale));
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
-      }
-      ctx.drawImage(video, 0, 0, w, h);
-      inflight = true;
-      canvas.toBlob(
-        async (blob) => {
-          try {
-            if (blob && this.sendFrame && this.screenStream) {
-              const buf = await blob.arrayBuffer();
-              this.sendFrame(new Uint8Array(buf));
-            }
-          } finally {
-            inflight = false;
-          }
-        },
-        "image/jpeg",
-        0.72
-      );
-    }, 85);
-  }
-
-  _stopRelayCapture() {
-    if (this.captureTimer) {
-      window.clearInterval(this.captureTimer);
-      this.captureTimer = null;
-    }
-    if (this.videoEncoder) {
-      try { this.videoEncoder.close(); } catch {}
-      this.videoEncoder = null;
-    }
-    if (this.captureVideo) {
-      this.captureVideo.srcObject = null;
-      this.captureVideo = null;
-    }
-    this.captureCanvas = null;
-  }
-
-  handleRelayVideo(deviceId, isKeyframe, annexB) {
-    if (typeof VideoDecoder !== "function" || typeof EncodedVideoChunk !== "function") return;
-    const rtcPeer = this.peers.get(deviceId);
-    if (rtcPeer && rtcPeer.videoEl) {
-      this.removeRelayVideo(deviceId);
-      return;
-    }
-    let entry = this.relayDecoders.get(deviceId);
-    if (!entry) {
-      if (!this.videoHost) return;
-      const card = document.createElement("div");
-      card.className = "stream-card";
-      const canvas = document.createElement("canvas");
-      card.appendChild(canvas);
-      this.videoHost.appendChild(card);
-      const ctx = canvas.getContext("2d");
-      const decoder = new VideoDecoder({
-        output: (frame) => {
-          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-            canvas.width = frame.displayWidth;
-            canvas.height = frame.displayHeight;
-          }
-          ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
-          frame.close();
-        },
-        error: (err) => {
-          console.warn("WebCodecs decode error:", err);
-          if (entry) entry.needKey = true;
-        },
-      });
-      decoder.configure({ codec: "avc1.42001f", optimizeForLatency: true });
-      entry = { decoder, cardEl: card, canvas, ctx, needKey: true, ts: 0 };
-      this.relayDecoders.set(deviceId, entry);
-      this._refreshStageVisibility();
-    }
-    if (entry.needKey) {
-      if (!isKeyframe) return;
-      entry.needKey = false;
-    }
-    if (entry.decoder.state !== "configured") return;
-    try {
-      entry.ts += 33333;
-      entry.decoder.decode(
-        new EncodedVideoChunk({
-          type: isKeyframe ? "key" : "delta",
-          timestamp: entry.ts,
-          data: annexB,
-        })
-      );
-    } catch {
-      entry.needKey = true;
-    }
-  }
-
-  removeRelayVideo(deviceId) {
-    const entry = this.relayDecoders.get(deviceId);
-    if (!entry) return;
-    this.relayDecoders.delete(deviceId);
-    try { entry.decoder.close(); } catch {}
-    if (entry.cardEl) entry.cardEl.remove();
-    this._refreshStageVisibility();
-  }
-
   _stopScreenShare() {
-    this._stopRelayCapture();
     if (!this.screenStream) return;
     const tracks = this.screenStream.getTracks();
     this.screenStream = null;
@@ -568,7 +365,6 @@ class VibecordRtc {
   }
 
   _mountVideo(deviceId, peer, stream) {
-    this.removeRelayVideo(deviceId);
     if (!this.videoHost) return;
     if (!peer.cardEl) {
       const card = document.createElement("div");

@@ -22,7 +22,6 @@ pub enum NetCommand {
     ReconnectNow,
     Disconnect,
     Send(ClientFrame),
-    SendBinary(Vec<u8>),
     PairDevice {
         server_url: String,
         token: String,
@@ -47,12 +46,6 @@ pub enum NetCommand {
         context: String,
         attachment_ids: Vec<String>,
     },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StreamCodec {
-    Jpeg,
-    H264,
 }
 
 #[derive(Debug)]
@@ -83,12 +76,6 @@ pub enum NetEvent {
         id: String,
         bytes: Vec<u8>,
     },
-    StreamFrame {
-        device_id: String,
-        codec: StreamCodec,
-        keyframe: bool,
-        data: Vec<u8>,
-    },
     FeedbackSent,
     Error(String),
 }
@@ -100,35 +87,6 @@ fn backoff_secs(attempt: u32) -> u32 {
         3 => 4,
         4 => 8,
         _ => 15,
-    }
-}
-
-pub fn decode_stream_packet(bytes: &[u8]) -> Option<(String, StreamCodec, bool, Vec<u8>)> {
-    match *bytes.first()? {
-        0x01 => {
-            if bytes.len() < 4 {
-                return None;
-            }
-            let id_len = u16::from_be_bytes([bytes[1], bytes[2]]) as usize;
-            if bytes.len() <= 3 + id_len {
-                return None;
-            }
-            let device_id = std::str::from_utf8(&bytes[3..3 + id_len]).ok()?.to_owned();
-            Some((device_id, StreamCodec::Jpeg, true, bytes[3 + id_len..].to_vec()))
-        }
-        0x02 => {
-            if bytes.len() < 5 {
-                return None;
-            }
-            let keyframe = (bytes[1] & 1) != 0;
-            let id_len = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
-            if bytes.len() <= 4 + id_len {
-                return None;
-            }
-            let device_id = std::str::from_utf8(&bytes[4..4 + id_len]).ok()?.to_owned();
-            Some((device_id, StreamCodec::H264, keyframe, bytes[4 + id_len..].to_vec()))
-        }
-        _ => None,
     }
 }
 
@@ -156,7 +114,7 @@ pub fn http_url_for(server_url: &str, path: &str) -> String {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
-    use super::{NetCommand, NetEvent, decode_stream_packet, http_url_for, ws_url_for};
+    use super::{NetCommand, NetEvent, http_url_for, ws_url_for};
     use chad::Waker;
     use futures_util::{SinkExt, StreamExt};
     use std::sync::mpsc;
@@ -167,11 +125,6 @@ mod imp {
         PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest, RedeemInviteResponse,
         ServerFrame, SubmitFeedbackRequest, UploadAttachmentResponse,
     };
-
-    enum WsOut {
-        Frame(ClientFrame),
-        Binary(Vec<u8>),
-    }
 
     pub struct NetClient {
         cmd_tx: async_mpsc::UnboundedSender<NetCommand>,
@@ -193,7 +146,7 @@ mod imp {
                     rt.block_on(async move {
                         let http = reqwest::Client::new();
                         let ws_tx_shared: std::sync::Arc<
-                            std::sync::Mutex<Option<async_mpsc::UnboundedSender<WsOut>>>,
+                            std::sync::Mutex<Option<async_mpsc::UnboundedSender<ClientFrame>>>,
                         > = std::sync::Arc::new(std::sync::Mutex::new(None));
                         let mut ws_task: Option<tokio::task::JoinHandle<()>> = None;
                         let mut current_target: Option<(String, String)> = None;
@@ -202,7 +155,7 @@ mod imp {
                                              token: String,
                                              ws_tx_shared: std::sync::Arc<
                                                  std::sync::Mutex<
-                                                     Option<async_mpsc::UnboundedSender<WsOut>>,
+                                                     Option<async_mpsc::UnboundedSender<ClientFrame>>,
                                                  >,
                                              >,
                                              ev_tx_c: mpsc::Sender<NetEvent>,
@@ -246,27 +199,21 @@ mod imp {
                                         {
                                             attempt = 0;
                                             let (out_tx, mut out_rx) =
-                                                async_mpsc::unbounded_channel::<WsOut>();
+                                                async_mpsc::unbounded_channel::<ClientFrame>();
                                             *ws_tx_shared.lock().unwrap() = Some(out_tx.clone());
                                             let _ = ev_tx_c.send(NetEvent::Connected);
                                             waker_c.wake();
 
                                             let writer = tokio::spawn(async move {
-                                                while let Some(out) = out_rx.recv().await {
-                                                    let msg = match out {
-                                                        WsOut::Frame(frame) => {
-                                                            let Ok(json) =
-                                                                serde_json::to_string(&frame)
-                                                            else {
-                                                                continue;
-                                                            };
-                                                            WsMessage::Text(json.into())
-                                                        }
-                                                        WsOut::Binary(bytes) => {
-                                                            WsMessage::Binary(bytes.into())
-                                                        }
+                                                while let Some(frame) = out_rx.recv().await {
+                                                    let Ok(json) = serde_json::to_string(&frame) else {
+                                                        continue;
                                                     };
-                                                    if sink.send(msg).await.is_err() {
+                                                    if sink
+                                                        .send(WsMessage::Text(json.into()))
+                                                        .await
+                                                        .is_err()
+                                                    {
                                                         break;
                                                     }
                                                 }
@@ -287,7 +234,7 @@ mod imp {
                                                             break;
                                                         }
                                                         awaiting_pong = true;
-                                                        if out_tx.send(WsOut::Frame(ClientFrame::Ping)).is_err() {
+                                                        if out_tx.send(ClientFrame::Ping).is_err() {
                                                             break;
                                                         }
                                                     }
@@ -300,19 +247,6 @@ mod imp {
                                                                     serde_json::from_str::<ServerFrame>(&text)
                                                                 {
                                                                     let _ = ev_tx_c.send(NetEvent::Frame(frame));
-                                                                    waker_c.wake();
-                                                                }
-                                                            }
-                                                            Ok(WsMessage::Binary(bytes)) => {
-                                                                if let Some((device_id, codec, keyframe, data)) =
-                                                                    decode_stream_packet(&bytes)
-                                                                {
-                                                                    let _ = ev_tx_c.send(NetEvent::StreamFrame {
-                                                                        device_id,
-                                                                        codec,
-                                                                        keyframe,
-                                                                        data,
-                                                                    });
                                                                     waker_c.wake();
                                                                 }
                                                             }
@@ -360,12 +294,7 @@ mod imp {
                                 }
                                 NetCommand::Send(frame) => {
                                     if let Some(tx) = ws_tx_shared.lock().unwrap().as_ref() {
-                                        let _ = tx.send(WsOut::Frame(frame));
-                                    }
-                                }
-                                NetCommand::SendBinary(bytes) => {
-                                    if let Some(tx) = ws_tx_shared.lock().unwrap().as_ref() {
-                                        let _ = tx.send(WsOut::Binary(bytes));
+                                        let _ = tx.send(frame);
                                     }
                                 }
                                 NetCommand::Connect { server_url, token } => {
@@ -701,7 +630,7 @@ mod imp {
 
 #[cfg(target_arch = "wasm32")]
 mod imp {
-    use super::{NetCommand, NetEvent, decode_stream_packet, http_url_for, ws_url_for};
+    use super::{NetCommand, NetEvent, http_url_for, ws_url_for};
     use chad::Waker;
     use std::{cell::RefCell, rc::Rc};
     use vibecord_proto::{
@@ -818,17 +747,6 @@ mod imp {
             if let Some(txt) = e.data().as_string() {
                 if let Ok(frame) = serde_json::from_str::<ServerFrame>(&txt) {
                     events.borrow_mut().push(NetEvent::Frame(frame));
-                    waker.wake();
-                }
-            } else if let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
-                let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-                if let Some((device_id, codec, keyframe, data)) = decode_stream_packet(&bytes) {
-                    events.borrow_mut().push(NetEvent::StreamFrame {
-                        device_id,
-                        codec,
-                        keyframe,
-                        data,
-                    });
                     waker.wake();
                 }
             }
@@ -1117,13 +1035,6 @@ mod imp {
                         if should_dial {
                             dial_ws(&self.ws);
                         }
-                    }
-                }
-                NetCommand::SendBinary(bytes) => {
-                    if let Some(ws) = &self.ws.borrow().socket
-                        && ws.ready_state() == web_sys::WebSocket::OPEN
-                    {
-                        let _ = ws.send_with_u8_array(&bytes);
                     }
                 }
                 NetCommand::Connect { server_url, token } => {

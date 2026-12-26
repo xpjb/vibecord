@@ -12,10 +12,9 @@ pub enum VoiceCue {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
+    #[cfg(not(target_os = "android"))]
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
     use vibecord_proto::{IceServer, RtcSignalPayload};
 
     pub(crate) fn no_window_cmd(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
@@ -311,19 +310,20 @@ mod imp {
     }
 
     type StreamChangedCb = Arc<dyn Fn(bool) + Send + Sync>;
-    type StreamFrameCb = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
     type SignalCb = Arc<dyn Fn(String, RtcSignalPayload) + Send + Sync>;
     type SpeakingCb = Arc<dyn Fn(String, bool) + Send + Sync>;
+    #[cfg(not(target_os = "android"))]
+    type VideoFrameCb = Arc<dyn Fn(String, crate::video::YuvFrame) + Send + Sync>;
 
     #[derive(Default)]
     pub struct VoiceBridge {
         self_device_id: String,
         ice_servers: Vec<IceServer>,
-        stop_capture: Option<Arc<AtomicBool>>,
         on_signal: Option<SignalCb>,
         on_stream_changed: Option<StreamChangedCb>,
-        on_stream_frame: Option<StreamFrameCb>,
         on_speaking: Option<SpeakingCb>,
+        #[cfg(not(target_os = "android"))]
+        on_video_frame: Option<VideoFrameCb>,
         #[cfg(not(target_os = "android"))]
         desktop_voice: crate::voice::DesktopVoice,
     }
@@ -335,32 +335,46 @@ mod imp {
             ice_servers: &[IceServer],
             on_signal: impl Fn(String, RtcSignalPayload) + Send + Sync + 'static,
             on_stream_changed: impl Fn(bool) + Send + Sync + 'static,
-            on_stream_frame: impl Fn(Vec<u8>) + Send + Sync + 'static,
             on_speaking: impl Fn(String, bool) + Send + Sync + 'static,
         ) {
-            self.stop_capture_thread();
             #[cfg(not(target_os = "android"))]
             self.desktop_voice.stop();
             self.self_device_id = self_device_id.to_owned();
             self.ice_servers = ice_servers.to_vec();
             self.on_signal = Some(Arc::new(on_signal));
             self.on_stream_changed = Some(Arc::new(on_stream_changed));
-            self.on_stream_frame = Some(Arc::new(on_stream_frame));
             self.on_speaking = Some(Arc::new(on_speaking));
+        }
+
+        #[cfg(not(target_os = "android"))]
+        pub fn set_video_frame_cb(
+            &mut self,
+            cb: impl Fn(String, crate::video::YuvFrame) + Send + Sync + 'static,
+        ) {
+            self.on_video_frame = Some(Arc::new(cb));
         }
 
         pub fn join(&mut self, peer_device_ids: &[String]) {
             #[cfg(target_os = "android")]
             let _ = peer_device_ids;
             #[cfg(not(target_os = "android"))]
-            if let (Some(on_sig), Some(on_spk)) = (self.on_signal.clone(), self.on_speaking.clone())
-            {
+            if let (Some(on_sig), Some(on_spk), Some(on_st)) = (
+                self.on_signal.clone(),
+                self.on_speaking.clone(),
+                self.on_stream_changed.clone(),
+            ) {
+                let on_vid = self
+                    .on_video_frame
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(|_, _| {}));
                 self.desktop_voice.start(
                     self.self_device_id.clone(),
                     self.ice_servers.clone(),
                     peer_device_ids.to_vec(),
                     on_sig,
                     on_spk,
+                    on_vid,
+                    on_st,
                 );
             }
         }
@@ -373,7 +387,6 @@ mod imp {
         }
 
         pub fn leave(&mut self) {
-            self.stop_capture_thread();
             #[cfg(not(target_os = "android"))]
             self.desktop_voice.stop();
         }
@@ -399,9 +412,6 @@ mod imp {
             self.desktop_voice.handle_signal(from_device_id, payload);
         }
 
-        pub fn handle_relay_video(&self, _device_id: &str, _is_keyframe: bool, _annex_b: &[u8]) {}
-        pub fn remove_relay_video(&self, _device_id: &str) {}
-
         pub fn supports_media(&self) -> bool {
             !cfg!(target_os = "android")
         }
@@ -410,397 +420,16 @@ mod imp {
             !cfg!(target_os = "android")
         }
 
-        fn stop_capture_thread(&mut self) {
-            if let Some(flag) = self.stop_capture.take() {
-                flag.store(true, Ordering::Relaxed);
-                if let Some(cb) = &self.on_stream_changed {
-                    cb(false);
-                }
-            }
-        }
-
         pub fn toggle_screen_share(&mut self) -> Result<bool, String> {
-            if self.stop_capture.is_some() {
-                self.stop_capture_thread();
-                return Ok(false);
-            }
             #[cfg(target_os = "android")]
             {
-                Err("Android can watch live H.264 streams; broadcasting uses desktop or web".into())
+                Err("Screen sharing requires desktop or web".into())
             }
             #[cfg(not(target_os = "android"))]
             {
-                let Some(on_frame) = self.on_stream_frame.clone() else {
-                    return Err("Not connected to a server".into());
-                };
-                let Some(on_changed) = self.on_stream_changed.clone() else {
-                    return Err("Not connected to a server".into());
-                };
-                let stop = Arc::new(AtomicBool::new(false));
-                let stop_bg = stop.clone();
-                self.stop_capture = Some(stop);
-                on_changed(true);
-
-                std::thread::Builder::new()
-                    .name("vibecord-h264-share".into())
-                    .spawn(move || {
-                        run_desktop_h264_capture(stop_bg, on_frame);
-                        on_changed(false);
-                    })
-                    .map_err(|e| format!("Failed to start capture thread: {e}"))?;
-                Ok(true)
+                self.desktop_voice.toggle_screen_share()
             }
         }
-    }
-
-    impl Drop for VoiceBridge {
-        fn drop(&mut self) {
-            if let Some(flag) = self.stop_capture.take() {
-                flag.store(true, Ordering::Relaxed);
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "android"))]
-    fn make_h264_encoder() -> Result<openh264::encoder::Encoder, String> {
-        use openh264::{
-            OpenH264API,
-            encoder::{
-                BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Profile,
-                UsageType, VuiConfig,
-            },
-        };
-        let cfg = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(2_200_000))
-            .max_frame_rate(FrameRate::from_hz(30.0))
-            .usage_type(UsageType::ScreenContentRealTime)
-            .profile(Profile::Baseline)
-            .complexity(Complexity::Low)
-            .intra_frame_period(IntraFramePeriod::from_num_frames(60))
-            .vui(VuiConfig::bt709());
-        Encoder::with_api_config(OpenH264API::from_source(), cfg)
-            .map_err(|e| format!("OpenH264 encoder init failed: {e}"))
-    }
-
-    #[cfg(not(target_os = "android"))]
-    fn wrap_h264_packet(is_keyframe: bool, annex_b: &[u8]) -> Vec<u8> {
-        let mut pkt = Vec::with_capacity(2 + annex_b.len());
-        pkt.push(0x02);
-        pkt.push(if is_keyframe { 1 } else { 0 });
-        pkt.extend_from_slice(annex_b);
-        pkt
-    }
-
-    #[cfg(target_os = "windows")]
-    fn run_desktop_h264_capture(stop: Arc<AtomicBool>, on_frame: StreamFrameCb) {
-        use openh264::{
-            encoder::FrameType,
-            formats::{BgraSliceU8, YUVBuffer},
-        };
-        use windows_sys::Win32::Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
-            CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
-            ReleaseDC, SRCCOPY, SelectObject,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
-        };
-
-        let Ok(mut encoder) = make_h264_encoder() else {
-            return;
-        };
-        let interval = std::time::Duration::from_millis(33);
-        let mut frame_idx = 0u64;
-        let mut encoded_buf = Vec::with_capacity(64 * 1024);
-
-        while !stop.load(Ordering::Relaxed) {
-            let started = std::time::Instant::now();
-            let captured = unsafe {
-                let w = GetSystemMetrics(SM_CXSCREEN);
-                let h = GetSystemMetrics(SM_CYSCREEN);
-                if w < 16 || h < 16 {
-                    None
-                } else {
-                    let screen_dc = GetDC(std::ptr::null_mut());
-                    if screen_dc.is_null() {
-                        None
-                    } else {
-                        let mem_dc = CreateCompatibleDC(screen_dc);
-                        let bmp = CreateCompatibleBitmap(screen_dc, w, h);
-                        let old = SelectObject(mem_dc, bmp);
-                        let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY);
-                        let mut bmi = BITMAPINFO {
-                            bmiHeader: BITMAPINFOHEADER {
-                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                                biWidth: w,
-                                biHeight: -h,
-                                biPlanes: 1,
-                                biBitCount: 32,
-                                biCompression: BI_RGB,
-                                biSizeImage: 0,
-                                biXPelsPerMeter: 0,
-                                biYPelsPerMeter: 0,
-                                biClrUsed: 0,
-                                biClrImportant: 0,
-                            },
-                            bmiColors: [std::mem::zeroed()],
-                        };
-                        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-                        let rows = if ok != 0 {
-                            GetDIBits(
-                                mem_dc,
-                                bmp,
-                                0,
-                                h as u32,
-                                bgra.as_mut_ptr().cast(),
-                                &mut bmi,
-                                DIB_RGB_COLORS,
-                            )
-                        } else {
-                            0
-                        };
-                        SelectObject(mem_dc, old);
-                        DeleteObject(bmp);
-                        DeleteDC(mem_dc);
-                        ReleaseDC(std::ptr::null_mut(), screen_dc);
-                        if rows > 0 {
-                            Some((bgra, w as usize, h as usize))
-                        } else {
-                            None
-                        }
-                    }
-                }
-            };
-
-            if let Some((bgra, w, h)) = captured {
-                let (dw, dh, scaled) = downscale_bgra_even(&bgra, w, h, 1280);
-                let yuv = YUVBuffer::from_bgra8_source(BgraSliceU8::new(&scaled, (dw, dh)));
-                if frame_idx % 60 == 0 {
-                    encoder.force_intra_frame();
-                }
-                if let Ok(bs) = encoder.encode(&yuv) {
-                    let ft = bs.frame_type();
-                    if ft != FrameType::Skip && ft != FrameType::Invalid {
-                        encoded_buf.clear();
-                        bs.write_vec(&mut encoded_buf);
-                        if !encoded_buf.is_empty() {
-                            let is_key = matches!(ft, FrameType::IDR | FrameType::I);
-                            on_frame(wrap_h264_packet(is_key, &encoded_buf));
-                        }
-                    }
-                }
-                frame_idx += 1;
-            }
-            if let Some(rem) = interval.checked_sub(started.elapsed()) {
-                std::thread::sleep(rem);
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    fn downscale_bgra_even(src: &[u8], w: usize, h: usize, max_w: usize) -> (usize, usize, Vec<u8>) {
-        let mut dw = if w > max_w { max_w } else { w };
-        let mut dh = (h * dw) / w;
-        dw = (dw & !1).max(16);
-        dh = (dh & !1).max(16);
-        if dw == w && dh == h {
-            return (w, h, src.to_vec());
-        }
-        let mut out = vec![0u8; dw * dh * 4];
-        for y in 0..dh {
-            let sy = (y * h) / dh;
-            for x in 0..dw {
-                let sx = (x * w) / dw;
-                let si = (sy * w + sx) * 4;
-                let di = (y * dw + x) * 4;
-                out[di..di + 4].copy_from_slice(&src[si..si + 4]);
-            }
-        }
-        (dw, dh, out)
-    }
-
-    #[cfg(all(unix, not(target_os = "android")))]
-    fn run_desktop_h264_capture(stop: Arc<AtomicBool>, on_frame: StreamFrameCb) {
-        use std::io::Read;
-        use std::process::{Command, Stdio};
-
-        // 1. Primary Linux X11 path: single persistent ffmpeg x11grab -> 30 fps H.264 Annex-B pipe.
-        if let Ok(display) = std::env::var("DISPLAY") {
-            if let Ok(mut child) = Command::new("ffmpeg")
-                .args([
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "x11grab",
-                    "-framerate",
-                    "30",
-                    "-i",
-                    &display,
-                    "-vf",
-                    "scale='min(1280,iw)':-2,format=yuv420p",
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "ultrafast",
-                    "-tune",
-                    "zerolatency",
-                    "-profile:v",
-                    "baseline",
-                    "-level",
-                    "3.1",
-                    "-g",
-                    "60",
-                    "-keyint_min",
-                    "60",
-                    "-sc_threshold",
-                    "0",
-                    "-b:v",
-                    "2200k",
-                    "-maxrate",
-                    "2800k",
-                    "-bufsize",
-                    "1200k",
-                    "-x264-params",
-                    "repeat-headers=1:annexb=1",
-                    "-f",
-                    "h264",
-                    "pipe:1",
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdout) = child.stdout.take() {
-                    let mut raw = Vec::<u8>::with_capacity(128 * 1024);
-                    let mut au = Vec::<u8>::with_capacity(64 * 1024);
-                    let mut au_is_key = false;
-                    let mut chunk = [0u8; 16384];
-                    while !stop.load(Ordering::Relaxed) {
-                        match stdout.read(&mut chunk) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                raw.extend_from_slice(&chunk[..n]);
-                                drain_annex_b_aus(&mut raw, &mut au, &mut au_is_key, &on_frame);
-                            }
-                        }
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return;
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-
-        // 2. Wayland fallback: grim PNG/PPM -> OpenH264 real-time screen encoder.
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            use openh264::{
-                encoder::FrameType,
-                formats::{RgbSliceU8, YUVBuffer},
-            };
-            if let Ok(mut encoder) = make_h264_encoder() {
-                let interval = std::time::Duration::from_millis(66);
-                let mut frame_idx = 0u64;
-                let mut encoded_buf = Vec::with_capacity(64 * 1024);
-                while !stop.load(Ordering::Relaxed) {
-                    let started = std::time::Instant::now();
-                    let Ok(out) = Command::new("grim").args(["-t", "ppm", "-"]).output() else {
-                        break;
-                    };
-                    if !out.status.success() || out.stdout.is_empty() {
-                        break;
-                    }
-                    if let Ok(img) = image::load_from_memory(&out.stdout) {
-                        let rgb = img.to_rgb8();
-                        let (w, h) = rgb.dimensions();
-                        let max_w = 1280u32;
-                        let target_w = (w.min(max_w) & !1).max(16);
-                        let target_h = (((h as u64 * target_w as u64) / w.max(1) as u64) as u32 & !1)
-                            .max(16);
-                        let resized = if target_w != w || target_h != h {
-                            image::imageops::resize(
-                                &rgb,
-                                target_w,
-                                target_h,
-                                image::imageops::FilterType::Triangle,
-                            )
-                        } else {
-                            rgb
-                        };
-                        let yuv = YUVBuffer::from_rgb8_source(RgbSliceU8::new(
-                            resized.as_raw(),
-                            (resized.width() as usize, resized.height() as usize),
-                        ));
-                        if frame_idx % 30 == 0 {
-                            encoder.force_intra_frame();
-                        }
-                        if let Ok(bs) = encoder.encode(&yuv) {
-                            let ft = bs.frame_type();
-                            if ft != FrameType::Skip && ft != FrameType::Invalid {
-                                encoded_buf.clear();
-                                bs.write_vec(&mut encoded_buf);
-                                if !encoded_buf.is_empty() {
-                                    let is_key = matches!(ft, FrameType::IDR | FrameType::I);
-                                    on_frame(wrap_h264_packet(is_key, &encoded_buf));
-                                }
-                            }
-                        }
-                        frame_idx += 1;
-                    }
-                    if let Some(rem) = interval.checked_sub(started.elapsed()) {
-                        std::thread::sleep(rem);
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(all(unix, not(target_os = "android")))]
-    fn drain_annex_b_aus(
-        raw: &mut Vec<u8>,
-        au: &mut Vec<u8>,
-        au_is_key: &mut bool,
-        on_frame: &StreamFrameCb,
-    ) {
-        let mut starts: Vec<(usize, usize)> = Vec::new();
-        let mut i = 0;
-        while i + 3 < raw.len() {
-            if raw[i] == 0 && raw[i + 1] == 0 {
-                if raw[i + 2] == 1 {
-                    starts.push((i, 3));
-                    i += 3;
-                    continue;
-                } else if i + 3 < raw.len() && raw[i + 2] == 0 && raw[i + 3] == 1 {
-                    starts.push((i, 4));
-                    i += 4;
-                    continue;
-                }
-            }
-            i += 1;
-        }
-        if starts.len() < 2 {
-            return;
-        }
-        for pair in starts.windows(2) {
-            let (s0, sc_len) = pair[0];
-            let (s1, _) = pair[1];
-            if s0 + sc_len >= s1 {
-                continue;
-            }
-            let nal_type = raw[s0 + sc_len] & 0x1f;
-            au.extend_from_slice(&raw[s0..s1]);
-            if nal_type == 5 {
-                *au_is_key = true;
-            }
-            if nal_type == 1 || nal_type == 5 {
-                on_frame(wrap_h264_packet(*au_is_key, au));
-                au.clear();
-                *au_is_key = false;
-            }
-        }
-        let keep_from = starts.last().unwrap().0;
-        raw.drain(..keep_from);
     }
 }
 
@@ -817,7 +446,6 @@ mod imp {
             ice_servers_json: &str,
             send_signal: &js_sys::Function,
             on_stream_changed: &js_sys::Function,
-            send_frame: &js_sys::Function,
             on_speaking: &js_sys::Function,
         );
         #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = playCue)]
@@ -836,10 +464,6 @@ mod imp {
         fn rtc_toggle_screen_share();
         #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = handleSignal)]
         fn rtc_handle_signal(from_device_id: &str, payload_json: &str);
-        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = handleRelayVideo)]
-        fn rtc_handle_relay_video(device_id: &str, is_keyframe: bool, data: &[u8]);
-        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = removeRelayVideo)]
-        fn rtc_remove_relay_video(device_id: &str);
 
         #[wasm_bindgen(js_namespace = window, js_name = __vibecordPickFile)]
         fn web_pick_file(cb: &js_sys::Function);
@@ -1078,7 +702,6 @@ mod imp {
             ice_servers: &[IceServer],
             on_signal: impl Fn(String, RtcSignalPayload) + 'static,
             on_stream_changed: impl Fn(bool) + 'static,
-            on_stream_frame: impl Fn(Vec<u8>) + 'static,
             on_speaking: impl Fn(String, bool) + 'static,
         ) {
             self._closures.clear();
@@ -1090,9 +713,6 @@ mod imp {
             let stream_cb = Closure::wrap(Box::new(move |streaming: bool| {
                 on_stream_changed(streaming);
             }) as Box<dyn FnMut(bool)>);
-            let frame_cb = Closure::wrap(Box::new(move |bytes: js_sys::Uint8Array| {
-                on_stream_frame(bytes.to_vec());
-            }) as Box<dyn FnMut(js_sys::Uint8Array)>);
             let speak_cb = Closure::wrap(Box::new(move |device_id: String, speaking: bool| {
                 on_speaking(device_id, speaking);
             }) as Box<dyn FnMut(String, bool)>);
@@ -1102,12 +722,10 @@ mod imp {
                 &ice_json,
                 sig_cb.as_ref().unchecked_ref(),
                 stream_cb.as_ref().unchecked_ref(),
-                frame_cb.as_ref().unchecked_ref(),
                 speak_cb.as_ref().unchecked_ref(),
             );
             self._closures.push(sig_cb.into_js_value());
             self._closures.push(stream_cb.into_js_value());
-            self._closures.push(frame_cb.into_js_value());
             self._closures.push(speak_cb.into_js_value());
         }
 
@@ -1142,14 +760,6 @@ mod imp {
             if let Ok(json) = serde_json::to_string(payload) {
                 rtc_handle_signal(from_device_id, &json);
             }
-        }
-
-        pub fn handle_relay_video(&self, device_id: &str, is_keyframe: bool, annex_b: &[u8]) {
-            rtc_handle_relay_video(device_id, is_keyframe, annex_b);
-        }
-
-        pub fn remove_relay_video(&self, device_id: &str) {
-            rtc_remove_relay_video(device_id);
         }
 
         pub fn supports_media(&self) -> bool {

@@ -413,7 +413,7 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         other => panic!("expected RtcSignal, got {other:?}"),
     }
 
-    // 5b. Binary screen-share frame relay between voice channel participants.
+    // 5b. Peer joins and leaves voice channel; VoiceUpdated broadcasts to both.
     sink_b
         .send(WsMessage::Text(
             serde_json::to_string(&ClientFrame::VoiceJoin {
@@ -427,51 +427,6 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     let _ = recv_frame(&mut stream_a).await;
     let _ = recv_frame(&mut stream_b).await;
 
-    let fake_jpeg = b"\xff\xd8\xff\xe0SCREENFRAME\xff\xd9".to_vec();
-    sink_a
-        .send(WsMessage::Binary(fake_jpeg.clone().into()))
-        .await
-        .unwrap();
-    let relayed = loop {
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), stream_b.next())
-            .await
-            .expect("binary relay timeout")
-            .expect("ws ended")
-            .expect("ws err");
-        if let WsMessage::Binary(bytes) = msg {
-            break bytes;
-        }
-    };
-    assert_eq!(relayed[0], 0x01);
-    let id_len = u16::from_be_bytes([relayed[1], relayed[2]]) as usize;
-    assert_eq!(&relayed[3..3 + id_len], alice.device_id.as_bytes());
-    assert_eq!(&relayed[3 + id_len..], fake_jpeg.as_slice());
-
-    // 5c. H.264 Annex-B (0x02) binary relay + IDR keyframe cache replay on late voice join.
-    let fake_idr = b"\x00\x00\x00\x01\x67SPS\x00\x00\x00\x01\x68PPS\x00\x00\x00\x01\x65IDR".to_vec();
-    let mut h264_pkt = vec![0x02u8, 0x01u8];
-    h264_pkt.extend_from_slice(&fake_idr);
-    sink_a
-        .send(WsMessage::Binary(h264_pkt.into()))
-        .await
-        .unwrap();
-    let relayed_h264 = loop {
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), stream_b.next())
-            .await
-            .expect("h264 relay timeout")
-            .expect("ws ended")
-            .expect("ws err");
-        if let WsMessage::Binary(bytes) = msg {
-            break bytes;
-        }
-    };
-    assert_eq!(relayed_h264[0], 0x02);
-    assert_eq!(relayed_h264[1], 0x01);
-    let id_len2 = u16::from_be_bytes([relayed_h264[2], relayed_h264[3]]) as usize;
-    assert_eq!(&relayed_h264[4..4 + id_len2], alice.device_id.as_bytes());
-    assert_eq!(&relayed_h264[4 + id_len2..], fake_idr.as_slice());
-
-    // Bot leaves and rejoins voice: server must immediately replay Alice's cached H.264 IDR keyframe.
     sink_b
         .send(WsMessage::Text(
             serde_json::to_string(&ClientFrame::VoiceLeave).unwrap().into(),
@@ -479,34 +434,6 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .await
         .unwrap();
     let _ = recv_frame(&mut stream_a).await;
-    let _ = recv_frame(&mut stream_b).await;
-
-    sink_b
-        .send(WsMessage::Text(
-            serde_json::to_string(&ClientFrame::VoiceJoin {
-                channel_id: voice_id.clone(),
-            })
-            .unwrap()
-            .into(),
-        ))
-        .await
-        .unwrap();
-    let _ = recv_frame(&mut stream_a).await;
-    let replayed = loop {
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), stream_b.next())
-            .await
-            .expect("keyframe replay timeout")
-            .expect("ws ended")
-            .expect("ws err");
-        if let WsMessage::Binary(bytes) = msg {
-            break bytes;
-        }
-    };
-    assert_eq!(replayed[0], 0x02);
-    assert_eq!(replayed[1], 0x01);
-    let id_len3 = u16::from_be_bytes([replayed[2], replayed[3]]) as usize;
-    assert_eq!(&replayed[4..4 + id_len3], alice.device_id.as_bytes());
-    assert_eq!(&replayed[4 + id_len3..], fake_idr.as_slice());
     let _ = recv_frame(&mut stream_b).await;
 
     // 6. Forum thread creation with thumbnail + reply + per-user thread pin + message pin.
