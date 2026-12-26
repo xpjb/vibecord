@@ -157,6 +157,7 @@ impl Drop for H264DecoderPipe {
 
 struct Peer {
     rtc: Rtc,
+    connected: bool,
     audio_mid: Option<Mid>,
     video_mid: Option<Mid>,
     pending_offer: Option<SdpPendingOffer>,
@@ -465,7 +466,11 @@ fn run_voice_loop(
         let mut req = [0u8; 20];
         req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
         req[4..8].copy_from_slice(&0x2112A442u32.to_be_bytes());
-        let ts = Instant::now().elapsed().as_nanos().to_le_bytes();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0x1234_5678_9abc_def0)
+            .to_le_bytes();
         req[8..20].copy_from_slice(&ts[..12]);
         if socket.send_to(&req, stun_addr).is_err() {
             continue;
@@ -497,6 +502,7 @@ fn run_voice_loop(
             }
         }
     }
+    log::info!("[voice] UDP local={local_addr} srflx={srflx_addr:?}");
     let _ = socket.set_nonblocking(true);
 
     let mic_queue: Arc<Mutex<VecDeque<[f32; OPUS_FRAME]>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -656,6 +662,7 @@ fn run_voice_loop(
         let decoder = OpusDecoder::new(OPUS_RATE as i32, 1).ok()?;
         Some(Peer {
             rtc,
+            connected: false,
             audio_mid: None,
             video_mid: None,
             pending_offer: None,
@@ -779,32 +786,45 @@ fn run_voice_loop(
                     match payload {
                         RtcSignalPayload::Sdp { sdp } => {
                             if sdp.kind == "offer" {
-                                if let Ok(offer) = SdpOffer::from_sdp_string(&sdp.sdp) {
-                                    if let Ok(answer) = peer.rtc.sdp_api().accept_offer(offer) {
-                                        on_signal(
-                                            from_device_id.clone(),
-                                            RtcSignalPayload::Sdp {
-                                                sdp: RtcSessionDesc {
-                                                    kind: "answer".into(),
-                                                    sdp: answer.to_sdp_string(),
+                                match SdpOffer::from_sdp_string(&sdp.sdp) {
+                                    Ok(offer) => match peer.rtc.sdp_api().accept_offer(offer) {
+                                        Ok(answer) => {
+                                            log::info!("[voice] accepted offer from {from_device_id}");
+                                            on_signal(
+                                                from_device_id.clone(),
+                                                RtcSignalPayload::Sdp {
+                                                    sdp: RtcSessionDesc {
+                                                        kind: "answer".into(),
+                                                        sdp: answer.to_sdp_string(),
+                                                    },
                                                 },
-                                            },
-                                        );
-                                    }
+                                            );
+                                        }
+                                        Err(e) => log::warn!("[voice] accept_offer({from_device_id}) failed: {e}"),
+                                    },
+                                    Err(e) => log::warn!("[voice] bad offer SDP from {from_device_id}: {e}"),
                                 }
                             } else if sdp.kind == "answer" {
-                                if let (Some(pending), Ok(answer)) = (
-                                    peer.pending_offer.take(),
-                                    SdpAnswer::from_sdp_string(&sdp.sdp),
-                                ) {
-                                    let _ = peer.rtc.sdp_api().accept_answer(pending, answer);
+                                match (peer.pending_offer.take(), SdpAnswer::from_sdp_string(&sdp.sdp)) {
+                                    (Some(pending), Ok(answer)) => {
+                                        if let Err(e) = peer.rtc.sdp_api().accept_answer(pending, answer) {
+                                            log::warn!("[voice] accept_answer({from_device_id}) failed: {e}");
+                                        } else {
+                                            log::info!("[voice] accepted answer from {from_device_id}");
+                                        }
+                                    }
+                                    (None, _) => log::warn!("[voice] answer from {from_device_id} without pending offer"),
+                                    (_, Err(e)) => log::warn!("[voice] bad answer SDP from {from_device_id}: {e}"),
                                 }
                             }
                         }
                         RtcSignalPayload::Candidate { candidate } => {
                             if !candidate.candidate.is_empty() {
-                                if let Ok(c) = Candidate::from_sdp_string(&candidate.candidate) {
-                                    peer.rtc.add_remote_candidate(c);
+                                match Candidate::from_sdp_string(&candidate.candidate) {
+                                    Ok(c) => {
+                                        peer.rtc.add_remote_candidate(c);
+                                    }
+                                    Err(e) => log::debug!("[voice] skip candidate from {from_device_id}: {e}"),
                                 }
                             }
                         }
@@ -865,6 +885,9 @@ fn run_voice_loop(
                         let data = &opus_pkt[..len];
                         let ts_now = Instant::now();
                         for peer in peers.values_mut() {
+                            if !peer.connected {
+                                continue;
+                            }
                             let Some(mid) = peer.audio_mid else {
                                 continue;
                             };
@@ -897,6 +920,13 @@ fn run_voice_loop(
                         let _ = socket.send_to(&tx.contents, tx.destination);
                     }
                     Ok(Output::Event(ev)) => match ev {
+                        Event::Connected => {
+                            peer.connected = true;
+                            log::info!("[voice] peer {pid} WebRTC connected");
+                        }
+                        Event::IceConnectionStateChange(st) => {
+                            log::info!("[voice] peer {pid} ICE state: {st:?}");
+                        }
                         Event::MediaAdded(m) if m.kind == MediaKind::Audio => {
                             peer.audio_mid = Some(m.mid);
                         }
@@ -948,5 +978,133 @@ fn run_voice_loop(
         }
 
         thread::sleep(Duration::from_millis(8));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn str0m_bidirectional_opus_loopback() {
+        CRYPTO_INIT.call_once(|| {
+            str0m::crypto::from_feature_flags().install_process_default();
+        });
+        let sock_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock_a.set_nonblocking(true).unwrap();
+        sock_b.set_nonblocking(true).unwrap();
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        let now = Instant::now();
+        let mut a = RtcConfig::new().build(now);
+        let mut b = RtcConfig::new().build(now);
+        a.add_local_candidate(Candidate::host(addr_a, "udp").unwrap());
+        b.add_local_candidate(Candidate::host(addr_b, "udp").unwrap());
+
+        let mut change = a.sdp_api();
+        let a_mid_a = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+        let _v_mid_a = change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+        let (offer, pending) = change.apply().unwrap();
+        let answer = b.sdp_api().accept_offer(offer).unwrap();
+        a.sdp_api().accept_answer(pending, answer).unwrap();
+
+        let mut enc_a = OpusEncoder::new(OPUS_RATE as i32, 1, Application::Voip).unwrap();
+        let mut enc_b = OpusEncoder::new(OPUS_RATE as i32, 1, Application::Voip).unwrap();
+        let mut dec_a = OpusDecoder::new(OPUS_RATE as i32, 1).unwrap();
+        let mut dec_b = OpusDecoder::new(OPUS_RATE as i32, 1).unwrap();
+        let mut tone = [0.0f32; OPUS_FRAME];
+        for (i, s) in tone.iter_mut().enumerate() {
+            *s = (i as f32 * 440.0 * std::f32::consts::TAU / OPUS_RATE as f32).sin() * 0.4;
+        }
+        let mut pkt = [0u8; 1500];
+        let mut dec_buf = [0.0f32; OPUS_FRAME];
+        let mut udp_buf = [0u8; 4096];
+
+        let mut a_mid_b: Option<Mid> = None;
+        let mut a_connected = false;
+        let mut b_connected = false;
+        let mut a_got_audio = 0usize;
+        let mut b_got_audio = 0usize;
+        let mut pts_a = 0u64;
+        let mut pts_b = 0u64;
+
+        for step in 0..200 {
+            let now = Instant::now();
+            while let Ok((n, src)) = sock_a.recv_from(&mut udp_buf) {
+                if let Ok(r) = Receive::new(Protocol::Udp, src, addr_a, &udp_buf[..n]) {
+                    let inp = Input::Receive(now, r);
+                    if a.accepts(&inp) {
+                        a.handle_input(inp).unwrap();
+                    }
+                }
+            }
+            while let Ok((n, src)) = sock_b.recv_from(&mut udp_buf) {
+                if let Ok(r) = Receive::new(Protocol::Udp, src, addr_b, &udp_buf[..n]) {
+                    let inp = Input::Receive(now, r);
+                    if b.accepts(&inp) {
+                        b.handle_input(inp).unwrap();
+                    }
+                }
+            }
+
+            if step % 2 == 0 {
+                let len_a = enc_a.encode(&tone, OPUS_FRAME, &mut pkt).unwrap();
+                if let Some(w) = a.writer(a_mid_a) {
+                    let pt = w.payload_params().find(|p| p.spec().codec == Codec::Opus).map(|p| p.pt());
+                    if let Some(pt) = pt {
+                        let _ = w.write(pt, now, MediaTime::new(pts_a, Frequency::FORTY_EIGHT_KHZ), &pkt[..len_a]);
+                        pts_a += OPUS_FRAME as u64;
+                    }
+                }
+                if let Some(mid_b) = a_mid_b {
+                    let len_b = enc_b.encode(&tone, OPUS_FRAME, &mut pkt).unwrap();
+                    if let Some(w) = b.writer(mid_b) {
+                        let pt = w.payload_params().find(|p| p.spec().codec == Codec::Opus).map(|p| p.pt());
+                        if let Some(pt) = pt {
+                            let _ = w.write(pt, now, MediaTime::new(pts_b, Frequency::FORTY_EIGHT_KHZ), &pkt[..len_b]);
+                            pts_b += OPUS_FRAME as u64;
+                        }
+                    }
+                }
+            }
+
+            let _ = a.handle_input(Input::Timeout(now));
+            while let Ok(out) = a.poll_output() {
+                match out {
+                    Output::Transmit(tx) => { let _ = sock_a.send_to(&tx.contents, tx.destination); }
+                    Output::Event(Event::Connected) => a_connected = true,
+                    Output::Event(Event::MediaData(md)) if md.params.spec().codec == Codec::Opus => {
+                        let n = dec_a.decode(&md.data, OPUS_FRAME, &mut dec_buf).unwrap();
+                        if n > 0 { a_got_audio += 1; }
+                    }
+                    Output::Timeout(_) => break,
+                    _ => {}
+                }
+            }
+
+            let _ = b.handle_input(Input::Timeout(now));
+            while let Ok(out) = b.poll_output() {
+                match out {
+                    Output::Transmit(tx) => { let _ = sock_b.send_to(&tx.contents, tx.destination); }
+                    Output::Event(Event::Connected) => b_connected = true,
+                    Output::Event(Event::MediaAdded(m)) if m.kind == MediaKind::Audio => a_mid_b = Some(m.mid),
+                    Output::Event(Event::MediaData(md)) if md.params.spec().codec == Codec::Opus => {
+                        let n = dec_b.decode(&md.data, OPUS_FRAME, &mut dec_buf).unwrap();
+                        if n > 0 { b_got_audio += 1; }
+                    }
+                    Output::Timeout(_) => break,
+                    _ => {}
+                }
+            }
+
+            if a_got_audio >= 3 && b_got_audio >= 3 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(a_connected && b_connected, "connected: a={a_connected} b={b_connected}");
+        assert!(a_got_audio >= 3 && b_got_audio >= 3, "audio: a={a_got_audio} b={b_got_audio} mid_b={a_mid_b:?}");
     }
 }

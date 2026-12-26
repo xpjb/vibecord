@@ -331,6 +331,17 @@ enum Modal {
         author: String,
         preview: String,
     },
+    AvatarCrop {
+        raw_rgba: Vec<u8>,
+        img_w: u32,
+        img_h: u32,
+        center_x: f32,
+        center_y: f32,
+        zoom: f32,
+        dragging: bool,
+        drag_last: Vec2,
+        stage_size: f32,
+    },
     EmojiManager {
         editing_id: Option<String>,
         name: Editor,
@@ -1428,6 +1439,10 @@ impl VibecordApp {
                         self.load_emoji_candidate(ctx, &filename, bytes);
                         return;
                     }
+                    if target == UploadTarget::Avatar {
+                        self.open_avatar_crop(ctx, bytes);
+                        return;
+                    }
                     if let Err(err) = Self::check_upload_size(bytes.len()) {
                         self.set_toast(err);
                         return;
@@ -1849,6 +1864,8 @@ impl VibecordApp {
                     if let Some(target) = target {
                         if target == UploadTarget::CustomEmoji {
                             self.load_emoji_candidate(ctx, &filename, bytes);
+                        } else if target == UploadTarget::Avatar {
+                            self.open_avatar_crop(ctx, bytes);
                         } else if let Err(err) = Self::check_upload_size(bytes.len()) {
                             self.set_toast(err);
                         } else if let Some(profile) = self.store.active_profile().cloned() {
@@ -1883,6 +1900,8 @@ impl VibecordApp {
                         && matches!(self.modal, Some(Modal::EmojiManager { .. }))
                     {
                         self.load_emoji_candidate(ctx, &filename, bytes);
+                    } else if self.upload_target == UploadTarget::Avatar {
+                        self.open_avatar_crop(ctx, bytes);
                     } else if let Err(err) = Self::check_upload_size(bytes.len()) {
                         self.set_toast(err);
                     } else if let Some(profile) = self.store.active_profile().cloned() {
@@ -3100,6 +3119,39 @@ impl VibecordApp {
         self.renderer.set_custom_emojis(by_name, by_id);
     }
 
+    fn open_avatar_crop(&mut self, ctx: &Ctx, bytes: Vec<u8>) {
+        if bytes.len() > 24 * 1024 * 1024 {
+            self.set_toast("Image is too large (max 24 MB before cropping)".into());
+            return;
+        }
+        match crate::img::decode_rgba(&bytes) {
+            Ok(decoded) if decoded.width > 0 && decoded.height > 0 => {
+                self.renderer.remove_image("__avatar_crop__");
+                self.renderer.upload_rgba(
+                    ctx,
+                    "__avatar_crop__".into(),
+                    decoded.width,
+                    decoded.height,
+                    &decoded.data,
+                );
+                self.modal = Some(Modal::AvatarCrop {
+                    raw_rgba: decoded.data,
+                    img_w: decoded.width,
+                    img_h: decoded.height,
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    zoom: 1.0,
+                    dragging: false,
+                    drag_last: Vec2::default(),
+                    stage_size: 244.0,
+                });
+                self.focus = Focus::None;
+            }
+            Ok(_) => self.set_toast("Empty image".into()),
+            Err(err) => self.set_toast(err),
+        }
+    }
+
     fn load_emoji_candidate(&mut self, ctx: &Ctx, filename: &str, bytes: Vec<u8>) {
         if bytes.len() > 24 * 1024 * 1024 {
             if let Some(Modal::EmojiManager { error, .. }) = &mut self.modal {
@@ -3340,6 +3392,11 @@ impl VibecordApp {
                 attachment_id: String,
             },
             DeleteMessage(String),
+            UploadCroppedAvatar {
+                server_url: String,
+                token: String,
+                bytes: Vec<u8>,
+            },
         }
         let mut action = Action::None;
         if let Some(modal) = &mut self.modal {
@@ -3621,6 +3678,32 @@ impl VibecordApp {
                 Modal::ConfirmDelete { message_id, .. } => {
                     action = Action::DeleteMessage(message_id.clone());
                 }
+                Modal::AvatarCrop {
+                    raw_rgba,
+                    img_w,
+                    img_h,
+                    center_x,
+                    center_y,
+                    zoom,
+                    ..
+                } => {
+                    let Some(profile) = active_profile else {
+                        return;
+                    };
+                    match crop_avatar_png(raw_rgba, *img_w, *img_h, *center_x, *center_y, *zoom) {
+                        Ok(bytes) => {
+                            action = Action::UploadCroppedAvatar {
+                                server_url: profile.url,
+                                token: profile.access_token,
+                                bytes,
+                            };
+                        }
+                        Err(err) => {
+                            self.set_toast(err);
+                            return;
+                        }
+                    }
+                }
                 Modal::EmojiManager {
                     editing_id,
                     name,
@@ -3811,6 +3894,23 @@ impl VibecordApp {
                 };
                 self.net
                     .send(NetCommand::Send(ClientFrame::DeleteMessage { message_id }));
+            }
+            Action::UploadCroppedAvatar {
+                server_url,
+                token,
+                bytes,
+            } => {
+                self.renderer.remove_image("__avatar_crop__");
+                self.modal = None;
+                self.upload_target = UploadTarget::Avatar;
+                self.net.send(NetCommand::UploadAttachment {
+                    server_url,
+                    token,
+                    filename: "avatar.png".into(),
+                    mime: "image/png".into(),
+                    bytes,
+                });
+                self.set_toast("Uploading profile picture...".into());
             }
         }
     }
@@ -4129,6 +4229,31 @@ impl VibecordApp {
                         attachment_id: None,
                     }));
                 self.set_toast("Profile picture removed".into());
+            }
+            Hit::AvatarCropStage => {}
+            Hit::AvatarCropZoom(delta) => {
+                if let Some(Modal::AvatarCrop {
+                    img_w,
+                    img_h,
+                    center_x,
+                    center_y,
+                    zoom,
+                    ..
+                }) = &mut self.modal
+                {
+                    if delta == 0 {
+                        *zoom = 1.0;
+                        *center_x = 0.5;
+                        *center_y = 0.5;
+                    } else {
+                        let factor = if delta > 0 { 1.25 } else { 1.0 / 1.25 };
+                        *zoom = (*zoom * factor).clamp(1.0, 5.0);
+                        let (_, _, u_span, v_span) =
+                            avatar_crop_uv(*img_w, *img_h, *center_x, *center_y, *zoom);
+                        *center_x = center_x.clamp(u_span * 0.5, 1.0 - u_span * 0.5);
+                        *center_y = center_y.clamp(v_span * 0.5, 1.0 - v_span * 0.5);
+                    }
+                }
             }
             Hit::AdjustUiScale(delta) => self.adjust_ui_scale(delta),
             Hit::AdjustChatTextScale(delta) => self.adjust_chat_text_scale(delta),
@@ -4876,7 +5001,7 @@ impl VibecordApp {
                 }
                 Modal::Feedback { .. } => Some((20, true)),
                 Modal::ConfirmUpload { .. } => Some((21, true)),
-                Modal::ConfirmDelete { .. } => None,
+                Modal::ConfirmDelete { .. } | Modal::AvatarCrop { .. } => None,
                 Modal::Settings { focused_field, .. } => {
                     Some((25 + (*focused_field as u8).min(5), *focused_field == 5))
                 }
@@ -6375,6 +6500,32 @@ impl ChadApp for VibecordApp {
                     }
                     return;
                 }
+                if let Some(Modal::AvatarCrop {
+                    img_w,
+                    img_h,
+                    center_x,
+                    center_y,
+                    zoom,
+                    dragging,
+                    drag_last,
+                    stage_size,
+                    ..
+                }) = &mut self.modal
+                    && *dragging
+                {
+                    let dx = self.cursor.x - drag_last.x;
+                    let dy = self.cursor.y - drag_last.y;
+                    *drag_last = self.cursor;
+                    let sz = stage_size.max(32.0);
+                    let (_, _, u_span, v_span) =
+                        avatar_crop_uv(*img_w, *img_h, *center_x, *center_y, *zoom);
+                    *center_x = (*center_x - (dx / sz) * u_span)
+                        .clamp(u_span * 0.5, 1.0 - u_span * 0.5);
+                    *center_y = (*center_y - (dy / sz) * v_span)
+                        .clamp(v_span * 0.5, 1.0 - v_span * 0.5);
+                    ctx.request_redraw();
+                    return;
+                }
                 if let Some(auto) = &mut self.autoscroll {
                     auto.pointer = self.cursor;
                     ctx.request_redraw();
@@ -7011,6 +7162,21 @@ impl ChadApp for VibecordApp {
                     ctx.request_redraw();
                     return;
                 }
+                if let Some(Modal::AvatarCrop {
+                    dragging,
+                    drag_last,
+                    ..
+                }) = &mut self.modal
+                {
+                    let hit = hit_test(&self.hit_rects, self.cursor);
+                    if matches!(hit, Some(Hit::AvatarCropStage)) {
+                        *dragging = true;
+                        *drag_last = self.cursor;
+                        self.controls.press(hit);
+                        ctx.request_redraw();
+                        return;
+                    }
+                }
                 if self.autoscroll.take().is_some() {
                     self.controls.press(None);
                     ctx.request_redraw();
@@ -7190,6 +7356,14 @@ impl ChadApp for VibecordApp {
                     }
                     return;
                 }
+                if let Some(Modal::AvatarCrop { dragging, .. }) = &mut self.modal
+                    && *dragging
+                {
+                    *dragging = false;
+                    self.controls.press(None);
+                    ctx.request_redraw();
+                    return;
+                }
                 if self.minimap.drag.is_some() && self.minimap.touch_finger.is_none() {
                     let _ = self.minimap.release();
                     ctx.request_redraw();
@@ -7232,6 +7406,27 @@ impl ChadApp for VibecordApp {
                         let steps = (dy / (80.0 * scale)).clamp(-2.0, 2.0);
                         let factor = 1.25f32.powf(steps);
                         self.zoom_viewer_at(factor, self.cursor);
+                        ctx.request_redraw();
+                    }
+                    return;
+                }
+                if let Some(Modal::AvatarCrop {
+                    img_w,
+                    img_h,
+                    center_x,
+                    center_y,
+                    zoom,
+                    ..
+                }) = &mut self.modal
+                {
+                    if dy.abs() > 0.0 {
+                        let steps = (dy / (80.0 * scale)).clamp(-2.0, 2.0);
+                        let factor = 1.18f32.powf(steps);
+                        *zoom = (*zoom * factor).clamp(1.0, 5.0);
+                        let (_, _, u_span, v_span) =
+                            avatar_crop_uv(*img_w, *img_h, *center_x, *center_y, *zoom);
+                        *center_x = center_x.clamp(u_span * 0.5, 1.0 - u_span * 0.5);
+                        *center_y = center_y.clamp(v_span * 0.5, 1.0 - v_span * 0.5);
                         ctx.request_redraw();
                     }
                     return;
@@ -7610,6 +7805,11 @@ impl ChadApp for VibecordApp {
                                 if let Some(png_bytes) = read_clipboard_png() {
                                     if target == UploadTarget::CustomEmoji {
                                         self.load_emoji_candidate(ctx, "paste.png", png_bytes);
+                                        ctx.request_redraw();
+                                        return;
+                                    }
+                                    if target == UploadTarget::Avatar {
+                                        self.open_avatar_crop(ctx, png_bytes);
                                         ctx.request_redraw();
                                         return;
                                     }
@@ -10124,6 +10324,7 @@ impl ChadApp for VibecordApp {
                         color(0x131a26),
                         layout.screen,
                     );
+                    let mut mention_dots: Vec<Rect> = Vec::new();
                     for (i, member) in matches.into_iter().enumerate() {
                         let rr = Rect::new(
                             pop.x + pad,
@@ -10163,17 +10364,12 @@ impl ChadApp for VibecordApp {
                         );
                         if self.online_members.contains(&member.id) {
                             let dot = 7.0 * s;
-                            layer.rounded(
-                                Rect::new(
-                                    av_r.x + av_r.width - dot + 1.0 * s,
-                                    av_r.y + av_r.height - dot + 1.0 * s,
-                                    dot,
-                                    dot,
-                                ),
-                                [dot * 0.5; 4],
-                                color(0x3ee080),
-                                layout.screen,
-                            );
+                            mention_dots.push(Rect::new(
+                                av_r.x + av_r.width - dot + 1.0 * s,
+                                av_r.y + av_r.height - dot + 1.0 * s,
+                                dot,
+                                dot,
+                            ));
                         }
                         let label = format!("@{}", member.handle);
                         let badge_w = if is_bot { 36.0 * s } else { 0.0 };
@@ -10212,6 +10408,20 @@ impl ChadApp for VibecordApp {
                             );
                         }
                         self.hit_rects.push((hit, rr));
+                    }
+                    if !mention_dots.is_empty() {
+                        layer.above();
+                        let dpad = 1.5 * s;
+                        for dr in mention_dots {
+                            let ring = Rect::new(
+                                dr.x - dpad,
+                                dr.y - dpad,
+                                dr.width + dpad * 2.0,
+                                dr.height + dpad * 2.0,
+                            );
+                            layer.rounded(ring, [ring.width * 0.5; 4], color(0x131a26), layout.screen);
+                            layer.rounded(dr, [dr.width * 0.5; 4], color(0x3ee080), layout.screen);
+                        }
                     }
                 }
             }
@@ -10788,6 +10998,7 @@ impl ChadApp for VibecordApp {
                 let bo = self.online_members.contains(&b.id);
                 bo.cmp(&ao).then_with(|| a.handle.cmp(&b.handle))
             });
+            let mut member_dots: Vec<(Rect, u32)> = Vec::new();
             for m in sorted_members {
                 let row = Rect::new(sb.x + 12.0 * s, y, sb.width - 22.0 * s, 26.0 * s);
                 let online = self.online_members.contains(&m.id);
@@ -10803,12 +11014,10 @@ impl ChadApp for VibecordApp {
                     list_clip,
                 );
                 let d = 7.0 * s;
-                layer.rounded(
+                member_dots.push((
                     Rect::new(av_r.x + av_d - d + 1.0, av_r.y + av_d - d + 1.0, d, d),
-                    [d * 0.5; 4],
-                    color(if online { 0x57c985 } else { 0x4d596b }),
-                    list_clip,
-                );
+                    if online { 0x57c985 } else { 0x4d596b },
+                ));
                 let nw = self.renderer.centered_label(
                     &mut layer,
                     &m.handle,
@@ -10840,6 +11049,20 @@ impl ChadApp for VibecordApp {
                     );
                 }
                 y += 26.0 * s;
+            }
+            if !member_dots.is_empty() {
+                layer.above();
+                let pad = 1.5 * s;
+                for (dr, hex) in member_dots {
+                    let ring = Rect::new(
+                        dr.x - pad,
+                        dr.y - pad,
+                        dr.width + pad * 2.0,
+                        dr.height + pad * 2.0,
+                    );
+                    layer.rounded(ring, [ring.width * 0.5; 4], color(0x131924), list_clip);
+                    layer.rounded(dr, [dr.width * 0.5; 4], color(hex), list_clip);
+                }
             }
             let content_h = (y + self.sidebar_scroll - list_clip.y) + 12.0 * s;
             self.sidebar_max_scroll = (content_h - list_clip.height).max(0.0);
@@ -10983,8 +11206,27 @@ impl ChadApp for VibecordApp {
                 footer,
             );
             let dot_d = 9.0 * s;
+            let dot_r = Rect::new(
+                av_rect.x + av_d - dot_d + 1.0,
+                av_rect.y + av_d - dot_d + 1.0,
+                dot_d,
+                dot_d,
+            );
+            let pad = 1.5 * s;
+            layer.above();
             layer.rounded(
-                Rect::new(av_rect.x + av_d - dot_d + 1.0, av_rect.y + av_d - dot_d + 1.0, dot_d, dot_d),
+                Rect::new(
+                    dot_r.x - pad,
+                    dot_r.y - pad,
+                    dot_r.width + pad * 2.0,
+                    dot_r.height + pad * 2.0,
+                ),
+                [(dot_d + pad * 2.0) * 0.5; 4],
+                color(0x0f131b),
+                footer,
+            );
+            layer.rounded(
+                dot_r,
                 [dot_d * 0.5; 4],
                 color(if self.connected { 0x57c985 } else { 0x808c9e }),
                 footer,
@@ -11100,6 +11342,7 @@ impl ChadApp for VibecordApp {
                     }
                 }
                 Modal::ConfirmDelete { .. } => 196.0 * s,
+                Modal::AvatarCrop { .. } => (432.0 * s).min(layout.screen.height - 24.0 * s),
                 Modal::EmojiManager { .. } => 520.0 * s.min((layout.screen.height - 40.0 * s) / 520.0),
             };
             let card = Rect::new(
@@ -12772,6 +13015,142 @@ impl ChadApp for VibecordApp {
                     );
                     self.hit_rects.push((Hit::ModalSubmit, del_rect));
                 }
+                Modal::AvatarCrop {
+                    img_w,
+                    img_h,
+                    center_x,
+                    center_y,
+                    zoom,
+                    stage_size,
+                    ..
+                } => {
+                    self.renderer.label(
+                        &mut layer,
+                        "Crop Profile Picture",
+                        Vec2::new(card.x + pad, card.y + pad),
+                        16.5 * s,
+                        color(0xeff5fc),
+                        true,
+                        card,
+                    );
+                    self.renderer.label(
+                        &mut layer,
+                        "Drag to position · Scroll or +/- to zoom",
+                        Vec2::new(card.x + pad, card.y + 46.0 * s),
+                        12.0 * s,
+                        color(0x8fa3bd),
+                        false,
+                        card,
+                    );
+                    let avail_h = (card.height - 178.0 * s).max(120.0 * s);
+                    let sz = (244.0 * s).min(fw).min(avail_h);
+                    *stage_size = sz;
+                    let stage = Rect::new(
+                        card.x + (card.width - sz) * 0.5,
+                        card.y + 72.0 * s,
+                        sz,
+                        sz,
+                    );
+                    let (u0, v0, u_span, v_span) =
+                        avatar_crop_uv(*img_w, *img_h, *center_x, *center_y, *zoom);
+                    let uv = [u0, v0, u0 + u_span, v0 + v_span];
+                    layer.rounded(stage, [12.0 * s; 4], color(0x0b0f17), card);
+                    layer.image_sub(
+                        "__avatar_crop__".into(),
+                        stage,
+                        uv,
+                        [12.0 * s; 4],
+                        0,
+                        card,
+                    );
+                    layer.above();
+                    layer.rounded(stage, [12.0 * s; 4], color_alpha(0x080c14, 0.58), card);
+                    let ring_pad = 2.0 * s;
+                    let ring = Rect::new(
+                        stage.x + ring_pad,
+                        stage.y + ring_pad,
+                        stage.width - ring_pad * 2.0,
+                        stage.height - ring_pad * 2.0,
+                    );
+                    layer.rounded(ring, [ring.width * 0.5; 4], color(0x56b6f5), card);
+                    let circ = Rect::new(
+                        ring.x + ring_pad,
+                        ring.y + ring_pad,
+                        ring.width - ring_pad * 2.0,
+                        ring.height - ring_pad * 2.0,
+                    );
+                    layer.image_sub(
+                        "__avatar_crop__".into(),
+                        circ,
+                        uv,
+                        [circ.width * 0.5; 4],
+                        0,
+                        card,
+                    );
+                    self.hit_rects.push((Hit::AvatarCropStage, stage));
+
+                    let ctrl_y = stage.y + stage.height + 14.0 * s;
+                    let ctrl_h = 30.0 * s;
+                    let minus_r = Rect::new(stage.x, ctrl_y, 34.0 * s, ctrl_h);
+                    self.paint_button(
+                        &mut layer,
+                        Hit::AvatarCropZoom(-1),
+                        minus_r,
+                        "-",
+                        15.0 * s,
+                        false,
+                        card,
+                    );
+                    let plus_r = Rect::new(stage.x + 104.0 * s, ctrl_y, 34.0 * s, ctrl_h);
+                    self.paint_button(
+                        &mut layer,
+                        Hit::AvatarCropZoom(1),
+                        plus_r,
+                        "+",
+                        15.0 * s,
+                        false,
+                        card,
+                    );
+                    self.renderer.centered_label(
+                        &mut layer,
+                        &format!("{:.0}%", *zoom * 100.0),
+                        Rect::new(minus_r.x + minus_r.width, ctrl_y, 70.0 * s, ctrl_h),
+                        12.5 * s,
+                        color(0xd8e4f2),
+                        true,
+                        true,
+                        card,
+                    );
+                    self.paint_button(
+                        &mut layer,
+                        Hit::AvatarCropZoom(0),
+                        Rect::new(stage.x + stage.width - 74.0 * s, ctrl_y, 74.0 * s, ctrl_h),
+                        "Reset",
+                        12.5 * s,
+                        false,
+                        card,
+                    );
+
+                    let btn_y = card.y + card.height - pad - 34.0 * s;
+                    self.paint_button(
+                        &mut layer,
+                        Hit::ModalCancel,
+                        Rect::new(card.x + pad, btn_y, 92.0 * s, 34.0 * s),
+                        "Cancel",
+                        13.0 * s,
+                        false,
+                        card,
+                    );
+                    self.paint_button(
+                        &mut layer,
+                        Hit::ModalSubmit,
+                        Rect::new(card.x + card.width - pad - 122.0 * s, btn_y, 122.0 * s, 34.0 * s),
+                        "Save Avatar",
+                        13.5 * s,
+                        true,
+                        card,
+                    );
+                }
                 Modal::EmojiManager {
                     editing_id,
                     name,
@@ -14098,7 +14477,7 @@ fn active_input_in<'a>(
             }
             Modal::Feedback { body, .. } => Some(body),
             Modal::ConfirmUpload { caption, .. } => Some(caption),
-            Modal::ConfirmDelete { .. } => None,
+            Modal::ConfirmDelete { .. } | Modal::AvatarCrop { .. } => None,
             Modal::Settings {
                 focused_field,
                 handle,
@@ -14203,7 +14582,7 @@ fn editor_for_hit_in<'a>(
             },
             Modal::Feedback { body, .. } => Some(body),
             Modal::ConfirmUpload { caption, .. } => Some(caption),
-            Modal::ConfirmDelete { .. } => None,
+            Modal::ConfirmDelete { .. } | Modal::AvatarCrop { .. } => None,
             Modal::EmojiManager { name, .. } => Some(name),
             _ => None,
         },
@@ -14738,9 +15117,75 @@ fn remove_corner_bg(w: u32, h: u32, rgba: &mut [u8], fixed_bg: Option<[u8; 3]>, 
     }
 }
 
+fn avatar_crop_uv(img_w: u32, img_h: u32, center_x: f32, center_y: f32, zoom: f32) -> (f32, f32, f32, f32) {
+    let w = img_w.max(1) as f32;
+    let h = img_h.max(1) as f32;
+    let side = w.min(h) / zoom.clamp(1.0, 5.0);
+    let u_span = (side / w).clamp(0.01, 1.0);
+    let v_span = (side / h).clamp(0.01, 1.0);
+    let cx = center_x.clamp(u_span * 0.5, 1.0 - u_span * 0.5);
+    let cy = center_y.clamp(v_span * 0.5, 1.0 - v_span * 0.5);
+    (cx - u_span * 0.5, cy - v_span * 0.5, u_span, v_span)
+}
+
+fn crop_avatar_png(
+    raw_rgba: &[u8],
+    img_w: u32,
+    img_h: u32,
+    center_x: f32,
+    center_y: f32,
+    zoom: f32,
+) -> Result<Vec<u8>, String> {
+    if img_w == 0 || img_h == 0 || raw_rgba.len() < (img_w as usize * img_h as usize * 4) {
+        return Err("Invalid image buffer".into());
+    }
+    let (u0, v0, u_span, v_span) = avatar_crop_uv(img_w, img_h, center_x, center_y, zoom);
+    let x0 = (u0 * img_w as f32).round().clamp(0.0, (img_w - 1) as f32) as u32;
+    let y0 = (v0 * img_h as f32).round().clamp(0.0, (img_h - 1) as f32) as u32;
+    let cw = ((u_span * img_w as f32).round() as u32).clamp(1, img_w - x0);
+    let ch = ((v_span * img_h as f32).round() as u32).clamp(1, img_h - y0);
+    let mut cropped = vec![0u8; cw as usize * ch as usize * 4];
+    for row in 0..ch as usize {
+        let src_start = ((y0 as usize + row) * img_w as usize + x0 as usize) * 4;
+        let dst_start = row * cw as usize * 4;
+        cropped[dst_start..dst_start + cw as usize * 4]
+            .copy_from_slice(&raw_rgba[src_start..src_start + cw as usize * 4]);
+    }
+    let out_dim = 256u32;
+    let resized = crate::img::resize_rgba(
+        cw,
+        ch,
+        &cropped,
+        out_dim,
+        out_dim,
+        crate::img::Filter::Lanczos3,
+    );
+    crate::img::encode_png(out_dim, out_dim, &resized)
+}
+
 #[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crop_avatar_png_extracts_selected_quadrant() {
+        let mut src = vec![0u8; 400 * 200 * 4];
+        for y in 0..200 {
+            for x in 0..400 {
+                let i = (y * 400 + x) * 4;
+                if x < 200 {
+                    src[i..i + 4].copy_from_slice(&[220, 40, 40, 255]);
+                } else {
+                    src[i..i + 4].copy_from_slice(&[40, 80, 220, 255]);
+                }
+            }
+        }
+        let png = crop_avatar_png(&src, 400, 200, 0.75, 0.5, 1.0).unwrap();
+        let dec = crate::img::decode_rgba(&png).unwrap();
+        assert_eq!((dec.width, dec.height), (256, 256));
+        let mid = (128 * 256 + 128) * 4;
+        assert!(dec.data[mid + 2] > 180 && dec.data[mid] < 80);
+    }
 
     #[test]
     fn parse_file_uri_decodes_spaces_and_unicode() {

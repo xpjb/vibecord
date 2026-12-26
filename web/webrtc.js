@@ -15,7 +15,11 @@ class VibecordRtc {
     this.screenStream = null;
     this.muted = false;
     this.deafened = false;
-    this.peers = new Map(); // deviceId -> { pc, audioEl, videoEl, makingOffer }
+    this.inVoice = false;
+    this.joiningVoice = false;
+    this.joinPromise = Promise.resolve();
+    this.desiredPeers = [];
+    this.peers = new Map(); // deviceId -> { pc, audioEl, videoEl, cardEl, makingOffer, pendingCandidates, signalChain }
     this.stageEl = document.getElementById("stream-stage");
     this.videoHost = document.getElementById("stream-videos");
   }
@@ -141,32 +145,58 @@ class VibecordRtc {
     }, 80);
   }
 
-  async joinVoice(peerDeviceIdsJson) {
-    if (!this.localAudio) {
-      try {
-        this.localAudio = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: false,
-        });
-        for (const t of this.localAudio.getAudioTracks()) {
-          t.enabled = !this.muted;
+  joinVoice(peerDeviceIdsJson) {
+    this.inVoice = true;
+    this._parseDesiredPeers(peerDeviceIdsJson);
+    const run = async () => {
+      if (!this.localAudio) {
+        this.joiningVoice = true;
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            video: false,
+          });
+          if (!this.inVoice) {
+            for (const t of stream.getTracks()) t.stop();
+            return;
+          }
+          this.localAudio = stream;
+          for (const t of this.localAudio.getAudioTracks()) {
+            t.enabled = !this.muted;
+          }
+          if (this.selfDeviceId) {
+            this._attachVad(this.selfDeviceId, this.localAudio);
+          }
+        } catch (err) {
+          console.warn("Microphone unavailable; joining voice listen-only:", err);
+        } finally {
+          this.joiningVoice = false;
         }
-        if (this.selfDeviceId) {
-          this._attachVad(this.selfDeviceId, this.localAudio);
-        }
-      } catch (err) {
-        console.warn("Microphone unavailable; joining voice listen-only:", err);
       }
-    }
-    this.syncPeers(peerDeviceIdsJson);
+      if (!this.inVoice) return;
+      this._syncDesiredPeers();
+    };
+    this.joinPromise = run();
+    return this.joinPromise;
+  }
+
+  _parseDesiredPeers(peerDeviceIdsJson) {
+    try {
+      const parsed = JSON.parse(peerDeviceIdsJson);
+      if (Array.isArray(parsed)) {
+        this.desiredPeers = parsed.filter((id) => id && id !== this.selfDeviceId);
+      }
+    } catch {}
   }
 
   syncPeers(peerDeviceIdsJson) {
-    let targetIds = [];
-    try {
-      targetIds = JSON.parse(peerDeviceIdsJson);
-    } catch {}
-    const keep = new Set(targetIds.filter((id) => id && id !== this.selfDeviceId));
+    this._parseDesiredPeers(peerDeviceIdsJson);
+    if (!this.inVoice || this.joiningVoice) return;
+    this._syncDesiredPeers();
+  }
+
+  _syncDesiredPeers() {
+    const keep = new Set(this.desiredPeers);
 
     for (const [id] of this.peers) {
       if (!keep.has(id)) {
@@ -182,6 +212,9 @@ class VibecordRtc {
   }
 
   leaveVoice() {
+    this.inVoice = false;
+    this.joiningVoice = false;
+    this.desiredPeers = [];
     for (const id of Array.from(this.vadNodes.keys())) {
       this._detachVad(id);
     }
@@ -261,15 +294,24 @@ class VibecordRtc {
     if (this.onStreamChanged) this.onStreamChanged(false);
   }
 
-  async handleSignal(fromDeviceId, payloadJson) {
+  handleSignal(fromDeviceId, payloadJson) {
+    if (!this.inVoice) return;
     let payload;
     try {
       payload = JSON.parse(payloadJson);
     } catch {
       return;
     }
-    const peer = this._ensurePeer(fromDeviceId, false);
+    this.joinPromise.then(() => {
+      if (!this.inVoice) return;
+      const peer = this._ensurePeer(fromDeviceId, false);
+      peer.signalChain = peer.signalChain.then(() => this._processSignal(fromDeviceId, peer, payload));
+    });
+  }
+
+  async _processSignal(fromDeviceId, peer, payload) {
     const pc = peer.pc;
+    if (pc.signalingState === "closed") return;
     const polite = this.selfDeviceId > fromDeviceId;
 
     try {
@@ -281,13 +323,27 @@ class VibecordRtc {
           return;
         }
         await pc.setRemoteDescription(desc);
+        if (peer.pendingCandidates.length > 0) {
+          const queued = peer.pendingCandidates.splice(0);
+          for (const c of queued) {
+            try {
+              await pc.addIceCandidate(new RTCIceCandidate(c));
+            } catch (err) {
+              console.warn("Queued ICE candidate failed with", fromDeviceId, err);
+            }
+          }
+        }
         if (desc.type === "offer") {
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           this._emitSignal(fromDeviceId, { sdp: pc.localDescription });
         }
       } else if (payload.candidate) {
-        await pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
+        if (!pc.remoteDescription) {
+          peer.pendingCandidates.push(payload.candidate);
+        } else {
+          await pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
+        }
       }
     } catch (err) {
       console.warn("WebRTC signal error with", fromDeviceId, err);
@@ -297,19 +353,33 @@ class VibecordRtc {
   _ensurePeer(deviceId, initiate) {
     if (this.peers.has(deviceId)) return this.peers.get(deviceId);
     const pc = new RTCPeerConnection({ iceServers: this.iceServers });
-    const peer = { pc, audioEl: null, videoEl: null, cardEl: null, makingOffer: false };
+    const peer = {
+      pc,
+      audioEl: null,
+      videoEl: null,
+      cardEl: null,
+      makingOffer: false,
+      pendingCandidates: [],
+      signalChain: Promise.resolve(),
+    };
     this.peers.set(deviceId, peer);
 
-    if (this.localAudio) {
-      for (const track of this.localAudio.getTracks()) {
+    if (this.localAudio && this.localAudio.getAudioTracks().length > 0) {
+      for (const track of this.localAudio.getAudioTracks()) {
         pc.addTrack(track, this.localAudio);
       }
+    } else if (initiate) {
+      pc.addTransceiver("audio", { direction: "recvonly" });
     }
     if (this.screenStream) {
       for (const track of this.screenStream.getTracks()) {
         pc.addTrack(track, this.screenStream);
       }
     }
+
+    pc.oniceconnectionstatechange = () => {
+      console.info("[voice] peer", deviceId, "ice:", pc.iceConnectionState, "conn:", pc.connectionState);
+    };
 
     pc.onicecandidate = (ev) => {
       if (ev.candidate) {
@@ -329,6 +399,7 @@ class VibecordRtc {
           peer.audioEl = audio;
         }
         peer.audioEl.srcObject = stream;
+        peer.audioEl.play().catch((err) => console.warn("Remote audio play blocked:", err));
         this._attachVad(deviceId, stream);
       } else if (ev.track.kind === "video") {
         this._mountVideo(deviceId, peer, stream);

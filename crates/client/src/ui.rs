@@ -36,6 +36,8 @@ pub enum Hit {
     ClearTranslateCache,
     PickAvatar,
     ClearAvatar,
+    AvatarCropStage,
+    AvatarCropZoom(i8),
     AdjustUiScale(i8),
     AdjustChatTextScale(i8),
     ResetScales,
