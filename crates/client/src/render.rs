@@ -219,6 +219,7 @@ pub struct FontPack {
     pub sans_italic: FontData,
     pub mono: FontData,
     pub emoji: Option<FontData>,
+    pub fallbacks: Vec<(FontData, u32)>,
 }
 
 impl FontPack {
@@ -377,12 +378,130 @@ impl FontPack {
             }
         };
 
+        let mut fallbacks: Vec<(FontData, u32)> = Vec::new();
+        let mut seen_paths: std::collections::HashSet<(std::path::PathBuf, u32)> =
+            std::collections::HashSet::new();
+        let mut push_path = |path: std::path::PathBuf, index: u32| {
+            if seen_paths.contains(&(path.clone(), index)) {
+                return;
+            }
+            if let Ok(data) = sanscale::read_font_file(&path) {
+                seen_paths.insert((path, index));
+                fallbacks.push((data, index));
+            }
+        };
+        #[cfg(windows)]
+        {
+            let root = std::path::PathBuf::from(
+                std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()),
+            )
+            .join("Fonts");
+            for name in [
+                "msyh.ttc",
+                "simsun.ttc",
+                "msjh.ttc",
+                "YuGothR.ttc",
+                "meiryo.ttc",
+                "malgun.ttf",
+                "seguisym.ttf",
+                "arial.ttf",
+            ] {
+                push_path(root.join(name), 0);
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            for path in [
+                "/system/fonts/NotoSansCJK-Regular.ttc",
+                "/system/fonts/NotoSansSC-Regular.otf",
+                "/system/fonts/NotoSansTC-Regular.otf",
+                "/system/fonts/NotoSansJP-Regular.otf",
+                "/system/fonts/NotoSansKR-Regular.otf",
+                "/system/fonts/DroidSansFallback.ttf",
+                "/system/fonts/NotoSansArabic-Regular.ttf",
+                "/system/fonts/NotoSansDevanagari-Regular.ttf",
+                "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
+                "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
+            ] {
+                push_path(std::path::PathBuf::from(path), 0);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for path in [
+                "/System/Library/Fonts/PingFang.ttc",
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                "/System/Library/Fonts/Apple Symbols.ttf",
+            ] {
+                push_path(std::path::PathBuf::from(path), 0);
+            }
+        }
+        #[cfg(not(any(windows, target_os = "android", target_os = "macos")))]
+        {
+            let mut db = fontdb::Database::new();
+            db.load_system_fonts();
+            let mut bin_fallbacks: Vec<(FontData, u32)> = Vec::new();
+            for family in [
+                "Noto Sans CJK SC",
+                "Noto Sans SC",
+                "Source Han Sans SC",
+                "Source Han Sans CN",
+                "WenQuanYi Micro Hei",
+                "WenQuanYi Zen Hei",
+                "AR PL UMing CN",
+                "Noto Sans CJK TC",
+                "Noto Sans TC",
+                "Noto Sans CJK JP",
+                "Noto Sans JP",
+                "Noto Sans CJK KR",
+                "Noto Sans KR",
+                "Noto Sans Arabic",
+                "Noto Sans Devanagari",
+                "Noto Sans Thai",
+                "Noto Sans Hebrew",
+                "Noto Sans Symbols 2",
+                "Noto Sans Symbols",
+                "DejaVu Sans",
+            ] {
+                if let Some(id) = db.query(&fontdb::Query {
+                    families: &[fontdb::Family::Name(family)],
+                    weight: fontdb::Weight::NORMAL,
+                    style: fontdb::Style::Normal,
+                    stretch: fontdb::Stretch::Normal,
+                }) && let Some(face) = db.face(id)
+                {
+                    let idx = face.index;
+                    match &face.source {
+                        fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) => {
+                            push_path(p.clone(), idx);
+                        }
+                        fontdb::Source::Binary(data) => {
+                            bin_fallbacks.push((Arc::new(data.as_ref().as_ref().to_vec()), idx));
+                        }
+                    }
+                }
+            }
+            for path in [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            ] {
+                push_path(std::path::PathBuf::from(path), 0);
+            }
+            drop(push_path);
+            fallbacks.extend(bin_fallbacks);
+        }
+
         Ok(Self {
             sans,
             sans_bold,
             sans_italic,
             mono,
             emoji,
+            fallbacks,
         })
     }
 }
@@ -504,17 +623,23 @@ impl Renderer {
         let h_emoji = fonts
             .emoji
             .and_then(|data| text.map_font(data, 0).ok());
+        let h_fallbacks: Vec<sanscale::FontHandle> = fonts
+            .fallbacks
+            .into_iter()
+            .filter_map(|(data, idx)| text.map_font(data, idx).ok())
+            .collect();
 
-        let chain_with_emoji = |text: &mut TextService, mut list: Vec<sanscale::FontHandle>| {
+        let chain_with_fallbacks = |text: &mut TextService, mut list: Vec<sanscale::FontHandle>| {
             if let Some(em) = h_emoji {
                 list.push(em);
             }
+            list.extend_from_slice(&h_fallbacks);
             text.register_chain(&list).map_err(|e| format!("{e:?}"))
         };
-        let ui_regular = chain_with_emoji(&mut text, vec![h_sans])?;
-        let ui_bold = chain_with_emoji(&mut text, vec![h_bold, h_sans])?;
-        let ui_italic = chain_with_emoji(&mut text, vec![h_italic, h_sans])?;
-        let mono = chain_with_emoji(&mut text, vec![h_mono, h_sans])?;
+        let ui_regular = chain_with_fallbacks(&mut text, vec![h_sans])?;
+        let ui_bold = chain_with_fallbacks(&mut text, vec![h_bold, h_sans])?;
+        let ui_italic = chain_with_fallbacks(&mut text, vec![h_italic, h_sans])?;
+        let mono = chain_with_fallbacks(&mut text, vec![h_mono, h_sans])?;
 
         let faces = Faces {
             prose: [ui_regular, ui_bold, ui_italic, ui_bold],
@@ -1446,6 +1571,22 @@ impl Renderer {
             format!("{}…", text[..char_ends[lo - 1]].trim_end())
         };
         self.centered_label(layer, &fitted, rect, size, color, bold, center_x, fit_clip)
+    }
+
+    pub fn wrapped_text_height(&mut self, text: &str, width: f32, size: f32) -> f32 {
+        if text.is_empty() || width <= 4.0 {
+            return size * 1.25;
+        }
+        let style = Style {
+            chain: self.ui_regular,
+            wrap_em: Some((width / size).max(1.0)),
+            align: Align::Left,
+            line_spacing: 1.25,
+        };
+        let Some(block) = self.text.shape_transient(text, &style) else {
+            return size * 1.25;
+        };
+        self.text.measure(block).height_em() * size
     }
 
     pub fn wrapped_text(

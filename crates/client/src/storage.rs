@@ -13,6 +13,50 @@ fn default_scale() -> f32 {
     1.0
 }
 
+fn default_translate_base_url() -> String {
+    "https://openrouter.ai/api/v1".into()
+}
+
+fn default_translate_model() -> String {
+    "qwen/qwen3.8-flash".into()
+}
+
+fn default_translate_target() -> String {
+    "Simplified Chinese".into()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TranslateConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_translate_base_url")]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_translate_model")]
+    pub model: String,
+    #[serde(default = "default_translate_target")]
+    pub target_lang: String,
+}
+
+impl Default for TranslateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: default_translate_base_url(),
+            api_key: String::new(),
+            model: default_translate_model(),
+            target_lang: default_translate_target(),
+        }
+    }
+}
+
+impl TranslateConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientStore {
     pub active: usize,
@@ -21,6 +65,8 @@ pub struct ClientStore {
     pub ui_scale: f32,
     #[serde(default = "default_scale")]
     pub chat_text_scale: f32,
+    #[serde(default)]
+    pub translate: TranslateConfig,
 }
 
 impl Default for ClientStore {
@@ -30,6 +76,7 @@ impl Default for ClientStore {
             profiles: Vec::new(),
             ui_scale: 1.0,
             chat_text_scale: 1.0,
+            translate: TranslateConfig::default(),
         }
     }
 }
@@ -117,6 +164,13 @@ mod imp {
             .or_else(|_| env::var("APPDATA").map(PathBuf::from))
             .unwrap_or_else(|_| PathBuf::from("."));
         base.join("vibenet").join("profiles.json")
+    }
+
+    pub fn translate_cache_path() -> PathBuf {
+        config_path()
+            .parent()
+            .map(|p| p.join("translate_cache.json"))
+            .unwrap_or_else(|| PathBuf::from("translate_cache.json"))
     }
 
     impl ClientStore {
@@ -326,5 +380,7 @@ pub use imp::{
     clear_web_invite_hash, copy_to_clipboard, initial_web_invite, initial_web_origin,
     read_from_clipboard,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use imp::translate_cache_path;
 #[cfg(target_os = "android")]
 pub use imp::set_android_files_dir;

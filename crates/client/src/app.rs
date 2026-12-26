@@ -10,9 +10,10 @@ use crate::{
         Autoscroll, MinimapGeometry, MinimapState, ScrollMotion, WheelDecoder, minimap_strip_width,
     },
     storage::{
-        ClientStore, ServerProfile, clear_web_invite_hash, copy_to_clipboard, initial_web_invite,
-        initial_web_origin, read_from_clipboard,
+        ClientStore, ServerProfile, TranslateConfig, clear_web_invite_hash, copy_to_clipboard,
+        initial_web_invite, initial_web_origin, read_from_clipboard,
     },
+    translate::Translator,
     ui::{Controls, Hit, Layout, hit_test},
 };
 use chad::{
@@ -240,10 +241,17 @@ enum JoinStep {
 enum Modal {
     ConnectInvite(JoinStep),
     Settings {
+        tab: u8,
+        focused_field: usize,
         handle: Editor,
         handle_status: Option<String>,
         pair_info: Option<PairDeviceResponse>,
         pair_status: Option<String>,
+        tr_base_url: Editor,
+        tr_api_key: Editor,
+        tr_model: Editor,
+        tr_target_lang: Editor,
+        tr_status: Option<(bool, String)>,
     },
     Feedback {
         body: Editor,
@@ -304,6 +312,7 @@ pub struct VibenetApp {
     local_actions: Arc<Mutex<Vec<LocalAction>>>,
     voice: VoiceBridge,
     store: ClientStore,
+    translator: Translator,
     server_name: String,
     connected: bool,
     conn_state: ConnState,
@@ -425,6 +434,7 @@ impl VibenetApp {
         let waker = ctx.waker();
         let net = NetClient::new(waker.clone());
         let store = ClientStore::load();
+        let translator = Translator::new(waker.clone(), &store.translate);
 
         let web_origin = initial_web_origin();
         let web_invite = initial_web_invite();
@@ -436,6 +446,7 @@ impl VibenetApp {
             local_actions: Arc::new(Mutex::new(Vec::new())),
             voice: VoiceBridge::default(),
             store,
+            translator,
             server_name: "Vibecord".into(),
             connected: false,
             conn_state: ConnState::Offline("Disconnected".into()),
@@ -1907,20 +1918,27 @@ impl VibenetApp {
                     }
                 }
                 NetEvent::Paired(info) => {
-                    let cur_handle = match &self.modal {
-                        Some(Modal::Settings { handle, .. }) => handle.text.clone(),
-                        _ => self
-                            .self_member
-                            .as_ref()
-                            .map(|m| m.handle.clone())
-                            .unwrap_or_default(),
-                    };
-                    self.modal = Some(Modal::Settings {
-                        handle: Editor::single(cur_handle),
-                        handle_status: None,
-                        pair_info: Some(info),
-                        pair_status: Some("Single-use pair link ready (expires in 10 min)".into()),
-                    });
+                    if let Some(Modal::Settings {
+                        pair_info,
+                        pair_status,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        *pair_info = Some(info);
+                        *pair_status = Some("Single-use pair link ready (expires in 10 min)".into());
+                    } else {
+                        self.open_settings_modal(0);
+                        if let Some(Modal::Settings {
+                            pair_info,
+                            pair_status,
+                            ..
+                        }) = &mut self.modal
+                        {
+                            *pair_info = Some(info);
+                            *pair_status =
+                                Some("Single-use pair link ready (expires in 10 min)".into());
+                        }
+                    }
                 }
                 NetEvent::AttachmentUploaded(att) => {
                     if let Some((key, reply_to, caption)) = self.pending_confirm_send.take() {
@@ -3015,18 +3033,42 @@ impl VibenetApp {
                     JoinStep::Checking { .. } | JoinStep::Pairing { .. } => {}
                 },
                 Modal::Settings {
+                    tab,
                     handle,
                     handle_status,
+                    tr_base_url,
+                    tr_api_key,
+                    tr_model,
+                    tr_target_lang,
+                    tr_status,
                     ..
                 } => {
-                    match normalize_handle(&handle.text) {
-                        Ok(next) => {
-                            *handle_status = Some("Saving...".into());
-                            action = Action::UpdateHandle(next);
+                    if *tab == 0 {
+                        match normalize_handle(&handle.text) {
+                            Ok(next) => {
+                                *handle_status = Some("Saving...".into());
+                                action = Action::UpdateHandle(next);
+                            }
+                            Err(msg) => {
+                                *handle_status = Some(msg.into());
+                            }
                         }
-                        Err(msg) => {
-                            *handle_status = Some(msg.into());
-                        }
+                    } else {
+                        let next_cfg = TranslateConfig {
+                            enabled: self.store.translate.enabled,
+                            base_url: tr_base_url.text.trim().to_owned(),
+                            api_key: tr_api_key.text.trim().to_owned(),
+                            model: tr_model.text.trim().to_owned(),
+                            target_lang: if tr_target_lang.text.trim().is_empty() {
+                                "Simplified Chinese".into()
+                            } else {
+                                tr_target_lang.text.trim().to_owned()
+                            },
+                        };
+                        self.store.translate = next_cfg.clone();
+                        self.store.save();
+                        self.translator.configure(&next_cfg);
+                        *tr_status = Some((true, "Saved".into()));
                     }
                 }
                 Modal::Feedback {
@@ -3435,18 +3477,112 @@ impl VibenetApp {
                         self.focus = Focus::ModalField;
                     }
                 } else {
-                    let cur_handle = self
-                        .self_member
-                        .as_ref()
-                        .map(|m| m.handle.clone())
-                        .unwrap_or_default();
-                    self.modal = Some(Modal::Settings {
-                        handle: Editor::single(cur_handle),
-                        handle_status: None,
-                        pair_info: None,
-                        pair_status: None,
-                    });
+                    self.open_settings_modal(0);
+                }
+            }
+            Hit::SettingsTab(next_tab) => {
+                if let Some(Modal::Settings {
+                    tab,
+                    focused_field,
+                    ..
+                }) = &mut self.modal
+                {
+                    *tab = next_tab;
+                    *focused_field = if next_tab == 0 { 0 } else { 1 };
                     self.focus = Focus::ModalField;
+                }
+            }
+            Hit::ToggleTranslate => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if let Some(Modal::Settings {
+                        tr_base_url,
+                        tr_api_key,
+                        tr_model,
+                        tr_target_lang,
+                        tr_status,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        self.store.translate.base_url = tr_base_url.text.trim().to_owned();
+                        self.store.translate.api_key = tr_api_key.text.trim().to_owned();
+                        self.store.translate.model = tr_model.text.trim().to_owned();
+                        self.store.translate.target_lang = if tr_target_lang.text.trim().is_empty() {
+                            "Simplified Chinese".into()
+                        } else {
+                            tr_target_lang.text.trim().to_owned()
+                        };
+                        if !self.store.translate.enabled && !self.store.translate.is_configured() {
+                            *tr_status = Some((false, "Enter API Base URL and Model first".into()));
+                        } else {
+                            self.store.translate.enabled = !self.store.translate.enabled;
+                            self.store.save();
+                            self.translator.configure(&self.store.translate);
+                            *tr_status = Some((
+                                true,
+                                if self.store.translate.enabled {
+                                    "Auto-translate enabled".into()
+                                } else {
+                                    "Auto-translate paused".into()
+                                },
+                            ));
+                        }
+                    } else if self.store.translate.is_configured() {
+                        self.store.translate.enabled = !self.store.translate.enabled;
+                        self.store.save();
+                        self.translator.configure(&self.store.translate);
+                        self.set_toast(if self.store.translate.enabled {
+                            format!("Translate ON ({})", self.store.translate.target_lang)
+                        } else {
+                            "Translate OFF".into()
+                        });
+                    } else {
+                        self.open_settings_modal(1);
+                    }
+                }
+            }
+            Hit::SaveTranslate => {
+                self.submit_modal();
+            }
+            Hit::TestTranslate => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(Modal::Settings {
+                    tr_base_url,
+                    tr_api_key,
+                    tr_model,
+                    tr_target_lang,
+                    tr_status,
+                    ..
+                }) = &mut self.modal
+                {
+                    let cfg = TranslateConfig {
+                        enabled: self.store.translate.enabled,
+                        base_url: tr_base_url.text.trim().to_owned(),
+                        api_key: tr_api_key.text.trim().to_owned(),
+                        model: tr_model.text.trim().to_owned(),
+                        target_lang: if tr_target_lang.text.trim().is_empty() {
+                            "Simplified Chinese".into()
+                        } else {
+                            tr_target_lang.text.trim().to_owned()
+                        },
+                    };
+                    if !cfg.is_configured() {
+                        *tr_status = Some((false, "Enter API Base URL and Model first".into()));
+                    } else {
+                        self.store.translate = cfg.clone();
+                        self.store.save();
+                        self.translator.configure(&cfg);
+                        *tr_status = None;
+                        self.translator.test_config(cfg);
+                    }
+                }
+            }
+            Hit::ClearTranslateCache => {
+                self.translator.clear_cache();
+                if let Some(Modal::Settings { tr_status, .. }) = &mut self.modal {
+                    *tr_status = Some((true, "Translation cache cleared".into()));
+                } else {
+                    self.set_toast("Translation cache cleared".into());
                 }
             }
             Hit::SaveHandle => {
@@ -3467,16 +3603,20 @@ impl VibenetApp {
             Hit::ResetScales => self.reset_scales(),
             Hit::PairDevice => {
                 if let Some(profile) = self.store.active_profile().cloned() {
-                    let cur_handle = match &self.modal {
-                        Some(Modal::Settings { handle, .. }) => handle.text.clone(),
-                        _ => profile.handle.clone(),
-                    };
-                    self.modal = Some(Modal::Settings {
-                        handle: Editor::single(cur_handle),
-                        handle_status: None,
-                        pair_info: None,
-                        pair_status: Some("Generating single-use pair link...".into()),
-                    });
+                    if let Some(Modal::Settings {
+                        pair_info,
+                        pair_status,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        *pair_info = None;
+                        *pair_status = Some("Generating single-use pair link...".into());
+                    } else {
+                        self.open_settings_modal(0);
+                        if let Some(Modal::Settings { pair_status, .. }) = &mut self.modal {
+                            *pair_status = Some("Generating single-use pair link...".into());
+                        }
+                    }
                     self.net.send(NetCommand::PairDevice {
                         server_url: profile.url,
                         token: profile.access_token,
@@ -3930,7 +4070,10 @@ impl VibenetApp {
             Hit::ModalBackdrop | Hit::ModalCancel => {
                 self.dismiss_modal();
             }
-            Hit::ModalField(_) => {
+            Hit::ModalField(idx) => {
+                if let Some(Modal::Settings { focused_field, .. }) = &mut self.modal {
+                    *focused_field = idx;
+                }
                 self.focus = Focus::ModalField;
             }
             Hit::ModalSubmit => self.submit_modal(),
@@ -3958,6 +4101,29 @@ impl VibenetApp {
             }
         }
         ctx.request_redraw();
+    }
+
+    fn open_settings_modal(&mut self, tab: u8) {
+        let cur_handle = self
+            .self_member
+            .as_ref()
+            .map(|m| m.handle.clone())
+            .unwrap_or_default();
+        let tr = &self.store.translate;
+        self.modal = Some(Modal::Settings {
+            tab,
+            focused_field: if tab == 0 { 0 } else { 1 },
+            handle: Editor::single(cur_handle),
+            handle_status: None,
+            pair_info: None,
+            pair_status: None,
+            tr_base_url: Editor::single(tr.base_url.clone()),
+            tr_api_key: Editor::single(tr.api_key.clone()),
+            tr_model: Editor::single(tr.model.clone()),
+            tr_target_lang: Editor::single(tr.target_lang.clone()),
+            tr_status: None,
+        });
+        self.focus = Focus::ModalField;
     }
 
     fn dismiss_modal(&mut self) -> bool {
@@ -4063,7 +4229,9 @@ impl VibenetApp {
                 Modal::ConnectInvite(_) => None,
                 Modal::Feedback { .. } => Some((20, true)),
                 Modal::ConfirmUpload { .. } => Some((21, true)),
-                Modal::Settings { .. } => Some((25, false)),
+                Modal::Settings { focused_field, .. } => {
+                    Some((25 + (*focused_field as u8).min(4), false))
+                }
                 Modal::EmojiManager { .. } => Some((26, false)),
             };
         }
@@ -4516,6 +4684,39 @@ impl VibenetApp {
                 offscreen,
             );
             cy += md_h + 2.0 * s;
+            if self.store.translate.enabled
+                && let Some(translated) = self
+                    .translator
+                    .get(&msg.id, msg.edited_at)
+                    .map(str::to_owned)
+            {
+                let tr_px = font_px * 0.94;
+                let tr_indent = 10.0 * s;
+                let tr_w = (content_w - tr_indent).max(40.0);
+                let tr_y = cy + 2.0 * s;
+                let tr_h = self.renderer.wrapped_text(
+                    layer,
+                    &translated,
+                    Vec2::new(content_x + tr_indent, tr_y),
+                    tr_w,
+                    tr_px,
+                    color(0x9cb7d4),
+                    false,
+                    clip,
+                );
+                layer.rounded(
+                    Rect::new(
+                        content_x + 2.0 * s,
+                        tr_y + 1.0 * s,
+                        (2.0 * s).max(1.5),
+                        (tr_h - 2.0 * s).max(8.0 * s),
+                    ),
+                    [1.0 * s; 4],
+                    color(0x3c7aa3),
+                    clip,
+                );
+                cy = tr_y + tr_h + 4.0 * s;
+            }
         }
 
         for att in &msg.attachments {
@@ -4987,9 +5188,10 @@ impl VibenetApp {
 impl ChadApp for VibenetApp {
     fn update(&mut self, ctx: &mut Ctx) {
         self.process_net_events(ctx);
+        let translate_changed = self.translator.poll();
         let now = now_secs();
         let scale = self.effective_scale(ctx);
-        let mut animated = self.renderer.tick_animations(ctx, ctx.dt);
+        let mut animated = self.renderer.tick_animations(ctx, ctx.dt) || translate_changed;
         if self.renderer.has_animations() {
             animated = true;
         }
@@ -5092,7 +5294,12 @@ impl ChadApp for VibenetApp {
                             Hit::Composer => Focus::Composer,
                             Hit::ForumPostField(0) => Focus::ForumTitle,
                             Hit::ForumPostField(_) => Focus::ForumBody,
-                            Hit::ModalField(_) => Focus::ModalField,
+                            Hit::ModalField(idx) => {
+                                if let Some(Modal::Settings { focused_field, .. }) = &mut self.modal {
+                                    *focused_field = *idx;
+                                }
+                                Focus::ModalField
+                            }
                             _ => Focus::None,
                         };
                         let chain = self.renderer.ui_regular;
@@ -5720,7 +5927,10 @@ impl ChadApp for VibenetApp {
                         Focus::Composer => Some(Hit::Composer),
                         Focus::ForumTitle => Some(Hit::ForumPostField(0)),
                         Focus::ForumBody => Some(Hit::ForumPostField(1)),
-                        Focus::ModalField => Some(Hit::ModalField(0)),
+                        Focus::ModalField => Some(Hit::ModalField(match &self.modal {
+                            Some(Modal::Settings { focused_field, .. }) => *focused_field,
+                            _ => 0,
+                        })),
                         Focus::None => None,
                     }
                     && let Some(ed) = editor_for_hit_in(
@@ -6212,7 +6422,12 @@ impl ChadApp for VibenetApp {
                             self.forum_compose_open = true;
                             Focus::ForumBody
                         }
-                        Hit::ModalField(_) => Focus::ModalField,
+                        Hit::ModalField(idx) => {
+                            if let Some(Modal::Settings { focused_field, .. }) = &mut self.modal {
+                                *focused_field = *idx;
+                            }
+                            Focus::ModalField
+                        }
                         _ => Focus::None,
                     };
                     let now_ms = Utc::now().timestamp_millis();
@@ -6563,6 +6778,31 @@ impl ChadApp for VibenetApp {
                 }
 
                 if event.logical_key == Key::Named(NamedKey::Tab) {
+                    if let Some(Modal::Settings {
+                        tab: 1,
+                        focused_field,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        *focused_field = if shift {
+                            match *focused_field {
+                                1 => 4,
+                                2 => 1,
+                                3 => 2,
+                                _ => 3,
+                            }
+                        } else {
+                            match *focused_field {
+                                1 => 2,
+                                2 => 3,
+                                3 => 4,
+                                _ => 1,
+                            }
+                        };
+                        self.focus = Focus::ModalField;
+                        ctx.request_redraw();
+                        return;
+                    }
                     if self.modal.is_none() && self.forum_compose_open {
                         self.focus = if self.focus == Focus::ForumTitle {
                             Focus::ForumBody
@@ -6572,6 +6812,16 @@ impl ChadApp for VibenetApp {
                         ctx.request_redraw();
                         return;
                     }
+                    return;
+                }
+
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.modifiers.alt_key()
+                    && !ctrl
+                    && (matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("t"))
+                        || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyT)))
+                {
+                    self.activate_hit(Hit::ToggleTranslate, ctx);
                     return;
                 }
 
@@ -6637,7 +6887,7 @@ impl ChadApp for VibenetApp {
                         {
                             let target = if matches!(self.modal, Some(Modal::Feedback { .. })) {
                                 Some(UploadTarget::Feedback)
-                            } else if matches!(self.modal, Some(Modal::Settings { .. })) {
+                            } else if matches!(self.modal, Some(Modal::Settings { tab: 0, .. })) {
                                 Some(UploadTarget::Avatar)
                             } else if matches!(self.modal, Some(Modal::EmojiManager { .. })) {
                                 Some(UploadTarget::CustomEmoji)
@@ -7189,6 +7439,53 @@ impl ChadApp for VibenetApp {
             }
             self.hit_rects.push((hit, intersect(pr, layout.header)));
             header_rx -= 6.0 * s;
+
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.store.translate.is_configured() {
+                let tr_on = self.store.translate.enabled;
+                let tr_label = if layout.compact {
+                    "TR"
+                } else if tr_on {
+                    "TR · ON"
+                } else {
+                    "TR"
+                };
+                let tr_h = 26.0 * s;
+                let tr_w = self.renderer.measure_text(tr_label, 11.0 * s, true).x + 16.0 * s;
+                header_rx -= tr_w;
+                let tr_rect = Rect::new(
+                    header_rx,
+                    layout.header.y + (layout.header.height - tr_h) * 0.5,
+                    tr_w,
+                    tr_h,
+                );
+                let tr_hit = Hit::ToggleTranslate;
+                let tr_hov = self.controls.is_hovered(&tr_hit);
+                layer.rounded(
+                    tr_rect,
+                    [7.0 * s; 4],
+                    color(if tr_on { 0x3b8ec2 } else if tr_hov { 0x324661 } else { 0x263345 }),
+                    layout.header,
+                );
+                layer.rounded(
+                    Rect::new(tr_rect.x + 1.0, tr_rect.y + 1.0, tr_rect.width - 2.0, tr_rect.height - 2.0),
+                    [6.0 * s; 4],
+                    color(if tr_on { 0x1b4563 } else if tr_hov { 0x212f42 } else { 0x161f2c }),
+                    layout.header,
+                );
+                self.renderer.centered_label(
+                    &mut layer,
+                    tr_label,
+                    tr_rect,
+                    11.0 * s,
+                    color(if tr_on { 0xa8e4ff } else { 0x9bb0c9 }),
+                    true,
+                    true,
+                    intersect(tr_rect, layout.header),
+                );
+                self.hit_rects.push((tr_hit, intersect(tr_rect, layout.header)));
+                header_rx -= 6.0 * s;
+            }
         }
         if let Some(th) = &active_th {
             let is_pinned_th = self.pinned_thread_ids.iter().any(|id| id == &th.id);
@@ -8009,9 +8306,23 @@ impl ChadApp for VibenetApp {
                     } else {
                         font_px
                     };
-                    self.renderer
+                    let mut h = self
+                        .renderer
                         .markdown_height(&msg.id, &msg.body, content_w, body_px, false)
-                        + 2.0 * s
+                        + 2.0 * s;
+                    if self.store.translate.enabled
+                        && let Some(translated) = self
+                            .translator
+                            .get(&msg.id, msg.edited_at)
+                            .map(str::to_owned)
+                    {
+                        let tr_px = font_px * 0.94;
+                        let tr_w = (content_w - 10.0 * s).max(40.0);
+                        h += 2.0 * s
+                            + self.renderer.wrapped_text_height(&translated, tr_w, tr_px)
+                            + 4.0 * s;
+                    }
+                    h
                 };
                 let mut att_h = 0.0;
                 for att in &msg.attachments {
@@ -8090,6 +8401,14 @@ impl ChadApp for VibenetApp {
 
                     if row_rect.y + row_rect.height >= body.y && row_rect.y <= body.y + body.height {
                         let is_outbox = msg.id.starts_with("__outbox:");
+                        if !is_outbox && self.store.translate.enabled {
+                            self.translator.observe_visible(
+                                &msg.id,
+                                msg.edited_at,
+                                &msg.body,
+                                &self.store.translate,
+                            );
+                        }
                         let is_hovered = !is_outbox
                             && !self.selecting_messages
                             && ((!self.last_input_touch
@@ -8502,12 +8821,20 @@ impl ChadApp for VibenetApp {
                         let react_total: usize =
                             msg.reactions.iter().map(|r| r.member_ids.len()).sum();
                         let emoji_count = self.custom_emojis.len();
+                        let tr_len = if self.store.translate.enabled {
+                            self.translator
+                                .get(&msg.id, msg.edited_at)
+                                .map_or(0, str::len)
+                        } else {
+                            0
+                        };
                         let tile_key = |t: u32| {
                             format!(
-                                "mini/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{tex_w}/{t}",
+                                "mini/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{tex_w}/{t}",
                                 msg.id,
                                 msg.edited_at.unwrap_or(0),
                                 msg.body.len(),
+                                tr_len,
                                 msg.reactions.len(),
                                 react_total,
                                 emoji_count,
@@ -9674,12 +10001,19 @@ impl ChadApp for VibenetApp {
                 Modal::ConnectInvite(JoinStep::ChooseHandle { .. } | JoinStep::EnterInvite { .. }) => {
                     216.0 * s
                 }
-                Modal::Settings { pair_info, .. } => {
-                    if pair_info.is_some() {
-                        576.0 * s
+                Modal::Settings { tab, pair_info, .. } => {
+                    let h = if *tab == 1 {
+                        if cfg!(target_arch = "wasm32") {
+                            220.0 * s
+                        } else {
+                            524.0 * s
+                        }
+                    } else if pair_info.is_some() {
+                        612.0 * s
                     } else {
-                        496.0 * s
-                    }
+                        532.0 * s
+                    };
+                    h.min(layout.screen.height - 24.0 * s)
                 }
                 Modal::Feedback { attachments, .. } => {
                     if attachments.is_empty() {
@@ -10004,10 +10338,17 @@ impl ChadApp for VibenetApp {
                     }
                 },
                 Modal::Settings {
+                    tab,
+                    focused_field,
                     handle,
                     handle_status,
                     pair_info,
                     pair_status,
+                    tr_base_url,
+                    tr_api_key,
+                    tr_model,
+                    tr_target_lang,
+                    tr_status,
                 } => {
                     self.renderer.label(
                         &mut layer,
@@ -10018,7 +10359,45 @@ impl ChadApp for VibenetApp {
                         true,
                         card,
                     );
-                    let mut sy = card.y + 50.0 * s;
+                    let tab_y = card.y + 46.0 * s;
+                    let tab_h = 28.0 * s;
+                    let tab_w = 96.0 * s;
+                    for (t_idx, t_label) in [(0u8, "General"), (1u8, "Translate")] {
+                        let tr = Rect::new(
+                            card.x + pad + (t_idx as f32) * (tab_w + 8.0 * s),
+                            tab_y,
+                            tab_w,
+                            tab_h,
+                        );
+                        let active = *tab == t_idx;
+                        let hit = Hit::SettingsTab(t_idx);
+                        let hov = self.controls.is_hovered(&hit);
+                        layer.rounded(
+                            tr,
+                            [7.0 * s; 4],
+                            color(if active { 0x3b8ec2 } else if hov { 0x31435c } else { 0x243042 }),
+                            card,
+                        );
+                        layer.rounded(
+                            Rect::new(tr.x + 1.0, tr.y + 1.0, tr.width - 2.0, tr.height - 2.0),
+                            [6.0 * s; 4],
+                            color(if active { 0x1b4563 } else if hov { 0x202d40 } else { 0x161e2b }),
+                            card,
+                        );
+                        self.renderer.centered_label(
+                            &mut layer,
+                            t_label,
+                            tr,
+                            12.0 * s,
+                            color(if active { 0xe6f7ff } else { 0x9ab0c9 }),
+                            active,
+                            true,
+                            card,
+                        );
+                        self.hit_rects.push((hit, intersect(tr, card)));
+                    }
+                    let mut sy = tab_y + tab_h + 14.0 * s;
+                    if *tab == 0 {
                     self.renderer.label(
                         &mut layer,
                         "PROFILE PICTURE",
@@ -10098,7 +10477,7 @@ impl ChadApp for VibenetApp {
                         &mut layer,
                         field_rect,
                         13.5 * s,
-                        app_focused && self.focus == Focus::ModalField,
+                        app_focused && self.focus == Focus::ModalField && *focused_field == 0,
                         "your_handle",
                         card,
                     );
@@ -10287,6 +10666,188 @@ impl ChadApp for VibenetApp {
                                 Vec2::new(card.x + pad, sy + 40.0 * s),
                                 12.0 * s,
                                 color(0x9fb0c7),
+                                false,
+                                card,
+                            );
+                        }
+                    }
+                    } else if cfg!(target_arch = "wasm32") {
+                        self.renderer.wrapped_text(
+                            &mut layer,
+                            "Inline translation is available in the native app only (Windows, Linux, Android).",
+                            Vec2::new(card.x + pad, sy + 6.0 * s),
+                            fw,
+                            13.0 * s,
+                            color(0x9fb0c7),
+                            false,
+                            card,
+                        );
+                    } else {
+                        let tr_on = self.store.translate.enabled;
+                        self.renderer.centered_label(
+                            &mut layer,
+                            "Inline Bilingual Translation  (Alt+T)",
+                            Rect::new(card.x + pad, sy, fw - 96.0 * s, 30.0 * s),
+                            13.0 * s,
+                            color(0xe3edf8),
+                            true,
+                            false,
+                            card,
+                        );
+                        self.paint_button(
+                            &mut layer,
+                            Hit::ToggleTranslate,
+                            Rect::new(card.x + card.width - pad - 86.0 * s, sy, 86.0 * s, 30.0 * s),
+                            if tr_on { "ON" } else { "OFF" },
+                            12.5 * s,
+                            tr_on,
+                            card,
+                        );
+                        sy += 38.0 * s;
+
+                        self.renderer.label(
+                            &mut layer,
+                            "API BASE URL  (OpenRouter, OpenCode, DeepSeek, Ollama...)",
+                            Vec2::new(card.x + pad, sy),
+                            10.0 * s,
+                            color(0x6d7d94),
+                            true,
+                            card,
+                        );
+                        sy += 16.0 * s;
+                        let r1 = Rect::new(card.x + pad, sy, fw, 34.0 * s);
+                        tr_base_url.draw(
+                            &mut self.renderer,
+                            &mut layer,
+                            r1,
+                            12.5 * s,
+                            app_focused && self.focus == Focus::ModalField && *focused_field == 1,
+                            "https://openrouter.ai/api/v1",
+                            card,
+                        );
+                        self.hit_rects.push((Hit::ModalField(1), r1));
+                        sy += 42.0 * s;
+
+                        self.renderer.label(
+                            &mut layer,
+                            "API KEY  (stored locally on this device)",
+                            Vec2::new(card.x + pad, sy),
+                            10.0 * s,
+                            color(0x6d7d94),
+                            true,
+                            card,
+                        );
+                        sy += 16.0 * s;
+                        let r2 = Rect::new(card.x + pad, sy, fw, 34.0 * s);
+                        tr_api_key.draw(
+                            &mut self.renderer,
+                            &mut layer,
+                            r2,
+                            12.5 * s,
+                            app_focused && self.focus == Focus::ModalField && *focused_field == 2,
+                            "sk-... (optional for local Ollama)",
+                            card,
+                        );
+                        self.hit_rects.push((Hit::ModalField(2), r2));
+                        sy += 42.0 * s;
+
+                        self.renderer.label(
+                            &mut layer,
+                            "MODEL SLUG",
+                            Vec2::new(card.x + pad, sy),
+                            10.0 * s,
+                            color(0x6d7d94),
+                            true,
+                            card,
+                        );
+                        sy += 16.0 * s;
+                        let r3 = Rect::new(card.x + pad, sy, fw, 34.0 * s);
+                        tr_model.draw(
+                            &mut self.renderer,
+                            &mut layer,
+                            r3,
+                            12.5 * s,
+                            app_focused && self.focus == Focus::ModalField && *focused_field == 3,
+                            "qwen/qwen3.8-flash",
+                            card,
+                        );
+                        self.hit_rects.push((Hit::ModalField(3), r3));
+                        sy += 42.0 * s;
+
+                        self.renderer.label(
+                            &mut layer,
+                            "TARGET LANGUAGE",
+                            Vec2::new(card.x + pad, sy),
+                            10.0 * s,
+                            color(0x6d7d94),
+                            true,
+                            card,
+                        );
+                        sy += 16.0 * s;
+                        let r4 = Rect::new(card.x + pad, sy, fw, 34.0 * s);
+                        tr_target_lang.draw(
+                            &mut self.renderer,
+                            &mut layer,
+                            r4,
+                            12.5 * s,
+                            app_focused && self.focus == Focus::ModalField && *focused_field == 4,
+                            "Simplified Chinese",
+                            card,
+                        );
+                        self.hit_rects.push((Hit::ModalField(4), r4));
+                        sy += 44.0 * s;
+
+                        let testing = self.translator.test_busy();
+                        self.paint_button(
+                            &mut layer,
+                            Hit::SaveTranslate,
+                            Rect::new(card.x + pad, sy, 76.0 * s, 32.0 * s),
+                            "Save",
+                            12.5 * s,
+                            true,
+                            card,
+                        );
+                        self.paint_button_styled(
+                            &mut layer,
+                            Hit::TestTranslate,
+                            Rect::new(card.x + pad + 84.0 * s, sy, 80.0 * s, 32.0 * s),
+                            if testing { "Testing" } else { "Test" },
+                            12.5 * s,
+                            !testing,
+                            false,
+                            card,
+                        );
+                        self.paint_button(
+                            &mut layer,
+                            Hit::ClearTranslateCache,
+                            Rect::new(card.x + pad + 172.0 * s, sy, 102.0 * s, 32.0 * s),
+                            "Clear Cache",
+                            12.0 * s,
+                            false,
+                            card,
+                        );
+                        sy += 40.0 * s;
+
+                        let status_line: Option<(bool, String)> = tr_status
+                            .clone()
+                            .or_else(|| {
+                                self.translator
+                                    .test_status()
+                                    .map(|(ok, s)| (ok, s.to_owned()))
+                            })
+                            .or_else(|| {
+                                self.translator
+                                    .last_error()
+                                    .map(|e| (false, format!("Last error: {e}")))
+                            });
+                        if let Some((ok, msg)) = status_line {
+                            self.renderer.wrapped_text(
+                                &mut layer,
+                                &msg,
+                                Vec2::new(card.x + pad, sy),
+                                fw,
+                                11.5 * s,
+                                color(if ok { 0x7be8a8 } else { 0xeb7882 }),
                                 false,
                                 card,
                             );
@@ -10989,7 +11550,10 @@ impl ChadApp for VibenetApp {
                 Focus::Composer => Some(Hit::Composer),
                 Focus::ForumTitle => Some(Hit::ForumPostField(0)),
                 Focus::ForumBody => Some(Hit::ForumPostField(1)),
-                Focus::ModalField => Some(Hit::ModalField(0)),
+                Focus::ModalField => Some(Hit::ModalField(match &self.modal {
+                    Some(Modal::Settings { focused_field, .. }) => *focused_field,
+                    _ => 0,
+                })),
                 Focus::None => None,
             }
             && let Some(ed) = editor_for_hit_in(
@@ -11811,7 +12375,22 @@ fn active_input_in<'a>(
             Modal::ConnectInvite(_) => None,
             Modal::Feedback { body, .. } => Some(body),
             Modal::ConfirmUpload { caption, .. } => Some(caption),
-            Modal::Settings { handle, .. } => Some(handle),
+            Modal::Settings {
+                focused_field,
+                handle,
+                tr_base_url,
+                tr_api_key,
+                tr_model,
+                tr_target_lang,
+                ..
+            } => match *focused_field {
+                0 => Some(handle),
+                1 => Some(tr_base_url),
+                2 => Some(tr_api_key),
+                3 => Some(tr_model),
+                4 => Some(tr_target_lang),
+                _ => Some(handle),
+            },
             Modal::EmojiManager { name, .. } => Some(name),
         };
     }
@@ -11840,10 +12419,24 @@ fn editor_for_hit_in<'a>(
         Hit::Composer => Some(composer),
         Hit::ForumPostField(0) => Some(forum_title),
         Hit::ForumPostField(1) => Some(forum_body),
-        Hit::ModalField(_) => match modal.as_mut()? {
+        Hit::ModalField(idx) => match modal.as_mut()? {
             Modal::ConnectInvite(JoinStep::EnterInvite { input, .. }) => Some(input),
             Modal::ConnectInvite(JoinStep::ChooseHandle { handle, .. }) => Some(handle),
-            Modal::Settings { handle, .. } => Some(handle),
+            Modal::Settings {
+                handle,
+                tr_base_url,
+                tr_api_key,
+                tr_model,
+                tr_target_lang,
+                ..
+            } => match *idx {
+                0 => Some(handle),
+                1 => Some(tr_base_url),
+                2 => Some(tr_api_key),
+                3 => Some(tr_model),
+                4 => Some(tr_target_lang),
+                _ => Some(handle),
+            },
             Modal::Feedback { body, .. } => Some(body),
             Modal::ConfirmUpload { caption, .. } => Some(caption),
             Modal::EmojiManager { name, .. } => Some(name),

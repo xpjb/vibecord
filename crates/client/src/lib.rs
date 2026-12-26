@@ -8,6 +8,7 @@ pub mod platform;
 pub mod render;
 pub mod scroll;
 pub mod storage;
+pub mod translate;
 pub mod ui;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub mod video;
@@ -63,6 +64,7 @@ pub fn start_web(
         sans_italic: Arc::new(italic) as FontData,
         mono: Arc::new(mono) as FontData,
         emoji: (!emoji.is_empty()).then(|| Arc::new(emoji) as FontData),
+        fallbacks: Vec::new(),
     };
     let mut fonts_opt = Some(fonts);
     let cfg = Config {
