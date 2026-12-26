@@ -1,6 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+
+fn default_protocol_version() -> u32 {
+    PROTOCOL_VERSION
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -246,7 +251,20 @@ pub struct ErrorResponse {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub label: String,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<i64>,
+    #[serde(default)]
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ServerInfo {
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
     pub server_name: String,
     pub public_url: String,
 }
@@ -453,6 +471,8 @@ pub enum ClientFrame {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
     Hello {
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
         #[serde(default)]
         server_name: String,
         member: Member,
@@ -609,6 +629,18 @@ pub fn normalize_emoji_name(raw: &str) -> Result<String, &'static str> {
         return Err("emoji name may use letters, digits, '_' and '-'");
     }
     Ok(trimmed)
+}
+
+pub fn normalize_reaction(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 40 {
+        return Err("invalid reaction");
+    }
+    if trimmed.len() >= 3 && trimmed.starts_with(':') && trimmed.ends_with(':') {
+        let name = normalize_emoji_name(trimmed)?;
+        return Ok(format!(":{name}:"));
+    }
+    Ok(trimmed.to_owned())
 }
 
 #[cfg(test)]

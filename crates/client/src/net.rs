@@ -1,4 +1,4 @@
-use vibenet_proto::{
+use vibecord_proto::{
     Attachment, ClientFrame, InspectInviteResponse, PairDeviceResponse, RedeemInviteResponse,
     ServerFrame,
 };
@@ -162,7 +162,7 @@ mod imp {
     use std::sync::mpsc;
     use tokio::sync::mpsc as async_mpsc;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
-    use vibenet_proto::{
+    use vibecord_proto::{
         ClientFrame, ErrorResponse, FeedbackEntry, InspectInviteRequest, InspectInviteResponse,
         PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest, RedeemInviteResponse,
         ServerFrame, SubmitFeedbackRequest, UploadAttachmentResponse,
@@ -184,7 +184,7 @@ mod imp {
             let (ev_tx, ev_rx) = mpsc::channel::<NetEvent>();
 
             std::thread::Builder::new()
-                .name("vibenet-net".into())
+                .name("vibecord-net".into())
                 .spawn(move || {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -586,7 +586,7 @@ mod imp {
                                                 {
                                                     format!(
                                                         "File too large — max upload size is {} MiB",
-                                                        vibenet_proto::MAX_ATTACHMENT_BYTES
+                                                        vibecord_proto::MAX_ATTACHMENT_BYTES
                                                             / (1024 * 1024)
                                                     )
                                                 } else {
@@ -704,7 +704,7 @@ mod imp {
     use super::{NetCommand, NetEvent, decode_stream_packet, http_url_for, ws_url_for};
     use chad::Waker;
     use std::{cell::RefCell, rc::Rc};
-    use vibenet_proto::{
+    use vibecord_proto::{
         ClientFrame, ErrorResponse, FeedbackEntry, InspectInviteRequest, InspectInviteResponse,
         PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest, RedeemInviteResponse,
         ServerFrame, SubmitFeedbackRequest, UploadAttachmentResponse,
@@ -1348,7 +1348,7 @@ mod imp {
         filename: &str,
         mime: &str,
         bytes: &[u8],
-    ) -> Result<vibenet_proto::Attachment, String> {
+    ) -> Result<vibecord_proto::Attachment, String> {
         let window = web_sys::window().ok_or("no window")?;
         let array = js_sys::Uint8Array::from(bytes);
         let parts = js_sys::Array::of1(&array.buffer());
@@ -1380,7 +1380,7 @@ mod imp {
             if resp.status() == 413 {
                 return Err(format!(
                     "File too large — max upload size is {} MiB",
-                    vibenet_proto::MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                    vibecord_proto::MAX_ATTACHMENT_BYTES / (1024 * 1024)
                 ));
             }
             if let Ok(parsed) = serde_json::from_str::<ErrorResponse>(&text) {

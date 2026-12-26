@@ -6,7 +6,7 @@ use std::{
     },
 };
 use tokio::sync::mpsc;
-use vibenet_proto::{ServerFrame, VoiceParticipant};
+use vibecord_proto::{ServerFrame, VoiceParticipant};
 
 #[derive(Clone)]
 pub enum Outbound {

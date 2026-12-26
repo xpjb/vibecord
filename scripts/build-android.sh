@@ -38,7 +38,7 @@ export "CC_${triple_env}=$llvm/$clang"
 export "CXX_${triple_env}=$llvm/$clangxx"
 export "AR_${triple_env}=$llvm/llvm-ar"
 
-cargo build --release -p vibenet-client --lib --target "$triple" \
+cargo build --release -p vibecord-client --lib --target "$triple" \
     --config "target.$triple.linker=\"$llvm/$clang\"" \
     --config "target.$triple.rustflags=[\"-C\", \"link-arg=-Wl,-z,max-page-size=16384\", \"-C\", \"link-arg=-Wl,-z,common-page-size=16384\"]"
 
@@ -54,11 +54,11 @@ mapfile -t java_sources < <(find "$java_dir" "$root/android/java" -name '*.java'
 
 rm -rf "$out"
 mkdir -p "$out/classes" "$out/dex" "$root/dist"
-cp "$target/$triple/release/libvibenet_client.so" "$out/libvibenet_client.so"
-"$llvm/llvm-strip" --strip-unneeded "$out/libvibenet_client.so"
+cp "$target/$triple/release/libvibecord_client.so" "$out/libvibecord_client.so"
+"$llvm/llvm-strip" --strip-unneeded "$out/libvibecord_client.so"
 libcxx=$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple/libc++_shared.so
 extra_libs=()
-if readelf -d "$out/libvibenet_client.so" | grep -q 'NEEDED.*\[libc++_shared\.so\]'; then
+if readelf -d "$out/libvibecord_client.so" | grep -q 'NEEDED.*\[libc++_shared\.so\]'; then
     test -f "$libcxx" || { echo "Missing NDK libc++_shared.so: $libcxx" >&2; exit 1; }
     cp "$libcxx" "$out/libc++_shared.so"
     "$llvm/llvm-strip" --strip-unneeded "$out/libc++_shared.so"
@@ -71,7 +71,7 @@ mapfile -t classes < <(find "$out/classes" -name '*.class' | sort)
 "$tools/aapt2" compile --dir "$root/android/res" -o "$out/resources.zip"
 "$tools/aapt2" link -I "$jar" --manifest "$root/android/AndroidManifest.xml" \
     -o "$out/unsigned.apk" "$out/resources.zip"
-python3 - "$out/unsigned.apk" "$abi" "$out/dex/classes.dex" "$out/libvibenet_client.so" "${extra_libs[@]}" <<'PY'
+python3 - "$out/unsigned.apk" "$abi" "$out/dex/classes.dex" "$out/libvibecord_client.so" "${extra_libs[@]}" <<'PY'
 import os, subprocess, sys, zipfile
 apk_path, abi, dex_path, *so_paths = sys.argv[1:]
 system_libs = {

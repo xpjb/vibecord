@@ -12,7 +12,7 @@ use db::{Store, StoreError};
 use hub::Hub;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::net::TcpListener;
-use vibenet_proto::{ErrorResponse, IceServer};
+use vibecord_proto::{ErrorResponse, IceServer};
 
 pub struct ServerConfig {
     pub server_name: String,
@@ -82,7 +82,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), String> {
         .map_err(|e| format!("bind admin {}: {e}", config.admin_listen))?;
 
     log::info!(
-        "vibenetd listening: public={} admin={} public_url={}",
+        "vibecordd listening: public={} admin={} public_url={}",
         public_listener.local_addr().unwrap(),
         admin_listener.local_addr().unwrap(),
         state.public_url

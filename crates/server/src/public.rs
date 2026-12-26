@@ -3,36 +3,44 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{
-        DefaultBodyLimit, Multipart, Path, State,
+        DefaultBodyLimit, Multipart, Path, Request, State,
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use futures_util::{SinkExt, StreamExt};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::fs;
-use vibenet_proto::{
+use vibecord_proto::{
     ClientFrame, ErrorResponse, InspectInviteRequest, InspectInviteResponse, Member, MemberKind,
-    PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest, RedeemInviteResponse, ServerFrame,
-    ServerInfo, SubmitFeedbackRequest, UploadAttachmentResponse,
+    PROTOCOL_VERSION, PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest,
+    RedeemInviteResponse, ServerFrame, ServerInfo, SubmitFeedbackRequest,
+    UploadAttachmentResponse,
 };
 
 pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/ws", get(ws_upgrade))
+    let api = Router::new()
         .route("/api/info", get(server_info))
         .route("/api/feedback", post(submit_feedback))
         .route("/api/invites/inspect", post(inspect_invite))
         .route("/api/invites/redeem", post(redeem_invite))
+        .route("/api/devices", get(list_own_devices))
         .route("/api/devices/pair", post(pair_device))
+        .route("/api/devices/{id}", delete(revoke_own_device))
         .route(
             "/api/attachments",
             post(upload_attachment)
-                .layer(DefaultBodyLimit::max(vibenet_proto::MAX_ATTACHMENT_BYTES + 1024 * 1024)),
+                .layer(DefaultBodyLimit::max(vibecord_proto::MAX_ATTACHMENT_BYTES + 1024 * 1024)),
         )
         .route("/api/attachments/{id}", get(download_attachment))
+        .layer(middleware::from_fn(api_cors));
+
+    Router::new()
+        .route("/ws", get(ws_upgrade))
+        .merge(api)
         .route("/releases", get(serve_releases_index))
         .route("/releases/", get(serve_releases_index))
         .route("/releases/{file}", get(serve_release_file))
@@ -45,8 +53,32 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+async fn api_cors(req: Request, next: Next) -> Response {
+    let mut resp = if req.method() == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let h = resp.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Authorization, Content-Type, Range"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Content-Length, Content-Range, Accept-Ranges"),
+    );
+    resp
+}
+
 async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
     Json(ServerInfo {
+        protocol_version: PROTOCOL_VERSION,
         server_name: state.server_name.clone(),
         public_url: state.public_url.clone(),
     })
@@ -127,6 +159,42 @@ async fn redeem_invite(
                 }),
             )
                 .into_response()
+        }
+        Err(err) => error_response(err),
+    }
+}
+
+async fn list_own_devices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let (member, device_id) = match bearer_auth(&state, &headers) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state.store.list_member_devices(&member.id, &device_id) {
+        Ok(devices) => (StatusCode::OK, Json(devices)).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn revoke_own_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(target_id): Path<String>,
+) -> Response {
+    let (member, _device_id) = match bearer_auth(&state, &headers) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state.store.revoke_own_device(&member.id, &target_id) {
+        Ok(()) => {
+            if state.hub.disconnect_device(&target_id) {
+                state.hub.broadcast(ServerFrame::VoiceUpdated {
+                    participants: state.hub.voice_participants(),
+                });
+            }
+            StatusCode::NO_CONTENT.into_response()
         }
         Err(err) => error_response(err),
     }
@@ -339,6 +407,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
     if send_ws_frame(
         &mut ws_tx,
         &ServerFrame::Hello {
+            protocol_version: PROTOCOL_VERSION,
             server_name: state.server_name.clone(),
             member: member.clone(),
             device_id: device_id.clone(),

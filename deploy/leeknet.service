@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/leeknet
-ExecStart=/opt/leeknet/vibenetd \
+ExecStart=/opt/leeknet/vibecordd \
   --server-name Leeknet \
   --public-listen 127.0.0.1:3075 \
   --admin-listen 100.81.137.14:3076 \

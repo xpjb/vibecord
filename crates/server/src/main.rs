@@ -1,6 +1,6 @@
 use std::{env, net::SocketAddr, path::PathBuf};
-use vibenet_proto::IceServer;
-use vibenet_server::{ServerConfig, default_ice_servers};
+use vibecord_proto::IceServer;
+use vibecord_server::{ServerConfig, default_ice_servers};
 
 #[tokio::main]
 async fn main() {
@@ -61,7 +61,7 @@ async fn main() {
             "--turn-pass" => turn_pass = Some(args.next().expect("value for --turn-pass")),
             "--help" | "-h" => {
                 eprintln!(
-                    "vibenetd [--server-name NAME] [--public-listen ADDR] [--admin-listen ADDR] [--public-url URL] [--data-dir DIR] [--web-dir DIR] [--fonts-dir DIR] [--releases-dir DIR] [--turn-url URL --turn-user USER --turn-pass PASS]"
+                    "vibecordd [--server-name NAME] [--public-listen ADDR] [--admin-listen ADDR] [--public-url URL] [--data-dir DIR] [--web-dir DIR] [--fonts-dir DIR] [--releases-dir DIR] [--turn-url URL --turn-user USER --turn-pass PASS]"
                 );
                 return;
             }
@@ -93,7 +93,7 @@ async fn main() {
         ice_servers,
     };
 
-    if let Err(err) = vibenet_server::serve(config).await {
+    if let Err(err) = vibecord_server::serve(config).await {
         log::error!("{err}");
         std::process::exit(1);
     }

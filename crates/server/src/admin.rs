@@ -9,7 +9,7 @@ use axum::{
 };
 use std::sync::Arc;
 use tokio::fs;
-use vibenet_proto::{
+use vibecord_proto::{
     AdminCreateChannelRequest, AdminCreateInviteRequest, AdminCreateInviteResponse,
     AdminReorderChannelsRequest, AdminStatus, ServerFrame,
 };

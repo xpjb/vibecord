@@ -7,10 +7,10 @@ use std::{
     sync::Mutex,
 };
 use uuid::Uuid;
-use vibenet_proto::{
+use vibecord_proto::{
     AdminDeviceSummary, AdminInviteSummary, AdminMemberSummary, Attachment, Channel, ChannelKind,
-    CustomEmoji, FeedbackEntry, Member, MemberKind, Message, ReactionGroup, Thread,
-    normalize_channel_name, normalize_emoji_name, normalize_handle,
+    CustomEmoji, DeviceInfo, FeedbackEntry, Member, MemberKind, Message, ReactionGroup, Thread,
+    normalize_channel_name, normalize_emoji_name, normalize_handle, normalize_reaction,
 };
 
 #[derive(Debug)]
@@ -73,7 +73,12 @@ impl Store {
         let blob_dir = data_dir.join("blobs");
         fs::create_dir_all(&blob_dir)?;
 
-        let db_path = data_dir.join("vibenet.db");
+        let legacy_db = data_dir.join("vibenet.db");
+        let db_path = if legacy_db.exists() {
+            legacy_db
+        } else {
+            data_dir.join("vibecord.db")
+        };
         let conn = Connection::open(db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -724,6 +729,49 @@ impl Store {
         let updated = conn.execute(
             "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2",
             params![now, device_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound("device_not_found", "device not found".into()));
+        }
+        Ok(())
+    }
+
+    pub fn list_member_devices(
+        &self,
+        member_id: &str,
+        current_device_id: &str,
+    ) -> Result<Vec<DeviceInfo>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, label, created_at, last_seen_at
+             FROM devices
+             WHERE member_id = ?1 AND revoked_at IS NULL
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![member_id], |r| {
+            let id: String = r.get(0)?;
+            Ok(DeviceInfo {
+                current: id == current_device_id,
+                id,
+                label: r.get(1)?,
+                created_at: r.get(2)?,
+                last_seen_at: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn revoke_own_device(&self, member_id: &str, device_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        let updated = conn.execute(
+            "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?1)
+             WHERE id = ?2 AND member_id = ?3 AND revoked_at IS NULL",
+            params![now, device_id, member_id],
         )?;
         if updated == 0 {
             return Err(StoreError::NotFound("device_not_found", "device not found".into()));
@@ -1534,10 +1582,8 @@ impl Store {
         member_id: &str,
         raw_emoji: &str,
     ) -> Result<(String, Option<String>, Vec<ReactionGroup>), StoreError> {
-        let emoji = raw_emoji.trim();
-        if emoji.is_empty() || emoji.len() > 40 {
-            return Err(StoreError::BadRequest("invalid_emoji", "invalid reaction".into()));
-        }
+        let emoji = normalize_reaction(raw_emoji)
+            .map_err(|msg| StoreError::BadRequest("invalid_emoji", msg.into()))?;
         let conn = self.conn.lock().unwrap();
         let row: Option<(String, Option<String>, Option<i64>)> = conn
             .query_row(
@@ -1611,13 +1657,13 @@ impl Store {
         if bytes.is_empty() {
             return Err(StoreError::BadRequest("empty_file", "attachment is empty".into()));
         }
-        if bytes.len() > vibenet_proto::MAX_ATTACHMENT_BYTES {
+        if bytes.len() > vibecord_proto::MAX_ATTACHMENT_BYTES {
             return Err(StoreError::BadRequest(
                 "file_too_large",
                 format!(
                     "File too large ({:.1} MiB) — max upload size is {} MiB",
                     bytes.len() as f64 / (1024.0 * 1024.0),
-                    vibenet_proto::MAX_ATTACHMENT_BYTES / (1024 * 1024),
+                    vibecord_proto::MAX_ATTACHMENT_BYTES / (1024 * 1024),
                 ),
             ));
         }

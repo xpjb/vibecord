@@ -1,7 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
 use std::{env, fs, path::PathBuf};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use vibenet_proto::{
+use vibecord_proto::{
     ClientFrame, RedeemInviteRequest, RedeemInviteResponse, ServerFrame,
 };
 

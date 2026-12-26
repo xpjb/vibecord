@@ -39,7 +39,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
-use vibenet_proto::{
+use vibecord_proto::{
     Attachment, Channel, ChannelKind, ClientFrame, CustomEmoji, IceServer, Member, MemberKind,
     Message, PairDeviceResponse, ServerFrame, Thread, VoiceParticipant, normalize_emoji_name,
     normalize_handle,
@@ -305,7 +305,7 @@ const REACTION_PALETTE: [&str; 20] = [
     "👏", "🥒", "🥪", "🚨", "🌀",
 ];
 
-pub struct VibenetApp {
+pub struct VibecordApp {
     renderer: Renderer,
     net: NetClient,
     waker: Waker,
@@ -428,7 +428,7 @@ pub struct VibenetApp {
     android_caret_rect: Rect,
 }
 
-impl VibenetApp {
+impl VibecordApp {
     pub fn new(ctx: &Ctx, fonts: FontPack) -> Result<Self, String> {
         let renderer = Renderer::new(ctx, fonts)?;
         let waker = ctx.waker();
@@ -707,11 +707,11 @@ impl VibenetApp {
         if len == 0 {
             return Err("Cannot upload an empty file".into());
         }
-        if len > vibenet_proto::MAX_ATTACHMENT_BYTES {
+        if len > vibecord_proto::MAX_ATTACHMENT_BYTES {
             return Err(format!(
                 "File too large ({:.1} MiB) — max upload size is {} MiB",
                 len as f64 / (1024.0 * 1024.0),
-                vibenet_proto::MAX_ATTACHMENT_BYTES / (1024 * 1024),
+                vibecord_proto::MAX_ATTACHMENT_BYTES / (1024 * 1024),
             ));
         }
         Ok(())
@@ -2221,6 +2221,7 @@ impl VibenetApp {
     fn handle_server_frame(&mut self, frame: ServerFrame) {
         match frame {
             ServerFrame::Hello {
+                protocol_version: _,
                 server_name,
                 member,
                 device_id,
@@ -5185,7 +5186,7 @@ impl VibenetApp {
     }
 }
 
-impl ChadApp for VibenetApp {
+impl ChadApp for VibecordApp {
     fn update(&mut self, ctx: &mut Ctx) {
         self.process_net_events(ctx);
         let translate_changed = self.translator.poll();

@@ -1,7 +1,7 @@
 // P2P WebRTC voice + screen-share livestream mesh for Vibenet WASM client.
 // Signaling rides over Vibenet's authenticated /ws via ClientFrame::RtcSignal.
 
-class VibenetRtc {
+class VibecordRtc {
   constructor() {
     this.selfDeviceId = "";
     this.iceServers = [{ urls: ["stun:stun.l.google.com:19302"] }];
@@ -491,9 +491,9 @@ class VibenetRtc {
   }
 }
 
-window.__vibenetRtc = new VibenetRtc();
+window.__vibecordRtc = new VibecordRtc();
 
-window.__vibenetPickFile = (onPicked) => {
+window.__vibecordPickFile = (onPicked) => {
   const input = document.createElement("input");
   input.type = "file";
   input.onchange = async () => {
@@ -505,7 +505,7 @@ window.__vibenetPickFile = (onPicked) => {
   input.click();
 };
 
-class VibenetIme {
+class VibecordIme {
   constructor() {
     this.el = document.getElementById("mobile-ime");
     this.onSync = null;
@@ -555,7 +555,7 @@ class VibenetIme {
     });
     // Let browser fire native `paste` on Ctrl/Cmd+V without winit calling preventDefault() on the canvas.
     window.addEventListener("keydown", (ev) => {
-      if (window.__vibenetMedia && window.__vibenetMedia.isOpen()) return;
+      if (window.__vibecordMedia && window.__vibecordMedia.isOpen()) return;
       if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === "v" || ev.key === "V" || ev.code === "KeyV")) {
         const active = document.activeElement;
         if (active && active.tagName === "CANVAS") {
@@ -568,7 +568,7 @@ class VibenetIme {
       }
     }, true);
     window.addEventListener("paste", (ev) => {
-      if (window.__vibenetMedia && window.__vibenetMedia.isOpen()) return;
+      if (window.__vibecordMedia && window.__vibecordMedia.isOpen()) return;
       const dt = ev.clipboardData;
       if (!dt) return;
       if (dt.items && this.onPasteImage) {
@@ -796,9 +796,9 @@ class VibenetIme {
   }
 }
 
-window.__vibenetIme = new VibenetIme();
+window.__vibecordIme = new VibecordIme();
 
-class VibenetMedia {
+class VibecordMedia {
   constructor() {
     this.root = document.getElementById("media-viewer");
     this.video = document.getElementById("mv-video");
@@ -1102,4 +1102,4 @@ class VibenetMedia {
   }
 }
 
-window.__vibenetMedia = new VibenetMedia();
+window.__vibecordMedia = new VibecordMedia();

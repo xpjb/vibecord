@@ -1,6 +1,6 @@
 use chad::{Config, Headless};
-use vibenet_client::{FontPack, VibenetApp};
-use vibenet_proto::{
+use vibecord_client::{FontPack, VibecordApp};
+use vibecord_proto::{
     Channel, ChannelKind, Member, MemberKind, Message, ReactionGroup, Thread, VoiceParticipant,
 };
 
@@ -13,7 +13,7 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
         },
         |ctx| {
             let fonts = FontPack::load_native()?;
-            VibenetApp::new(ctx, fonts)
+            VibecordApp::new(ctx, fonts)
         },
     )
     .expect("create headless vibenet app");
@@ -117,7 +117,7 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
             reply_to: Some("msg2".into()),
             seq: 3,
             author_id: "m3".into(),
-            body: "Online and speaking `vibenet-proto` natively! Ask me anything or drop an image.\n\nSources:\n[1] [Vibenet Repo](https://example.com)".into(),
+            body: "Online and speaking `vibecord-proto` natively! Ask me anything or drop an image.\n\nSources:\n[1] [Vibenet Repo](https://example.com)".into(),
             attachments: vec![],
             reactions: vec![ReactionGroup {
                 emoji: "+1".into(),

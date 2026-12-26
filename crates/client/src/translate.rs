@@ -377,7 +377,7 @@ mod imp {
                 let waker = self.waker.clone();
 
                 let _ = std::thread::Builder::new()
-                    .name("vibenet-translate".into())
+                    .name("vibecord-translate".into())
                     .spawn(move || {
                         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                             .enable_all()

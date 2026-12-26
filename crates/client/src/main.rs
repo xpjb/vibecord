@@ -2,8 +2,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
-    if let Err(err) = vibenet_client::run_native() {
-        eprintln!("vibenet failed: {err}");
+    if let Err(err) = vibecord_client::run_native() {
+        eprintln!("vibecord failed: {err}");
         std::process::exit(1);
     }
 }

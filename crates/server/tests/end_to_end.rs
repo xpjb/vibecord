@@ -3,12 +3,12 @@ use std::net::SocketAddr;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use vibenet_proto::{
+use vibecord_proto::{
     AdminCreateChannelRequest, AdminCreateInviteRequest, AdminCreateInviteResponse, AdminStatus,
     Channel, ChannelKind, ClientFrame, MemberKind, PairDeviceRequest, PairDeviceResponse,
     RedeemInviteRequest, RedeemInviteResponse, ServerFrame, UploadAttachmentResponse,
 };
-use vibenet_server::{
+use vibecord_server::{
     AppState, ServerConfig, build_admin_router, build_public_router, default_ice_servers,
 };
 
@@ -67,15 +67,24 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     let (pub_url, adm_url, _dir) = spawn_test_server().await;
     let http = reqwest::Client::new();
 
-    // 0. Public /api/info and /releases serve the configured server name.
-    let info: vibenet_proto::ServerInfo = http
-        .get(format!("{pub_url}/api/info"))
+    // 0. Public /api/info (with protocol_version + CORS) and /releases serve the configured server name.
+    let preflight = http
+        .request(reqwest::Method::OPTIONS, format!("{pub_url}/api/info"))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_eq!(preflight.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight.headers().get("access-control-allow-origin").unwrap(),
+        "*"
+    );
+    let info_resp = http.get(format!("{pub_url}/api/info")).send().await.unwrap();
+    assert_eq!(
+        info_resp.headers().get("access-control-allow-origin").unwrap(),
+        "*"
+    );
+    let info: vibecord_proto::ServerInfo = info_resp.json().await.unwrap();
+    assert_eq!(info.protocol_version, vibecord_proto::PROTOCOL_VERSION);
     assert_eq!(info.server_name, "Leeknet");
     let rel_html = http
         .get(format!("{pub_url}/releases"))
@@ -695,7 +704,7 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     let fb_resp = http
         .post(format!("{pub_url}/api/feedback"))
         .bearer_auth(&alice.access_token)
-        .json(&vibenet_proto::SubmitFeedbackRequest {
+        .json(&vibecord_proto::SubmitFeedbackRequest {
             body: "Send button looks way cleaner now!".into(),
             context: Some("web · #general".into()),
             attachment_ids: vec![fb_att.attachment.id.clone()],
@@ -704,7 +713,7 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .await
         .unwrap();
     assert_eq!(fb_resp.status(), reqwest::StatusCode::CREATED);
-    let fb_list: Vec<vibenet_proto::FeedbackEntry> = http
+    let fb_list: Vec<vibecord_proto::FeedbackEntry> = http
         .get(format!("{adm_url}/admin/api/feedback"))
         .send()
         .await
@@ -724,7 +733,7 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .await
         .unwrap();
     assert_eq!(mark_done.status(), reqwest::StatusCode::OK);
-    let fb_after_done: Vec<vibenet_proto::FeedbackEntry> = http
+    let fb_after_done: Vec<vibecord_proto::FeedbackEntry> = http
         .get(format!("{adm_url}/admin/api/feedback"))
         .send()
         .await
@@ -740,7 +749,7 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .await
         .unwrap();
     assert_eq!(reopen.status(), reqwest::StatusCode::OK);
-    let fb_reopened: Vec<vibenet_proto::FeedbackEntry> = http
+    let fb_reopened: Vec<vibecord_proto::FeedbackEntry> = http
         .get(format!("{adm_url}/admin/api/feedback"))
         .send()
         .await
@@ -789,7 +798,7 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     let reversed_ids: Vec<String> = before_channels.iter().rev().map(|c| c.id.clone()).collect();
     let after_channels: Vec<Channel> = http
         .post(format!("{adm_url}/admin/api/channels/reorder"))
-        .json(&vibenet_proto::AdminReorderChannelsRequest {
+        .json(&vibecord_proto::AdminReorderChannelsRequest {
             channel_ids: reversed_ids.clone(),
         })
         .send()
@@ -814,7 +823,7 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
     let _ = recv_frame(&mut stream_b).await;
 
     // 7d. Custom emojis (including GIFs): any member can create, react with :name:, see in Hello, and delete.
-    let emoji_att: vibenet_proto::UploadAttachmentResponse = http
+    let emoji_att: vibecord_proto::UploadAttachmentResponse = http
         .post(format!("{pub_url}/api/attachments"))
         .bearer_auth(&alice.access_token)
         .multipart(
@@ -855,12 +864,12 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         ServerFrame::EmojiCreated { emoji } => assert_eq!(emoji.id, created_emoji.id),
         other => panic!("expected EmojiCreated on bob, got {other:?}"),
     }
-    // React with custom emoji :party_parrot:
+    // React with mixed-case custom emoji :Party_Parrot: -> normalized to :party_parrot:
     sink_b
         .send(WsMessage::Text(
             serde_json::to_string(&ClientFrame::ToggleReaction {
                 message_id: first_msg_id.clone(),
-                emoji: ":party_parrot:".into(),
+                emoji: ":Party_Parrot:".into(),
             })
             .unwrap()
             .into(),
@@ -873,6 +882,25 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         }
         other => panic!("expected ReactionUpdated, got {other:?}"),
     }
+
+    // 7e. Self-service device listing and revocation (/api/devices).
+    let my_devs: Vec<vibecord_proto::DeviceInfo> = http
+        .get(format!("{pub_url}/api/devices"))
+        .bearer_auth(&alice.access_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(my_devs.iter().any(|d| d.id == alice.device_id && d.current));
+    let other_del = http
+        .delete(format!("{pub_url}/api/devices/{}", bot.device_id))
+        .bearer_auth(&alice.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_del.status(), reqwest::StatusCode::NOT_FOUND);
     let _ = recv_frame(&mut stream_b).await;
     // Creator can rename/replace custom emoji; broadcast to both peers.
     sink_a

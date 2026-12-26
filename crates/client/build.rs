@@ -19,5 +19,5 @@ fn main() {
         .status()
         .expect("failed to execute llvm-rc");
     assert!(status.success(), "llvm-rc failed with status {status}");
-    println!("cargo:rustc-link-arg-bin=vibenet={}", res_path.display());
+    println!("cargo:rustc-link-arg-bin=vibecord={}", res_path.display());
 }

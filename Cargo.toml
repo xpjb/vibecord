@@ -12,7 +12,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-vibenet-proto = { path = "crates/proto" }
+vibecord-proto = { path = "crates/proto" }
 chad = { path = "../chad" }
 sanscale = { path = "../sanscale", features = ["edit"] }
 barkdown = { path = "../barkdown", default-features = false }

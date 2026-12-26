@@ -12,7 +12,7 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use vibenet_proto::{
+use vibecord_proto::{
     Attachment, ClientFrame, Member, MemberKind, Message, RedeemInviteRequest,
     RedeemInviteResponse, ServerFrame, UploadAttachmentResponse,
 };
@@ -914,7 +914,7 @@ async fn run_session(cfg: &BotConfig) -> Result<()> {
                     channels.len()
                 );
                 for ch in channels {
-                    if ch.kind == vibenet_proto::ChannelKind::Text {
+                    if ch.kind == vibecord_proto::ChannelKind::Text {
                         let _ = out_tx.send(ClientFrame::Subscribe {
                             channel_id: ch.id,
                             thread_id: None,
@@ -1068,7 +1068,7 @@ async fn main() -> Result<()> {
                 };
             }
             "--help" | "-h" => {
-                eprintln!("vibenet-qwenbot [--server URL] [--invite CODE] [--handle NAME] [--token-file PATH] [--lxc-name NAME|none]");
+                eprintln!("vibecord-qwenbot [--server URL] [--invite CODE] [--handle NAME] [--token-file PATH] [--lxc-name NAME|none]");
                 return Ok(());
             }
             other => bail!("unknown argument: {other}"),

@@ -649,7 +649,7 @@ impl Renderer {
         let quad_shader = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("vibenet-quad-shader"),
+                label: Some("vibecord-quad-shader"),
                 source: wgpu::ShaderSource::Wgsl(QUAD_SHADER.into()),
             });
         let quad_attrs = [
@@ -682,7 +682,7 @@ impl Renderer {
         let quad_pipeline = ctx
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("vibenet-quad-pipeline"),
+                label: Some("vibecord-quad-pipeline"),
                 layout: None,
                 vertex: wgpu::VertexState {
                     module: &quad_shader,
@@ -714,7 +714,7 @@ impl Renderer {
         let image_layout =
             ctx.device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("vibenet-image-layout"),
+                    label: Some("vibecord-image-layout"),
                     entries: &[
                         wgpu::BindGroupLayoutEntry {
                             binding: 0,
@@ -737,14 +737,14 @@ impl Renderer {
         let image_pipe_layout =
             ctx.device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("vibenet-image-pipe-layout"),
+                    label: Some("vibecord-image-pipe-layout"),
                     bind_group_layouts: &[Some(&image_layout)],
                     immediate_size: 0,
                 });
         let image_shader = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("vibenet-image-shader"),
+                label: Some("vibecord-image-shader"),
                 source: wgpu::ShaderSource::Wgsl(IMAGE_SHADER.into()),
             });
         let image_attrs = [
@@ -777,7 +777,7 @@ impl Renderer {
         let image_pipeline = ctx
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("vibenet-image-pipeline"),
+                label: Some("vibecord-image-pipeline"),
                 layout: Some(&image_pipe_layout),
                 vertex: wgpu::VertexState {
                     module: &image_shader,
@@ -806,7 +806,7 @@ impl Renderer {
                 cache: None,
             });
         let image_sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("vibenet-image-sampler"),
+            label: Some("vibecord-image-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
@@ -818,7 +818,7 @@ impl Renderer {
             let yuv_layout =
                 ctx.device
                     .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                        label: Some("vibenet-yuv-layout"),
+                        label: Some("vibecord-yuv-layout"),
                         entries: &[
                             wgpu::BindGroupLayoutEntry {
                                 binding: 0,
@@ -861,20 +861,20 @@ impl Renderer {
             let yuv_pipe_layout =
                 ctx.device
                     .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("vibenet-yuv-pipe-layout"),
+                        label: Some("vibecord-yuv-pipe-layout"),
                         bind_group_layouts: &[Some(&yuv_layout)],
                         immediate_size: 0,
                     });
             let yuv_shader = ctx
                 .device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("vibenet-yuv-shader"),
+                    label: Some("vibecord-yuv-shader"),
                     source: wgpu::ShaderSource::Wgsl(YUV_SHADER.into()),
                 });
             let yuv_pipeline = ctx
                 .device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("vibenet-yuv-pipeline"),
+                    label: Some("vibecord-yuv-pipeline"),
                     layout: Some(&yuv_pipe_layout),
                     vertex: wgpu::VertexState {
                         module: &yuv_shader,
@@ -1023,7 +1023,7 @@ impl Renderer {
         };
         let mip_levels = (w.max(h).ilog2() + 1).max(1);
         let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("vibenet-inline-img"),
+            label: Some("vibecord-inline-img"),
             size: wgpu::Extent3d {
                 width: w,
                 height: h,
@@ -1039,7 +1039,7 @@ impl Renderer {
         upload_rgba_mips(&ctx.queue, &texture, w, h, pixels, mip_levels);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vibenet-inline-img-bg"),
+            label: Some("vibecord-inline-img-bg"),
             layout: &self.image_layout,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -1126,7 +1126,7 @@ impl Renderer {
             }
         }
         let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("vibenet-stream-frame"),
+            label: Some("vibecord-stream-frame"),
             size: wgpu::Extent3d {
                 width: w,
                 height: h,
@@ -1160,7 +1160,7 @@ impl Renderer {
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vibenet-stream-bg"),
+            label: Some("vibecord-stream-bg"),
             layout: &self.image_layout,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -1248,14 +1248,14 @@ impl Renderer {
                     view_formats: &[],
                 })
             };
-            let y_tex = mk_tex("vibenet-stream-y", w, h);
-            let u_tex = mk_tex("vibenet-stream-u", cw, ch);
-            let v_tex = mk_tex("vibenet-stream-v", cw, ch);
+            let y_tex = mk_tex("vibecord-stream-y", w, h);
+            let u_tex = mk_tex("vibecord-stream-u", cw, ch);
+            let v_tex = mk_tex("vibecord-stream-v", cw, ch);
             let yv = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let uv = u_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let vv = v_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("vibenet-stream-yuv-bg"),
+                label: Some("vibecord-stream-yuv-bg"),
                 layout: &self.yuv_layout,
                 entries: &[
                     wgpu::BindGroupEntry {

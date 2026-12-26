@@ -19,10 +19,10 @@ elif [[ ! -f assets/fonts/sans.ttf ]]; then
     cp /usr/share/fonts/TTF/DejaVuSansMono.ttf assets/fonts/mono.ttf
 fi
 
-cargo build --release --target wasm32-unknown-unknown -p vibenet-client --lib
+cargo build --release --target wasm32-unknown-unknown -p vibecord-client --lib
 
 TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-WASM="$TARGET_DIR/wasm32-unknown-unknown/release/vibenet_client.wasm"
+WASM="$TARGET_DIR/wasm32-unknown-unknown/release/vibecord_client.wasm"
 wasm-bindgen --target web --remove-name-section --remove-producers-section \
     --out-name app --out-dir web-dist/pkg "$WASM"
 cp web/index.html web/app.js web/webrtc.js web/favicon.svg web-dist/

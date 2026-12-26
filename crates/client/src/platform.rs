@@ -4,7 +4,7 @@ mod imp {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    use vibenet_proto::IceServer;
+    use vibecord_proto::IceServer;
 
     pub(crate) fn no_window_cmd(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
         #[allow(unused_mut)]
@@ -656,12 +656,12 @@ mod imp {
 
 #[cfg(target_arch = "wasm32")]
 mod imp {
-    use vibenet_proto::IceServer;
+    use vibecord_proto::IceServer;
     use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 
     #[wasm_bindgen]
     extern "C" {
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetRtc"], js_name = configure)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = configure)]
         fn rtc_configure(
             self_device_id: &str,
             ice_servers_json: &str,
@@ -669,29 +669,29 @@ mod imp {
             on_stream_changed: &js_sys::Function,
             send_frame: &js_sys::Function,
         );
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetRtc"], js_name = joinVoice)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = joinVoice)]
         fn rtc_join_voice(peer_ids_json: &str);
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetRtc"], js_name = syncPeers)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = syncPeers)]
         fn rtc_sync_peers(peer_ids_json: &str);
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetRtc"], js_name = leaveVoice)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = leaveVoice)]
         fn rtc_leave_voice();
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetRtc"], js_name = setMuted)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = setMuted)]
         fn rtc_set_muted(muted: bool);
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetRtc"], js_name = setDeafened)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = setDeafened)]
         fn rtc_set_deafened(deafened: bool);
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetRtc"], js_name = toggleScreenShare)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = toggleScreenShare)]
         fn rtc_toggle_screen_share();
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetRtc"], js_name = handleSignal)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = handleSignal)]
         fn rtc_handle_signal(from_device_id: &str, payload_json: &str);
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetRtc"], js_name = handleRelayVideo)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = handleRelayVideo)]
         fn rtc_handle_relay_video(device_id: &str, is_keyframe: bool, data: &[u8]);
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetRtc"], js_name = removeRelayVideo)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = removeRelayVideo)]
         fn rtc_remove_relay_video(device_id: &str);
 
-        #[wasm_bindgen(js_namespace = window, js_name = __vibenetPickFile)]
+        #[wasm_bindgen(js_namespace = window, js_name = __vibecordPickFile)]
         fn web_pick_file(cb: &js_sys::Function);
 
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = configure)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordIme"], js_name = configure)]
         fn ime_configure(
             on_sync: &js_sys::Function,
             on_enter: &js_sys::Function,
@@ -700,26 +700,26 @@ mod imp {
             on_drop_file: &js_sys::Function,
             on_drag_hover: &js_sys::Function,
         );
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = focus)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordIme"], js_name = focus)]
         fn ime_focus(multiline: bool, text: &str, anchor_u16: u32, focus_u16: u32);
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = sync)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordIme"], js_name = sync)]
         fn ime_sync(text: &str, anchor_u16: u32, focus_u16: u32, force: bool);
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = blur)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordIme"], js_name = blur)]
         fn ime_blur();
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetIme"], js_name = requestPaste)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordIme"], js_name = requestPaste)]
         fn ime_request_paste();
 
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = configure)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordMedia"], js_name = configure)]
         fn media_configure(on_nav: &js_sys::Function, on_close: &js_sys::Function);
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = saveFile)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordMedia"], js_name = saveFile)]
         fn media_save_file(filename: &str, mime: &str, bytes: &[u8]);
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = openExternal)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordMedia"], js_name = openExternal)]
         fn media_open_external(filename: &str, mime: &str, bytes: &[u8]);
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = decodeImage)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordMedia"], js_name = decodeImage)]
         fn media_decode_image(id: &str, mime: &str, bytes: &[u8], cb: &js_sys::Function);
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = extractVideoPoster)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordMedia"], js_name = extractVideoPoster)]
         fn media_extract_video_poster(id: &str, mime: &str, bytes: &[u8], cb: &js_sys::Function);
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = openVideo)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordMedia"], js_name = openVideo)]
         fn media_open_video(
             id: &str,
             filename: &str,
@@ -729,7 +729,7 @@ mod imp {
             has_prev: bool,
             has_next: bool,
         );
-        #[wasm_bindgen(js_namespace = ["window", "__vibenetMedia"], js_name = closeVideo)]
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordMedia"], js_name = closeVideo)]
         fn media_close_video();
     }
 

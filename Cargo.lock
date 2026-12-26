@@ -4038,7 +4038,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vibenet-client"
+name = "vibecord-client"
 version = "0.4.7"
 dependencies = [
  "arboard",
@@ -4064,7 +4064,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.28.0",
  "unicode-segmentation",
- "vibenet-proto",
+ "vibecord-proto",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -4073,7 +4073,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vibenet-proto"
+name = "vibecord-proto"
 version = "0.4.7"
 dependencies = [
  "serde",
@@ -4081,7 +4081,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vibenet-qwenbot"
+name = "vibecord-qwenbot"
 version = "0.4.7"
 dependencies = [
  "anyhow",
@@ -4092,11 +4092,11 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.28.0",
- "vibenet-proto",
+ "vibecord-proto",
 ]
 
 [[package]]
-name = "vibenet-server"
+name = "vibecord-server"
 version = "0.4.7"
 dependencies = [
  "axum",
@@ -4114,7 +4114,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.28.0",
  "uuid",
- "vibenet-proto",
+ "vibecord-proto",
 ]
 
 [[package]]

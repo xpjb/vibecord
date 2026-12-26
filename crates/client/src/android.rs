@@ -1,4 +1,4 @@
-use crate::VibenetApp;
+use crate::VibecordApp;
 use chad::{Config, RedrawMode, wgpu};
 use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{Global, JByteArray, JClass, JObject, JString, JValue};
@@ -6,7 +6,7 @@ use jni::{EnvUnowned, JavaVM};
 use std::sync::{Mutex, OnceLock};
 
 chad::android_entry!(
-    VibenetApp,
+    VibecordApp,
     Config {
         redraw: RedrawMode::OnDemand,
         device_limits: wgpu::Limits {
@@ -15,7 +15,7 @@ chad::android_entry!(
         },
         ..Default::default()
     },
-    VibenetApp::init_android
+    VibecordApp::init_android
 );
 
 struct ActivityBridge {

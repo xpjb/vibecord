@@ -13,7 +13,7 @@ pub mod ui;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub mod video;
 
-pub use app::VibenetApp;
+pub use app::VibecordApp;
 pub use render::FontPack;
 
 #[cfg(not(target_os = "android"))]
@@ -42,7 +42,7 @@ pub fn run_native() -> Result<(), String> {
     };
     chad::run(cfg, |ctx| {
         let fonts = FontPack::load_native()?;
-        VibenetApp::new(ctx, fonts)
+        VibecordApp::new(ctx, fonts)
     })
 }
 
@@ -75,6 +75,6 @@ pub fn start_web(
     };
     chad::run(cfg, move |ctx| {
         let f = fonts_opt.take().ok_or("fonts already consumed")?;
-        VibenetApp::new(ctx, f)
+        VibecordApp::new(ctx, f)
     })
 }

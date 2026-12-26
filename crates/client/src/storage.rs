@@ -151,7 +151,7 @@ mod imp {
     }
 
     fn config_path() -> PathBuf {
-        if let Ok(path) = env::var("VIBENET_CONFIG") {
+        if let Ok(path) = env::var("VIBECORD_CONFIG").or_else(|_| env::var("VIBENET_CONFIG")) {
             return PathBuf::from(path);
         }
         #[cfg(target_os = "android")]
@@ -163,7 +163,15 @@ mod imp {
             .or_else(|_| env::var("HOME").map(|h| PathBuf::from(h).join(".config")))
             .or_else(|_| env::var("APPDATA").map(PathBuf::from))
             .unwrap_or_else(|_| PathBuf::from("."));
-        base.join("vibenet").join("profiles.json")
+        let new_path = base.join("vibecord").join("profiles.json");
+        if new_path.exists() {
+            return new_path;
+        }
+        let legacy = base.join("vibenet").join("profiles.json");
+        if legacy.exists() {
+            return legacy;
+        }
+        new_path
     }
 
     pub fn translate_cache_path() -> PathBuf {
@@ -293,7 +301,8 @@ mod imp {
 mod imp {
     use super::ClientStore;
 
-    const STORAGE_KEY: &str = "vibenet_store_v1";
+    const STORAGE_KEY: &str = "vibecord_store_v1";
+    const LEGACY_STORAGE_KEY: &str = "vibenet_store_v1";
 
     impl ClientStore {
         pub fn load() -> Self {
@@ -303,7 +312,12 @@ mod imp {
             let Ok(Some(storage)) = window.local_storage() else {
                 return Self::default();
             };
-            let Ok(Some(raw)) = storage.get_item(STORAGE_KEY) else {
+            let raw = storage
+                .get_item(STORAGE_KEY)
+                .ok()
+                .flatten()
+                .or_else(|| storage.get_item(LEGACY_STORAGE_KEY).ok().flatten());
+            let Some(raw) = raw else {
                 return Self::default();
             };
             serde_json::from_str(&raw).unwrap_or_default()
