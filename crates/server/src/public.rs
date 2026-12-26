@@ -403,6 +403,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
         .list_pinned_thread_ids(&member.id)
         .unwrap_or_default();
     let custom_emojis = state.store.list_custom_emojis().unwrap_or_default();
+    let read_states = state.store.list_read_states(&member.id).unwrap_or_default();
 
     if send_ws_frame(
         &mut ws_tx,
@@ -419,6 +420,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
             recent_threads,
             pinned_thread_ids,
             custom_emojis,
+            read_states,
         },
     )
     .await
@@ -488,12 +490,14 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                         channel_id,
                         thread_id,
                         before_seq,
+                        after_seq,
                         limit,
                     } => {
                         match state.store.list_messages(
                             &channel_id,
                             thread_id.as_deref(),
                             before_seq,
+                            after_seq,
                             limit.unwrap_or(50),
                         ) {
                             Ok((messages, has_more)) => {
@@ -509,6 +513,25 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                                         messages,
                                         has_more,
                                         pinned_messages,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
+                    ClientFrame::MarkRead { channel_id, seq } => {
+                        match state.store.mark_read(&member.id, &channel_id, seq) {
+                            Ok(stored) => {
+                                state.hub.send_to_member(
+                                    &member.id,
+                                    ServerFrame::ReadStateUpdated {
+                                        channel_id,
+                                        seq: stored,
                                     },
                                 );
                             }

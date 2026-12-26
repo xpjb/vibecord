@@ -386,7 +386,12 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .send(WsMessage::Text(
             serde_json::to_string(&ClientFrame::RtcSignal {
                 to_device_id: bot.device_id.clone(),
-                payload: serde_json::json!({"sdp": {"type": "offer", "sdp": "v=0"}}),
+                payload: vibecord_proto::RtcSignalPayload::Sdp {
+                    sdp: vibecord_proto::RtcSessionDesc {
+                        kind: "offer".into(),
+                        sdp: "v=0".into(),
+                    },
+                },
             })
             .unwrap()
             .into(),
@@ -400,7 +405,10 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
             ..
         } => {
             assert_eq!(from_device_id, alice.device_id);
-            assert_eq!(payload["sdp"]["type"], "offer");
+            match payload {
+                vibecord_proto::RtcSignalPayload::Sdp { sdp } => assert_eq!(sdp.kind, "offer"),
+                other => panic!("expected Sdp payload, got {other:?}"),
+            }
         }
         other => panic!("expected RtcSignal, got {other:?}"),
     }
@@ -878,10 +886,12 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .unwrap();
     match recv_frame(&mut stream_a).await {
         ServerFrame::ReactionUpdated { reactions, .. } => {
-            assert!(reactions.iter().any(|r| r.emoji == ":party_parrot:"));
+            let expected = format!("<:party_parrot:{}>", created_emoji.id);
+            assert!(reactions.iter().any(|r| r.emoji == expected));
         }
         other => panic!("expected ReactionUpdated, got {other:?}"),
     }
+    let _ = recv_frame(&mut stream_b).await;
 
     // 7e. Self-service device listing and revocation (/api/devices).
     let my_devs: Vec<vibecord_proto::DeviceInfo> = http
@@ -901,6 +911,67 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .await
         .unwrap();
     assert_eq!(other_del.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 7f. MarkRead + after_seq forward catch-up + <:name:id> reaction normalization.
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::MarkRead {
+                channel_id: general_id.clone(),
+                seq: 1,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_a).await {
+        ServerFrame::ReadStateUpdated { channel_id, seq } => {
+            assert_eq!(channel_id, general_id);
+            assert_eq!(seq, 1);
+        }
+        other => panic!("expected ReadStateUpdated, got {other:?}"),
+    }
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::Subscribe {
+                channel_id: general_id.clone(),
+                thread_id: None,
+                before_seq: None,
+                after_seq: Some(0),
+                limit: Some(50),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_a).await {
+        ServerFrame::History { messages, .. } => {
+            assert!(!messages.is_empty());
+            assert!(messages.windows(2).all(|w| w[0].seq < w[1].seq));
+        }
+        other => panic!("expected History for after_seq, got {other:?}"),
+    }
+    let discord_tok = format!("<:Party_Parrot:{}>", created_emoji.id);
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::ToggleReaction {
+                message_id: first_msg_id.clone(),
+                emoji: discord_tok,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_a).await {
+        ServerFrame::ReactionUpdated { reactions, .. } => {
+            let expected = format!("<:party_parrot:{}>", created_emoji.id);
+            let grp = reactions.iter().find(|r| r.emoji == expected).unwrap();
+            assert_eq!(grp.member_ids.len(), 2);
+        }
+        other => panic!("expected ReactionUpdated for <:name:id>, got {other:?}"),
+    }
     let _ = recv_frame(&mut stream_b).await;
     // Creator can rename/replace custom emoji; broadcast to both peers.
     sink_a

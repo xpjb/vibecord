@@ -4,7 +4,7 @@ mod imp {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    use vibecord_proto::IceServer;
+    use vibecord_proto::{IceServer, RtcSignalPayload};
 
     pub(crate) fn no_window_cmd(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
         #[allow(unused_mut)]
@@ -230,7 +230,7 @@ mod imp {
             &mut self,
             _self_device_id: &str,
             _ice_servers: &[IceServer],
-            _on_signal: impl Fn(String, serde_json::Value) + Send + Sync + 'static,
+            _on_signal: impl Fn(String, RtcSignalPayload) + Send + Sync + 'static,
             on_stream_changed: impl Fn(bool) + Send + Sync + 'static,
             on_stream_frame: impl Fn(Vec<u8>) + Send + Sync + 'static,
         ) {
@@ -248,7 +248,7 @@ mod imp {
 
         pub fn set_muted(&self, _muted: bool) {}
         pub fn set_deafened(&self, _deafened: bool) {}
-        pub fn handle_signal(&self, _from_device_id: &str, _payload: &serde_json::Value) {}
+        pub fn handle_signal(&self, _from_device_id: &str, _payload: &RtcSignalPayload) {}
         pub fn handle_relay_video(&self, _device_id: &str, _is_keyframe: bool, _annex_b: &[u8]) {}
         pub fn remove_relay_video(&self, _device_id: &str) {}
 
@@ -656,7 +656,7 @@ mod imp {
 
 #[cfg(target_arch = "wasm32")]
 mod imp {
-    use vibecord_proto::IceServer;
+    use vibecord_proto::{IceServer, RtcSignalPayload};
     use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 
     #[wasm_bindgen]
@@ -909,13 +909,13 @@ mod imp {
             &mut self,
             self_device_id: &str,
             ice_servers: &[IceServer],
-            on_signal: impl Fn(String, serde_json::Value) + 'static,
+            on_signal: impl Fn(String, RtcSignalPayload) + 'static,
             on_stream_changed: impl Fn(bool) + 'static,
             on_stream_frame: impl Fn(Vec<u8>) + 'static,
         ) {
             self._closures.clear();
             let sig_cb = Closure::wrap(Box::new(move |to_device: String, payload_json: String| {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload_json) {
+                if let Ok(val) = serde_json::from_str::<RtcSignalPayload>(&payload_json) {
                     on_signal(to_device, val);
                 }
             }) as Box<dyn FnMut(String, String)>);
@@ -965,7 +965,7 @@ mod imp {
             Ok(true)
         }
 
-        pub fn handle_signal(&self, from_device_id: &str, payload: &serde_json::Value) {
+        pub fn handle_signal(&self, from_device_id: &str, payload: &RtcSignalPayload) {
             if let Ok(json) = serde_json::to_string(payload) {
                 rtc_handle_signal(from_device_id, &json);
             }

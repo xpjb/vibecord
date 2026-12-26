@@ -919,6 +919,7 @@ async fn run_session(cfg: &BotConfig) -> Result<()> {
                             channel_id: ch.id,
                             thread_id: None,
                             before_seq: None,
+                            after_seq: None,
                             limit: Some(HISTORY_LIMIT as u32),
                         });
                     }

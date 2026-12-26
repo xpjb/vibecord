@@ -41,8 +41,8 @@ use std::{
 };
 use vibecord_proto::{
     Attachment, Channel, ChannelKind, ClientFrame, CustomEmoji, IceServer, Member, MemberKind,
-    Message, PairDeviceResponse, ServerFrame, Thread, VoiceParticipant, normalize_emoji_name,
-    normalize_handle,
+    Message, PairDeviceResponse, RtcSignalPayload, ServerFrame, Thread, VoiceParticipant,
+    normalize_emoji_name, normalize_handle, parse_custom_emoji_token,
 };
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -54,7 +54,11 @@ struct StreamKey {
 enum LocalAction {
     SendRtcSignal {
         to_device_id: String,
-        payload: serde_json::Value,
+        payload: RtcSignalPayload,
+    },
+    VoiceSpeaking {
+        device_id: String,
+        speaking: bool,
     },
     StreamChanged(bool),
     SendStreamFrame(Vec<u8>),
@@ -347,6 +351,8 @@ pub struct VibecordApp {
     pinned_drawer_open: bool,
     unread_counts: HashMap<String, u32>,
     mention_counts: HashMap<String, u32>,
+    read_states: HashMap<String, i64>,
+    speaking_devices: HashSet<String>,
     typing_until: HashMap<(StreamKey, String), i64>,
     last_typing_sent: i64,
     replying_to: Option<String>,
@@ -481,6 +487,8 @@ impl VibecordApp {
             pinned_drawer_open: false,
             unread_counts: HashMap::new(),
             mention_counts: HashMap::new(),
+            read_states: HashMap::new(),
+            speaking_devices: HashSet::new(),
             typing_until: HashMap::new(),
             last_typing_sent: 0,
             replying_to: None,
@@ -900,7 +908,9 @@ impl VibecordApp {
         self.status_line = format!("Connecting to {}...", profile.name);
         self.channels.clear();
         self.custom_emojis.clear();
-        self.renderer.set_custom_emojis(HashMap::new());
+        self.renderer.set_custom_emojis(HashMap::new(), HashMap::new());
+        self.read_states.clear();
+        self.speaking_devices.clear();
         self.members.clear();
         self.online_members.clear();
         self.voice_participants.clear();
@@ -998,6 +1008,7 @@ impl VibecordApp {
                         channel_id: ch.id,
                         thread_id: None,
                         before_seq: None,
+                        after_seq: None,
                         limit: Some(80),
                     }));
                 }
@@ -1104,6 +1115,7 @@ impl VibecordApp {
             channel_id,
             thread_id: Some(thread_id),
             before_seq: None,
+            after_seq: None,
             limit: Some(80),
         }));
     }
@@ -1647,6 +1659,16 @@ impl VibecordApp {
                         to_device_id,
                         payload,
                     }));
+                }
+                LocalAction::VoiceSpeaking {
+                    device_id,
+                    speaking,
+                } => {
+                    if speaking {
+                        self.speaking_devices.insert(device_id);
+                    } else {
+                        self.speaking_devices.remove(&device_id);
+                    }
                 }
                 LocalAction::StreamChanged(streaming) => {
                     self.voice_streaming = streaming;
@@ -2233,6 +2255,7 @@ impl VibecordApp {
                 recent_threads,
                 pinned_thread_ids,
                 custom_emojis,
+                read_states,
             } => {
                 self.connected = true;
                 if self.pending_web_invite.take().is_some() {
@@ -2292,6 +2315,7 @@ impl VibecordApp {
 
                 self.channels = channels;
                 self.custom_emojis = custom_emojis;
+                self.read_states = read_states;
                 self.sync_custom_emojis();
                 let avatar_ids: Vec<String> = members
                     .iter()
@@ -2327,10 +2351,19 @@ impl VibecordApp {
                     self.select_channel(ch_id.clone());
                     if let Some(tid) = prev_thread {
                         self.active_thread_id = Some(tid.clone());
+                        let last_seq = self
+                            .messages
+                            .get(&StreamKey {
+                                channel_id: ch_id.clone(),
+                                thread_id: Some(tid.clone()),
+                            })
+                            .and_then(|v| v.last())
+                            .map(|m| m.seq);
                         self.net.send(NetCommand::Send(ClientFrame::Subscribe {
                             channel_id: ch_id,
                             thread_id: Some(tid),
                             before_seq: None,
+                            after_seq: last_seq,
                             limit: Some(80),
                         }));
                     }
@@ -2341,6 +2374,21 @@ impl VibecordApp {
                     .cloned()
                 {
                     self.select_channel(first.id);
+                }
+            }
+            ServerFrame::ReadStateUpdated { channel_id, seq } => {
+                let entry = self.read_states.entry(channel_id.clone()).or_insert(0);
+                if seq > *entry {
+                    *entry = seq;
+                }
+                if let Some(msgs) = self.messages.get(&StreamKey {
+                    channel_id: channel_id.clone(),
+                    thread_id: None,
+                }) {
+                    if msgs.last().is_none_or(|m| m.seq <= *entry) {
+                        self.unread_counts.remove(&channel_id);
+                        self.mention_counts.remove(&channel_id);
+                    }
                 }
             }
             ServerFrame::History {
@@ -2369,10 +2417,41 @@ impl VibecordApp {
                     });
                 }
                 let key = StreamKey {
-                    channel_id,
-                    thread_id,
+                    channel_id: channel_id.clone(),
+                    thread_id: thread_id.clone(),
                 };
-                self.messages.insert(key.clone(), messages);
+                let is_forward_append = self
+                    .messages
+                    .get(&key)
+                    .and_then(|v| v.last())
+                    .zip(messages.first())
+                    .is_some_and(|(existing_last, incoming_first)| {
+                        incoming_first.seq > existing_last.seq
+                    });
+                if is_forward_append {
+                    let list = self.messages.entry(key.clone()).or_default();
+                    for m in messages {
+                        if !list.iter().any(|e| e.id == m.id) {
+                            list.push(m);
+                        }
+                    }
+                } else {
+                    self.messages.insert(key.clone(), messages);
+                }
+                if thread_id.is_none()
+                    && self.active_channel_id.as_deref() == Some(channel_id.as_str())
+                    && self.active_thread_id.is_none()
+                    && let Some(max_seq) = self.messages.get(&key).and_then(|v| v.last()).map(|m| m.seq)
+                {
+                    let prev = self.read_states.get(&channel_id).copied().unwrap_or(0);
+                    if max_seq > prev {
+                        self.read_states.insert(channel_id.clone(), max_seq);
+                        self.net.send(NetCommand::Send(ClientFrame::MarkRead {
+                            channel_id,
+                            seq: max_seq,
+                        }));
+                    }
+                }
                 self.pinned_messages.insert(key.clone(), pinned_messages);
                 self.stick_to_bottom = true;
                 self.flush_outbox_for_stream(&key);
@@ -2797,12 +2876,17 @@ impl VibecordApp {
         for id in ids {
             self.ensure_attachment_id_download(&id);
         }
-        let map: HashMap<String, String> = self
+        let by_name: HashMap<String, String> = self
             .custom_emojis
             .iter()
             .map(|e| (e.name.clone(), e.attachment_id.clone()))
             .collect();
-        self.renderer.set_custom_emojis(map);
+        let by_id: HashMap<String, String> = self
+            .custom_emojis
+            .iter()
+            .map(|e| (e.id.clone(), e.attachment_id.clone()))
+            .collect();
+        self.renderer.set_custom_emojis(by_name, by_id);
     }
 
     fn load_emoji_candidate(&mut self, ctx: &Ctx, filename: &str, bytes: Vec<u8>) {
@@ -5000,16 +5084,23 @@ impl VibecordApp {
             for (r_idx, grp) in msg.reactions.iter().enumerate() {
                 let mine = grp.member_ids.iter().any(|id| id == self_id);
                 let count_str = grp.member_ids.len().to_string();
-                let custom_att = grp
-                    .emoji
-                    .strip_prefix(':')
-                    .and_then(|s| s.strip_suffix(':'))
-                    .and_then(|inner| {
-                        self.custom_emojis
-                            .iter()
-                            .find(|e| e.name.eq_ignore_ascii_case(inner))
-                            .map(|e| e.attachment_id.clone())
-                    });
+                let custom_att = if let Some((em_name, em_id)) = parse_custom_emoji_token(&grp.emoji)
+                {
+                    self.custom_emojis
+                        .iter()
+                        .find(|e| e.id == em_id || e.name.eq_ignore_ascii_case(em_name))
+                        .map(|e| e.attachment_id.clone())
+                } else {
+                    grp.emoji
+                        .strip_prefix(':')
+                        .and_then(|s| s.strip_suffix(':'))
+                        .and_then(|inner| {
+                            self.custom_emojis
+                                .iter()
+                                .find(|e| e.name.eq_ignore_ascii_case(inner))
+                                .map(|e| e.attachment_id.clone())
+                        })
+                };
                 let custom_sz = 22.0 * s;
                 let emoji_w = if custom_att.is_some() {
                     custom_sz
@@ -8702,13 +8793,13 @@ impl ChadApp for VibecordApp {
                             body,
                         );
                         y_cur += 18.0 * s;
-                        let emojis_snap: Vec<(String, String)> = self
+                        let emojis_snap: Vec<(String, String, String)> = self
                             .custom_emojis
                             .iter()
                             .take(custom_shown)
-                            .map(|e| (e.name.clone(), e.attachment_id.clone()))
+                            .map(|e| (e.id.clone(), e.name.clone(), e.attachment_id.clone()))
                             .collect();
-                        for (idx, (em_name, att_id)) in emojis_snap.into_iter().enumerate() {
+                        for (idx, (em_id, em_name, att_id)) in emojis_snap.into_iter().enumerate() {
                             let c = idx % cols;
                             let r = idx / cols;
                             let cr = Rect::new(
@@ -8719,7 +8810,7 @@ impl ChadApp for VibecordApp {
                             );
                             let hit = Hit::ToggleReaction {
                                 message_id: msg_id.clone(),
-                                emoji: format!(":{em_name}:"),
+                                emoji: format!("<:{em_name}:{em_id}>"),
                             };
                             if self.controls.is_hovered(&hit) {
                                 layer.rounded(cr, [6.0 * s; 4], color(0x253449), body);
@@ -12466,6 +12557,24 @@ fn is_emoji_only_message(body: &str, custom_emojis: &[CustomEmoji]) -> bool {
         if first_ch.is_whitespace() {
             i += first_ch.len_utf8();
             continue;
+        }
+        if bytes[i] == b'<' {
+            if let Some(rel_end) = trimmed[i..].find('>') {
+                let tok = &trimmed[i..=i + rel_end];
+                if let Some((em_name, em_id)) = parse_custom_emoji_token(tok)
+                    && custom_emojis
+                        .iter()
+                        .any(|e| e.id == em_id || e.name.eq_ignore_ascii_case(em_name))
+                {
+                    count += 1;
+                    if count > 6 {
+                        return false;
+                    }
+                    i += rel_end + 1;
+                    continue;
+                }
+            }
+            return false;
         }
         if bytes[i] == b':' {
             let start = i + 1;

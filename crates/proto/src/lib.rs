@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
@@ -192,6 +193,33 @@ pub struct IceServer {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RtcSessionDesc {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub sdp: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RtcIceCandidate {
+    pub candidate: String,
+    #[serde(rename = "sdpMid", default, skip_serializing_if = "Option::is_none")]
+    pub sdp_mid: Option<String>,
+    #[serde(
+        rename = "sdpMLineIndex",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sdp_m_line_index: Option<u16>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RtcSignalPayload {
+    Sdp { sdp: RtcSessionDesc },
+    Candidate { candidate: RtcIceCandidate },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VoiceParticipant {
     pub channel_id: String,
     pub member_id: String,
@@ -376,7 +404,13 @@ pub enum ClientFrame {
         #[serde(default)]
         before_seq: Option<i64>,
         #[serde(default)]
+        after_seq: Option<i64>,
+        #[serde(default)]
         limit: Option<u32>,
+    },
+    MarkRead {
+        channel_id: String,
+        seq: i64,
     },
     ListThreads {
         channel_id: String,
@@ -432,7 +466,7 @@ pub enum ClientFrame {
     },
     RtcSignal {
         to_device_id: String,
-        payload: serde_json::Value,
+        payload: RtcSignalPayload,
     },
     UpdateHandle {
         handle: String,
@@ -490,6 +524,12 @@ pub enum ServerFrame {
         pinned_thread_ids: Vec<String>,
         #[serde(default)]
         custom_emojis: Vec<CustomEmoji>,
+        #[serde(default)]
+        read_states: HashMap<String, i64>,
+    },
+    ReadStateUpdated {
+        channel_id: String,
+        seq: i64,
     },
     History {
         channel_id: String,
@@ -580,7 +620,7 @@ pub enum ServerFrame {
     RtcSignal {
         from_device_id: String,
         from_member_id: String,
-        payload: serde_json::Value,
+        payload: RtcSignalPayload,
     },
     Pong,
     Error {
@@ -631,14 +671,43 @@ pub fn normalize_emoji_name(raw: &str) -> Result<String, &'static str> {
     Ok(trimmed)
 }
 
+/// Parses a Discord-style custom emoji token `<:name:id>` or `<a:name:id>`, returning `(name, id)`.
+pub fn parse_custom_emoji_token(raw: &str) -> Option<(&str, &str)> {
+    let inner = raw.strip_prefix('<')?.strip_suffix('>')?;
+    let rest = inner.strip_prefix("a:").or_else(|| inner.strip_prefix(':'))?;
+    let (name, id) = rest.split_once(':')?;
+    if name.len() < 2
+        || name.len() > 32
+        || id.is_empty()
+        || id.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some((name, id))
+}
+
 pub fn normalize_reaction(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 40 {
+    if trimmed.is_empty() || trimmed.len() > 96 {
         return Err("invalid reaction");
+    }
+    if let Some((name, id)) = parse_custom_emoji_token(trimmed) {
+        let norm = normalize_emoji_name(name)?;
+        let prefix = if trimmed.starts_with("<a:") { "<a:" } else { "<:" };
+        return Ok(format!("{prefix}{norm}:{id}>"));
     }
     if trimmed.len() >= 3 && trimmed.starts_with(':') && trimmed.ends_with(':') {
         let name = normalize_emoji_name(trimmed)?;
         return Ok(format!(":{name}:"));
+    }
+    if trimmed.len() > 40 {
+        return Err("invalid reaction");
     }
     Ok(trimmed.to_owned())
 }

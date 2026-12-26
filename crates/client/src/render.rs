@@ -576,6 +576,7 @@ pub struct Renderer {
     images: HashMap<String, CachedImage>,
     gifs: HashMap<String, AnimatedGif>,
     custom_emojis: HashMap<String, String>,
+    custom_emojis_by_id: HashMap<String, String>,
     custom_emoji_version: u64,
     minimap: HashMap<String, CachedMinimapImage>,
     minimap_bytes: usize,
@@ -922,6 +923,7 @@ impl Renderer {
             images: HashMap::new(),
             gifs: HashMap::new(),
             custom_emojis: HashMap::new(),
+            custom_emojis_by_id: HashMap::new(),
             custom_emoji_version: 0,
             minimap: HashMap::new(),
             minimap_bytes: 0,
@@ -1708,9 +1710,14 @@ impl Renderer {
         rect.y + rect.height * 0.5 - (baseline - 0.36) * size
     }
 
-    pub fn set_custom_emojis(&mut self, map: HashMap<String, String>) {
-        if self.custom_emojis != map {
-            self.custom_emojis = map;
+    pub fn set_custom_emojis(
+        &mut self,
+        by_name: HashMap<String, String>,
+        by_id: HashMap<String, String>,
+    ) {
+        if self.custom_emojis != by_name || self.custom_emojis_by_id != by_id {
+            self.custom_emojis = by_name;
+            self.custom_emojis_by_id = by_id;
             self.custom_emoji_version = self.custom_emoji_version.wrapping_add(1);
         }
     }
@@ -1767,6 +1774,28 @@ impl Renderer {
                         }
                         display.push_str(&body[start..i]);
                         continue;
+                    }
+                    if !in_fence && !in_inline_code && bytes[i] == b'<' {
+                        if let Some(rel_end) = body[i..].find('>') {
+                            let tok = &body[i..=i + rel_end];
+                            if let Some((em_name, em_id)) =
+                                vibecord_proto::parse_custom_emoji_token(tok)
+                            {
+                                let lower = em_name.to_ascii_lowercase();
+                                if let Some(att_id) = self
+                                    .custom_emojis_by_id
+                                    .get(em_id)
+                                    .or_else(|| self.custom_emojis.get(&lower))
+                                {
+                                    let d_start = display.len();
+                                    display.push_str(INLINE_EMOJI_PLACEHOLDER);
+                                    let d_end = display.len();
+                                    inline_emojis.push((d_start..d_end, att_id.clone(), lower));
+                                    i += rel_end + 1;
+                                    continue;
+                                }
+                            }
+                        }
                     }
                     if !in_fence && !in_inline_code && bytes[i] == b':' {
                         let start = i + 1;

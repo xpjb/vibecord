@@ -178,6 +178,12 @@ impl Store {
                 creator_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
                 created_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS read_states (
+                member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+                channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                last_read_seq INTEGER NOT NULL,
+                PRIMARY KEY (member_id, channel_id)
+            );
             ",
         )?;
 
@@ -952,6 +958,37 @@ impl Store {
         Ok(out)
     }
 
+    pub fn mark_read(&self, member_id: &str, channel_id: &str, seq: i64) -> Result<i64, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let seq = seq.max(0);
+        conn.execute(
+            "INSERT INTO read_states (member_id, channel_id, last_read_seq)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(member_id, channel_id) DO UPDATE SET last_read_seq = MAX(last_read_seq, excluded.last_read_seq)",
+            params![member_id, channel_id, seq],
+        )?;
+        let stored: i64 = conn.query_row(
+            "SELECT last_read_seq FROM read_states WHERE member_id = ?1 AND channel_id = ?2",
+            params![member_id, channel_id],
+            |r| r.get(0),
+        )?;
+        Ok(stored)
+    }
+
+    pub fn list_read_states(&self, member_id: &str) -> Result<std::collections::HashMap<String, i64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT channel_id, last_read_seq FROM read_states WHERE member_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![member_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (ch, seq) = row?;
+            out.insert(ch, seq);
+        }
+        Ok(out)
+    }
+
     pub fn list_pinned_thread_ids(&self, member_id: &str) -> Result<Vec<String>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1205,6 +1242,7 @@ impl Store {
         channel_id: &str,
         thread_id: Option<&str>,
         before_seq: Option<i64>,
+        after_seq: Option<i64>,
         limit: u32,
     ) -> Result<(Vec<Message>, bool), StoreError> {
         let conn = self.conn.lock().unwrap();
@@ -1222,8 +1260,37 @@ impl Store {
             Option<i64>,
             Option<i64>,
         )> = Vec::new();
-        match (thread_id, before_seq) {
-            (None, None) => {
+        let forward = after_seq.is_some();
+        match (thread_id, before_seq, after_seq) {
+            (None, _, Some(after)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at, pinned_at
+                     FROM messages
+                     WHERE channel_id = ?1 AND thread_id IS NULL AND deleted_at IS NULL AND seq > ?2
+                     ORDER BY seq ASC LIMIT ?3",
+                )?;
+                let iter = stmt.query_map(params![channel_id, after, fetch_limit], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+                })?;
+                for row in iter {
+                    rows_raw.push(row?);
+                }
+            }
+            (Some(tid), _, Some(after)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at, pinned_at
+                     FROM messages
+                     WHERE channel_id = ?1 AND thread_id = ?2 AND deleted_at IS NULL AND seq > ?3
+                     ORDER BY seq ASC LIMIT ?4",
+                )?;
+                let iter = stmt.query_map(params![channel_id, tid, after, fetch_limit], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+                })?;
+                for row in iter {
+                    rows_raw.push(row?);
+                }
+            }
+            (None, None, None) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at, pinned_at
                      FROM messages
@@ -1237,7 +1304,7 @@ impl Store {
                     rows_raw.push(row?);
                 }
             }
-            (None, Some(before)) => {
+            (None, Some(before), None) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at, pinned_at
                      FROM messages
@@ -1251,7 +1318,7 @@ impl Store {
                     rows_raw.push(row?);
                 }
             }
-            (Some(tid), None) => {
+            (Some(tid), None, None) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at, pinned_at
                      FROM messages
@@ -1265,7 +1332,7 @@ impl Store {
                     rows_raw.push(row?);
                 }
             }
-            (Some(tid), Some(before)) => {
+            (Some(tid), Some(before), None) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, channel_id, thread_id, reply_to_id, seq, author_id, body, created_at, edited_at, pinned_at
                      FROM messages
@@ -1285,7 +1352,9 @@ impl Store {
         if has_more {
             rows_raw.pop();
         }
-        rows_raw.reverse();
+        if !forward {
+            rows_raw.reverse();
+        }
 
         let mut messages = Vec::with_capacity(rows_raw.len());
         for (id, ch_id, th_id, reply_to, seq, author_id, body, created_at, edited_at, pinned_at) in rows_raw {
@@ -1582,9 +1651,22 @@ impl Store {
         member_id: &str,
         raw_emoji: &str,
     ) -> Result<(String, Option<String>, Vec<ReactionGroup>), StoreError> {
-        let emoji = normalize_reaction(raw_emoji)
+        let mut emoji = normalize_reaction(raw_emoji)
             .map_err(|msg| StoreError::BadRequest("invalid_emoji", msg.into()))?;
         let conn = self.conn.lock().unwrap();
+        // Canonicalize :name: custom emoji reactions to <:name:id> when the emoji exists.
+        if let Some(short) = emoji.strip_prefix(':').and_then(|s| s.strip_suffix(':')) {
+            if let Ok(Some(eid)) = conn
+                .query_row(
+                    "SELECT id FROM custom_emojis WHERE name = ?1",
+                    params![short],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            {
+                emoji = format!("<:{short}:{eid}>");
+            }
+        }
         let row: Option<(String, Option<String>, Option<i64>)> = conn
             .query_row(
                 "SELECT channel_id, thread_id, deleted_at FROM messages WHERE id = ?1",
@@ -2127,6 +2209,12 @@ impl Store {
             let _ = conn.execute(
                 "UPDATE OR IGNORE reactions SET emoji = ?1 WHERE emoji = ?2",
                 params![new_tag, old_tag],
+            );
+            let old_tok = format!("<:{old_name}:{emoji_id}>");
+            let new_tok = format!("<:{name}:{emoji_id}>");
+            let _ = conn.execute(
+                "UPDATE OR IGNORE reactions SET emoji = ?1 WHERE emoji = ?2",
+                params![new_tok, old_tok],
             );
         }
         Ok(CustomEmoji {
