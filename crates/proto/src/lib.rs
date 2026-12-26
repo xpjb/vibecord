@@ -229,6 +229,34 @@ pub struct VoiceParticipant {
     pub streaming: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteKind {
+    #[default]
+    Join,
+    Recovery,
+    Pair,
+}
+
+impl InviteKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Join => "join",
+            Self::Recovery => "recovery",
+            Self::Pair => "pair",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "join" => Some(Self::Join),
+            "recovery" => Some(Self::Recovery),
+            "pair" => Some(Self::Pair),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InspectInviteRequest {
     pub code: String,
@@ -238,14 +266,38 @@ pub struct InspectInviteRequest {
 pub struct InspectInviteResponse {
     pub server_name: String,
     pub is_pair: bool,
+    #[serde(default)]
+    pub kind: InviteKind,
     pub member_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses_remaining: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RedeemInviteRequest {
     pub code: String,
     pub handle: Option<String>,
+    #[serde(default)]
+    pub passphrase: Option<String>,
     pub device_label: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub handle: String,
+    pub passphrase: String,
+    pub device_label: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SetPassphraseRequest {
+    #[serde(default)]
+    pub current_passphrase: Option<String>,
+    pub new_passphrase: String,
+    #[serde(default)]
+    pub revoke_other_devices: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -295,6 +347,8 @@ pub struct ServerInfo {
     pub protocol_version: u32,
     pub server_name: String,
     pub public_url: String,
+    #[serde(default)]
+    pub auth_modes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -336,8 +390,12 @@ pub struct AdminStatus {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AdminCreateInviteRequest {
     pub kind: MemberKind,
+    #[serde(default)]
+    pub invite_kind: Option<InviteKind>,
     pub label: String,
     pub target_member_id: Option<String>,
+    #[serde(default)]
+    pub max_uses: Option<u32>,
     pub ttl_hours: Option<u64>,
 }
 
@@ -346,17 +404,27 @@ pub struct AdminCreateInviteResponse {
     pub id: String,
     pub code: String,
     pub invite_url: String,
-    pub expires_at: i64,
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub max_uses: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AdminInviteSummary {
     pub id: String,
     pub kind: MemberKind,
+    #[serde(default)]
+    pub invite_kind: InviteKind,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     pub target_member_id: Option<String>,
     pub created_at: i64,
-    pub expires_at: i64,
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub max_uses: Option<u32>,
+    #[serde(default)]
+    pub use_count: u32,
     pub redeemed_at: Option<i64>,
     pub revoked_at: Option<i64>,
 }
@@ -375,6 +443,8 @@ pub struct AdminDeviceSummary {
 pub struct AdminMemberSummary {
     pub member: Member,
     pub online: bool,
+    #[serde(default)]
+    pub has_passphrase: bool,
     pub revoked_at: Option<i64>,
     pub devices: Vec<AdminDeviceSummary>,
 }
@@ -526,6 +596,8 @@ pub enum ServerFrame {
         custom_emojis: Vec<CustomEmoji>,
         #[serde(default)]
         read_states: HashMap<String, i64>,
+        #[serde(default)]
+        has_passphrase: bool,
     },
     ReadStateUpdated {
         channel_id: String,

@@ -41,9 +41,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 use vibecord_proto::{
-    Attachment, Channel, ChannelKind, ClientFrame, CustomEmoji, IceServer, Member, MemberKind,
-    Message, PairDeviceResponse, RtcSignalPayload, ServerFrame, Thread, VoiceParticipant,
-    normalize_emoji_name, normalize_handle, parse_custom_emoji_token,
+    Attachment, Channel, ChannelKind, ClientFrame, CustomEmoji, IceServer, InviteKind, Member,
+    MemberKind, Message, PairDeviceResponse, RtcSignalPayload, ServerFrame, Thread,
+    VoiceParticipant, normalize_emoji_name, normalize_handle, parse_custom_emoji_token,
 };
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -222,9 +222,15 @@ struct TouchDrag {
 
 enum JoinStep {
     EnterInvite {
+        mode: u8,
+        focused_field: usize,
         input: Editor,
+        server_url: Editor,
+        handle: Editor,
+        passphrase: Editor,
         web_origin: Option<String>,
         error: Option<String>,
+        busy: bool,
     },
     Checking {
         server_url: String,
@@ -237,7 +243,18 @@ enum JoinStep {
         server_url: String,
         server_name: String,
         code: String,
+        focused_field: usize,
         handle: Editor,
+        passphrase: Editor,
+        error: Option<String>,
+        busy: bool,
+    },
+    ResetPassphrase {
+        server_url: String,
+        server_name: String,
+        code: String,
+        member_handle: String,
+        passphrase: Editor,
         error: Option<String>,
         busy: bool,
     },
@@ -247,8 +264,37 @@ enum JoinStep {
     },
 }
 
+impl JoinStep {
+    fn enter_invite(web_origin: Option<String>, error: Option<String>) -> Self {
+        let default_url = web_origin
+            .clone()
+            .unwrap_or_else(|| "https://pburke.dev/vibecord".into());
+        Self::EnterInvite {
+            mode: 0,
+            focused_field: 0,
+            input: Editor::single(""),
+            server_url: Editor::single(default_url),
+            handle: Editor::single(""),
+            passphrase: Editor::single(""),
+            web_origin,
+            error,
+            busy: false,
+        }
+    }
+}
+
 enum Modal {
     ConnectInvite(JoinStep),
+    SetPassphrase {
+        has_existing: bool,
+        prompted: bool,
+        focused_field: usize,
+        current: Editor,
+        next: Editor,
+        revoke_others: bool,
+        error: Option<String>,
+        busy: bool,
+    },
     Settings {
         tab: u8,
         focused_field: usize,
@@ -334,6 +380,8 @@ pub struct VibecordApp {
     status_line: String,
     self_member: Option<Member>,
     self_device_id: Option<String>,
+    self_has_passphrase: bool,
+    passphrase_prompt_dismissed: bool,
     ice_servers: Vec<IceServer>,
     channels: Vec<Channel>,
     custom_emojis: Vec<CustomEmoji>,
@@ -473,6 +521,8 @@ impl VibecordApp {
             status_line: "Disconnected".into(),
             self_member: None,
             self_device_id: None,
+            self_has_passphrase: false,
+            passphrase_prompt_dismissed: false,
             ice_servers: Vec::new(),
             channels: Vec::new(),
             custom_emojis: Vec::new(),
@@ -669,11 +719,9 @@ impl VibecordApp {
         } else if app.store.active_profile().is_some() {
             app.connect_active();
         } else {
-            app.modal = Some(Modal::ConnectInvite(JoinStep::EnterInvite {
-                input: Editor::single(""),
-                web_origin,
-                error: None,
-            }));
+            app.modal = Some(Modal::ConnectInvite(JoinStep::enter_invite(
+                web_origin, None,
+            )));
             app.focus = Focus::ModalField;
         }
 
@@ -938,6 +986,10 @@ impl VibecordApp {
         self.renderer.set_custom_emojis(HashMap::new(), HashMap::new());
         self.read_states.clear();
         self.speaking_devices.clear();
+        self.self_member = None;
+        self.self_device_id = None;
+        self.self_has_passphrase = false;
+        self.passphrase_prompt_dismissed = false;
         self.members.clear();
         self.online_members.clear();
         self.voice_participants.clear();
@@ -1915,28 +1967,55 @@ impl VibecordApp {
                     code,
                     info,
                 } => {
-                    if info.is_pair {
-                        self.modal = Some(Modal::ConnectInvite(JoinStep::Pairing {
-                            server_name: info.server_name,
-                            member_handle: info.member_handle,
-                        }));
-                        self.focus = Focus::None;
-                        self.net.send(NetCommand::RedeemInvite {
-                            server_url,
-                            code,
-                            handle: None,
-                            device_label: client_device_label().into(),
-                        });
+                    let kind = if info.kind != InviteKind::Join {
+                        info.kind
+                    } else if info.is_pair {
+                        InviteKind::Pair
                     } else {
-                        self.modal = Some(Modal::ConnectInvite(JoinStep::ChooseHandle {
-                            server_url,
-                            server_name: info.server_name,
-                            code,
-                            handle: Editor::single(""),
-                            error: None,
-                            busy: false,
-                        }));
-                        self.focus = Focus::ModalField;
+                        InviteKind::Join
+                    };
+                    match kind {
+                        InviteKind::Pair => {
+                            self.modal = Some(Modal::ConnectInvite(JoinStep::Pairing {
+                                server_name: info.server_name,
+                                member_handle: info.member_handle,
+                            }));
+                            self.focus = Focus::None;
+                            self.net.send(NetCommand::RedeemInvite {
+                                server_url,
+                                code,
+                                handle: None,
+                                passphrase: None,
+                                device_label: client_device_label().into(),
+                            });
+                        }
+                        InviteKind::Recovery => {
+                            self.modal = Some(Modal::ConnectInvite(JoinStep::ResetPassphrase {
+                                server_url,
+                                server_name: info.server_name,
+                                code,
+                                member_handle: info
+                                    .member_handle
+                                    .unwrap_or_else(|| "member".into()),
+                                passphrase: Editor::single(""),
+                                error: None,
+                                busy: false,
+                            }));
+                            self.focus = Focus::ModalField;
+                        }
+                        InviteKind::Join => {
+                            self.modal = Some(Modal::ConnectInvite(JoinStep::ChooseHandle {
+                                server_url,
+                                server_name: info.server_name,
+                                code,
+                                focused_field: 0,
+                                handle: Editor::single(""),
+                                passphrase: Editor::single(""),
+                                error: None,
+                                busy: false,
+                            }));
+                            self.focus = Focus::ModalField;
+                        }
                     }
                 }
                 NetEvent::InviteInspectFailed { message, .. } => {
@@ -1953,6 +2032,10 @@ impl VibecordApp {
                     clear_web_invite_hash();
                     let name = match &self.modal {
                         Some(Modal::ConnectInvite(JoinStep::ChooseHandle { server_name, .. }))
+                        | Some(Modal::ConnectInvite(JoinStep::ResetPassphrase {
+                            server_name,
+                            ..
+                        }))
                         | Some(Modal::ConnectInvite(JoinStep::Pairing { server_name, .. }))
                             if !server_name.trim().is_empty() =>
                         {
@@ -2209,9 +2292,9 @@ impl VibecordApp {
                     };
                     if let Some(step) = return_connect {
                         self.focus = match &*step {
-                            JoinStep::EnterInvite { .. } | JoinStep::ChooseHandle { .. } => {
-                                Focus::ModalField
-                            }
+                            JoinStep::EnterInvite { .. }
+                            | JoinStep::ChooseHandle { .. }
+                            | JoinStep::ResetPassphrase { .. } => Focus::ModalField,
                             _ => Focus::None,
                         };
                         self.modal = Some(Modal::ConnectInvite(*step));
@@ -2220,15 +2303,34 @@ impl VibecordApp {
                     }
                     self.set_toast("Feedback sent — thanks!".into());
                 }
+                NetEvent::PassphraseUpdated => {
+                    self.self_has_passphrase = true;
+                    if matches!(self.modal, Some(Modal::SetPassphrase { .. })) {
+                        self.modal = None;
+                        self.focus = if self.active_stream_key().is_some() {
+                            Focus::Composer
+                        } else {
+                            Focus::None
+                        };
+                    }
+                    self.set_toast("Passphrase saved — you can now sign in on other devices".into());
+                }
+                NetEvent::PassphraseFailed(msg) => {
+                    if let Some(Modal::SetPassphrase { error, busy, .. }) = &mut self.modal {
+                        *error = Some(msg);
+                        *busy = false;
+                    } else {
+                        self.set_toast(msg);
+                    }
+                }
                 NetEvent::Error(msg) => {
                     if let Some(Modal::ConnectInvite(step)) = &mut self.modal {
                         match step {
-                            JoinStep::ChooseHandle { error, busy, .. } => {
+                            JoinStep::ChooseHandle { error, busy, .. }
+                            | JoinStep::ResetPassphrase { error, busy, .. }
+                            | JoinStep::EnterInvite { error, busy, .. } => {
                                 *error = Some(msg);
                                 *busy = false;
-                            }
-                            JoinStep::EnterInvite { error, .. } => {
-                                *error = Some(msg);
                             }
                             JoinStep::Checking { .. } | JoinStep::Pairing { .. } => {
                                 *step = JoinStep::Rejected {
@@ -2245,6 +2347,9 @@ impl VibecordApp {
                         *busy = false;
                     } else if let Some(Modal::ConfirmUpload { error, busy, .. }) = &mut self.modal {
                         self.pending_confirm_send = None;
+                        *error = Some(msg);
+                        *busy = false;
+                    } else if let Some(Modal::SetPassphrase { error, busy, .. }) = &mut self.modal {
                         *error = Some(msg);
                         *busy = false;
                     } else if let Some(Modal::Settings { pair_status, .. }) = &mut self.modal {
@@ -2280,8 +2385,10 @@ impl VibecordApp {
                 pinned_thread_ids,
                 custom_emojis,
                 read_states,
+                has_passphrase,
             } => {
                 self.connected = true;
+                self.self_has_passphrase = has_passphrase;
                 if self.pending_web_invite.take().is_some() {
                     clear_web_invite_hash();
                 }
@@ -2297,7 +2404,25 @@ impl VibecordApp {
                 self.connected = true;
                 self.conn_state = ConnState::Live;
                 self.status_line = format!("Connected as {}", member.handle);
+                let is_user = member.kind == MemberKind::User;
                 self.self_member = Some(member);
+                if is_user
+                    && !has_passphrase
+                    && !self.passphrase_prompt_dismissed
+                    && self.modal.is_none()
+                {
+                    self.modal = Some(Modal::SetPassphrase {
+                        has_existing: false,
+                        prompted: true,
+                        focused_field: 0,
+                        current: Editor::single(""),
+                        next: Editor::single(""),
+                        revoke_others: false,
+                        error: None,
+                        busy: false,
+                    });
+                    self.focus = Focus::ModalField;
+                }
                 self.self_device_id = Some(device_id.clone());
                 self.ice_servers = ice_servers.clone();
                 self.voice_participants = voice_participants;
@@ -2922,11 +3047,10 @@ impl VibecordApp {
                     } else if self.store.active_profile().is_some() {
                         self.connect_active();
                     } else {
-                        self.modal = Some(Modal::ConnectInvite(JoinStep::EnterInvite {
-                            input: Editor::single(""),
-                            web_origin: initial_web_origin(),
-                            error: Some(message),
-                        }));
+                        self.modal = Some(Modal::ConnectInvite(JoinStep::enter_invite(
+                            initial_web_origin(),
+                            Some(message),
+                        )));
                         self.focus = Focus::ModalField;
                     }
                 } else if (code == "invalid_handle" || code == "handle_taken")
@@ -3166,7 +3290,20 @@ impl VibecordApp {
             Redeem {
                 server_url: String,
                 code: String,
+                handle: Option<String>,
+                passphrase: Option<String>,
+            },
+            Login {
+                server_url: String,
                 handle: String,
+                passphrase: String,
+            },
+            SetPassphrase {
+                server_url: String,
+                token: String,
+                current_passphrase: Option<String>,
+                new_passphrase: String,
+                revoke_other_devices: bool,
             },
             UpdateHandle(String),
             SubmitFeedback {
@@ -3204,27 +3341,65 @@ impl VibecordApp {
             match modal {
                 Modal::ConnectInvite(step) => match step {
                     JoinStep::EnterInvite {
+                        mode,
                         input,
-                        web_origin,
-                        error,
-                    } => match parse_invite_input(&input.text, web_origin.as_deref()) {
-                        Ok((server_url, code)) => {
-                            *error = None;
-                            action = Action::Inspect { server_url, code };
-                        }
-                        Err(msg) => {
-                            *error = Some(msg.into());
-                        }
-                    },
-                    JoinStep::ChooseHandle {
                         server_url,
-                        code,
                         handle,
+                        passphrase,
+                        web_origin,
                         error,
                         busy,
                         ..
                     } => {
                         if *busy {
+                            return;
+                        }
+                        if *mode == 0 {
+                            match parse_invite_input(&input.text, web_origin.as_deref()) {
+                                Ok((server_url, code)) => {
+                                    *error = None;
+                                    action = Action::Inspect { server_url, code };
+                                }
+                                Err(msg) => {
+                                    *error = Some(msg.into());
+                                }
+                            }
+                        } else {
+                            let url = server_url.text.trim().trim_end_matches('/').to_owned();
+                            let h = handle.text.trim().trim_start_matches('@').to_owned();
+                            let p = passphrase.text.trim().to_owned();
+                            if url.is_empty() || !url.contains("://") {
+                                *error = Some("Enter a full server URL (https://...)".into());
+                            } else if h.is_empty() {
+                                *error = Some("Enter your handle".into());
+                            } else if p.is_empty() {
+                                *error = Some("Enter your passphrase".into());
+                            } else {
+                                *error = None;
+                                *busy = true;
+                                action = Action::Login {
+                                    server_url: url,
+                                    handle: h,
+                                    passphrase: p,
+                                };
+                            }
+                        }
+                    }
+                    JoinStep::ChooseHandle {
+                        server_url,
+                        code,
+                        handle,
+                        passphrase,
+                        error,
+                        busy,
+                        ..
+                    } => {
+                        if *busy {
+                            return;
+                        }
+                        let pass = passphrase.text.trim().to_owned();
+                        if !pass.is_empty() && pass.chars().count() < 8 {
+                            *error = Some("Passphrase must be at least 8 characters (or leave blank)".into());
                             return;
                         }
                         match normalize_handle(&handle.text) {
@@ -3234,7 +3409,8 @@ impl VibecordApp {
                                 action = Action::Redeem {
                                     server_url: server_url.clone(),
                                     code: code.clone(),
-                                    handle: normalized,
+                                    handle: Some(normalized),
+                                    passphrase: (!pass.is_empty()).then_some(pass),
                                 };
                             }
                             Err(msg) => {
@@ -3242,17 +3418,74 @@ impl VibecordApp {
                             }
                         }
                     }
+                    JoinStep::ResetPassphrase {
+                        server_url,
+                        code,
+                        passphrase,
+                        error,
+                        busy,
+                        ..
+                    } => {
+                        if *busy {
+                            return;
+                        }
+                        let pass = passphrase.text.trim().to_owned();
+                        if pass.chars().count() < 8 {
+                            *error = Some("New passphrase must be at least 8 characters".into());
+                            return;
+                        }
+                        *error = None;
+                        *busy = true;
+                        action = Action::Redeem {
+                            server_url: server_url.clone(),
+                            code: code.clone(),
+                            handle: None,
+                            passphrase: Some(pass),
+                        };
+                    }
                     JoinStep::Rejected { web_origin, .. } => {
                         let origin = web_origin.clone();
-                        *step = JoinStep::EnterInvite {
-                            input: Editor::single(""),
-                            web_origin: origin,
-                            error: None,
-                        };
+                        *step = JoinStep::enter_invite(origin, None);
                         self.focus = Focus::ModalField;
                     }
                     JoinStep::Checking { .. } | JoinStep::Pairing { .. } => {}
                 },
+                Modal::SetPassphrase {
+                    has_existing,
+                    current,
+                    next,
+                    revoke_others,
+                    error,
+                    busy,
+                    ..
+                } => {
+                    if *busy {
+                        return;
+                    }
+                    let new_pass = next.text.trim().to_owned();
+                    let cur_pass = current.text.trim().to_owned();
+                    if *has_existing && cur_pass.is_empty() {
+                        *error = Some("Enter your current passphrase".into());
+                        return;
+                    }
+                    if new_pass.chars().count() < 8 {
+                        *error = Some("Passphrase must be at least 8 characters".into());
+                        return;
+                    }
+                    let Some(profile) = active_profile else {
+                        *error = Some("Not connected to a server".into());
+                        return;
+                    };
+                    *error = None;
+                    *busy = true;
+                    action = Action::SetPassphrase {
+                        server_url: profile.url,
+                        token: profile.access_token,
+                        current_passphrase: (*has_existing).then_some(cur_pass),
+                        new_passphrase: new_pass,
+                        revoke_other_devices: *revoke_others,
+                    };
+                }
                 Modal::Settings {
                     tab,
                     handle,
@@ -3313,7 +3546,8 @@ impl VibecordApp {
                     }
                     let return_url = return_to_connect.as_deref().and_then(|s| match s {
                         JoinStep::Checking { server_url }
-                        | JoinStep::ChooseHandle { server_url, .. } => Some(server_url.clone()),
+                        | JoinStep::ChooseHandle { server_url, .. }
+                        | JoinStep::ResetPassphrase { server_url, .. } => Some(server_url.clone()),
                         JoinStep::EnterInvite { web_origin, .. }
                         | JoinStep::Rejected { web_origin, .. } => web_origin.clone(),
                         JoinStep::Pairing { .. } => None,
@@ -3451,12 +3685,41 @@ impl VibecordApp {
                 server_url,
                 code,
                 handle,
+                passphrase,
             } => {
                 self.net.send(NetCommand::RedeemInvite {
                     server_url,
                     code,
-                    handle: Some(handle),
+                    handle,
+                    passphrase,
                     device_label: client_device_label().into(),
+                });
+            }
+            Action::Login {
+                server_url,
+                handle,
+                passphrase,
+            } => {
+                self.net.send(NetCommand::Login {
+                    server_url,
+                    handle,
+                    passphrase,
+                    device_label: client_device_label().into(),
+                });
+            }
+            Action::SetPassphrase {
+                server_url,
+                token,
+                current_passphrase,
+                new_passphrase,
+                revoke_other_devices,
+            } => {
+                self.net.send(NetCommand::SetPassphrase {
+                    server_url,
+                    token,
+                    current_passphrase,
+                    new_passphrase,
+                    revoke_other_devices,
                 });
             }
             Action::UpdateHandle(next) => {
@@ -3557,11 +3820,10 @@ impl VibecordApp {
                 }
             }
             Hit::AddServer => {
-                self.modal = Some(Modal::ConnectInvite(JoinStep::EnterInvite {
-                    input: Editor::single(""),
-                    web_origin: initial_web_origin(),
-                    error: None,
-                }));
+                self.modal = Some(Modal::ConnectInvite(JoinStep::enter_invite(
+                    initial_web_origin(),
+                    None,
+                )));
                 self.focus = Focus::ModalField;
             }
             Hit::SidebarToggle => {
@@ -3722,11 +3984,10 @@ impl VibecordApp {
                             .unwrap_or_else(|| "http://127.0.0.1:8080".into());
                         self.start_invite_check(server_url, code);
                     } else {
-                        self.modal = Some(Modal::ConnectInvite(JoinStep::EnterInvite {
-                            input: Editor::single(""),
-                            web_origin: initial_web_origin(),
-                            error: None,
-                        }));
+                        self.modal = Some(Modal::ConnectInvite(JoinStep::enter_invite(
+                            initial_web_origin(),
+                            None,
+                        )));
                         self.focus = Focus::ModalField;
                     }
                 } else {
@@ -4387,13 +4648,49 @@ impl VibecordApp {
                 }
             }
             Hit::ModalCard => {}
+            Hit::OpenPassphraseModal => {
+                self.modal = Some(Modal::SetPassphrase {
+                    has_existing: self.self_has_passphrase,
+                    prompted: false,
+                    focused_field: 0,
+                    current: Editor::single(""),
+                    next: Editor::single(""),
+                    revoke_others: false,
+                    error: None,
+                    busy: false,
+                });
+                self.focus = Focus::ModalField;
+            }
+            Hit::ToggleRevokeOtherDevices => {
+                if let Some(Modal::SetPassphrase { revoke_others, .. }) = &mut self.modal {
+                    *revoke_others = !*revoke_others;
+                }
+            }
+            Hit::ConnectMode(next_mode) => {
+                if let Some(Modal::ConnectInvite(JoinStep::EnterInvite {
+                    mode,
+                    focused_field,
+                    error,
+                    ..
+                })) = &mut self.modal
+                {
+                    *mode = next_mode;
+                    *focused_field = if next_mode == 0 {
+                        0
+                    } else if initial_web_origin().is_some() {
+                        2
+                    } else {
+                        1
+                    };
+                    *error = None;
+                    self.focus = Focus::ModalField;
+                }
+            }
             Hit::ModalBackdrop | Hit::ModalCancel => {
                 self.dismiss_modal();
             }
             Hit::ModalField(idx) => {
-                if let Some(Modal::Settings { focused_field, .. }) = &mut self.modal {
-                    *focused_field = idx;
-                }
+                set_modal_focused_field(&mut self.modal, idx);
                 self.focus = Focus::ModalField;
             }
             Hit::ModalSubmit => self.submit_modal(),
@@ -4461,9 +4758,9 @@ impl VibecordApp {
                 }) = self.modal.take()
                 {
                     self.focus = match &*step {
-                        JoinStep::EnterInvite { .. } | JoinStep::ChooseHandle { .. } => {
-                            Focus::ModalField
-                        }
+                        JoinStep::EnterInvite { .. }
+                        | JoinStep::ChooseHandle { .. }
+                        | JoinStep::ResetPassphrase { .. } => Focus::ModalField,
                         _ => Focus::None,
                     };
                     self.modal = Some(Modal::ConnectInvite(*step));
@@ -4471,6 +4768,9 @@ impl VibecordApp {
                 true
             }
             Some(_) => {
+                if matches!(self.modal, Some(Modal::SetPassphrase { prompted: true, .. })) {
+                    self.passphrase_prompt_dismissed = true;
+                }
                 if matches!(self.modal, Some(Modal::ConfirmUpload { .. })) {
                     self.pending_confirm_send = None;
                     self.renderer.remove_image("__drop_preview__");
@@ -4553,9 +4853,17 @@ impl VibecordApp {
                 return None;
             }
             return match modal {
-                Modal::ConnectInvite(JoinStep::EnterInvite { .. }) => Some((10, false)),
-                Modal::ConnectInvite(JoinStep::ChooseHandle { .. }) => Some((11, false)),
+                Modal::ConnectInvite(JoinStep::EnterInvite { focused_field, .. }) => {
+                    Some((10 + (*focused_field as u8).min(3), false))
+                }
+                Modal::ConnectInvite(JoinStep::ChooseHandle { focused_field, .. }) => {
+                    Some((14 + (*focused_field as u8).min(1), false))
+                }
+                Modal::ConnectInvite(JoinStep::ResetPassphrase { .. }) => Some((16, false)),
                 Modal::ConnectInvite(_) => None,
+                Modal::SetPassphrase { focused_field, .. } => {
+                    Some((17 + (*focused_field as u8).min(1), false))
+                }
                 Modal::Feedback { .. } => Some((20, true)),
                 Modal::ConfirmUpload { .. } => Some((21, true)),
                 Modal::ConfirmDelete { .. } => None,
@@ -5641,9 +5949,7 @@ impl ChadApp for VibecordApp {
                             Hit::ForumPostField(0) => Focus::ForumTitle,
                             Hit::ForumPostField(_) => Focus::ForumBody,
                             Hit::ModalField(idx) => {
-                                if let Some(Modal::Settings { focused_field, .. }) = &mut self.modal {
-                                    *focused_field = *idx;
-                                }
+                                set_modal_focused_field(&mut self.modal, *idx);
                                 Focus::ModalField
                             }
                             _ => Focus::None,
@@ -6273,10 +6579,7 @@ impl ChadApp for VibecordApp {
                         Focus::Composer => Some(Hit::Composer),
                         Focus::ForumTitle => Some(Hit::ForumPostField(0)),
                         Focus::ForumBody => Some(Hit::ForumPostField(1)),
-                        Focus::ModalField => Some(Hit::ModalField(match &self.modal {
-                            Some(Modal::Settings { focused_field, .. }) => *focused_field,
-                            _ => 0,
-                        })),
+                        Focus::ModalField => Some(Hit::ModalField(modal_focused_field(&self.modal))),
                         Focus::None => None,
                     }
                     && let Some(ed) = editor_for_hit_in(
@@ -6769,9 +7072,7 @@ impl ChadApp for VibecordApp {
                             Focus::ForumBody
                         }
                         Hit::ModalField(idx) => {
-                            if let Some(Modal::Settings { focused_field, .. }) = &mut self.modal {
-                                *focused_field = *idx;
-                            }
+                            set_modal_focused_field(&mut self.modal, *idx);
                             Focus::ModalField
                         }
                         _ => Focus::None,
@@ -7124,32 +7425,73 @@ impl ChadApp for VibecordApp {
                 }
 
                 if event.logical_key == Key::Named(NamedKey::Tab) {
-                    if let Some(Modal::Settings {
-                        tab: 1,
-                        focused_field,
-                        ..
-                    }) = &mut self.modal
-                    {
-                        *focused_field = if shift {
-                            match *focused_field {
-                                1 => 5,
-                                2 => 1,
-                                3 => 2,
-                                4 => 3,
-                                _ => 4,
+                    if let Some(modal) = &mut self.modal {
+                        let cycled = match modal {
+                            Modal::Settings {
+                                tab: 1,
+                                focused_field,
+                                ..
+                            } => {
+                                *focused_field = if shift {
+                                    match *focused_field {
+                                        1 => 5,
+                                        2 => 1,
+                                        3 => 2,
+                                        4 => 3,
+                                        _ => 4,
+                                    }
+                                } else {
+                                    match *focused_field {
+                                        1 => 2,
+                                        2 => 3,
+                                        3 => 4,
+                                        4 => 5,
+                                        _ => 1,
+                                    }
+                                };
+                                true
                             }
-                        } else {
-                            match *focused_field {
-                                1 => 2,
-                                2 => 3,
-                                3 => 4,
-                                4 => 5,
-                                _ => 1,
+                            Modal::ConnectInvite(JoinStep::EnterInvite {
+                                mode: 1,
+                                focused_field,
+                                ..
+                            }) => {
+                                *focused_field = if shift {
+                                    match *focused_field {
+                                        1 => 3,
+                                        2 => 1,
+                                        _ => 2,
+                                    }
+                                } else {
+                                    match *focused_field {
+                                        1 => 2,
+                                        2 => 3,
+                                        _ => 1,
+                                    }
+                                };
+                                true
                             }
+                            Modal::ConnectInvite(JoinStep::ChooseHandle {
+                                focused_field, ..
+                            }) => {
+                                *focused_field = if *focused_field == 0 { 1 } else { 0 };
+                                true
+                            }
+                            Modal::SetPassphrase {
+                                has_existing: true,
+                                focused_field,
+                                ..
+                            } => {
+                                *focused_field = if *focused_field == 0 { 1 } else { 0 };
+                                true
+                            }
+                            _ => false,
                         };
-                        self.focus = Focus::ModalField;
-                        ctx.request_redraw();
-                        return;
+                        if cycled {
+                            self.focus = Focus::ModalField;
+                            ctx.request_redraw();
+                            return;
+                        }
                     }
                     if self.modal.is_none() && self.forum_compose_open {
                         self.focus = if self.focus == Focus::ForumTitle {
@@ -10614,8 +10956,21 @@ impl ChadApp for VibecordApp {
                     120.0 * s
                 }
                 Modal::ConnectInvite(JoinStep::Rejected { .. }) => 184.0 * s,
-                Modal::ConnectInvite(JoinStep::ChooseHandle { .. } | JoinStep::EnterInvite { .. }) => {
-                    216.0 * s
+                Modal::ConnectInvite(JoinStep::EnterInvite { mode, .. }) => {
+                    if *mode == 0 {
+                        252.0 * s
+                    } else {
+                        364.0 * s
+                    }
+                }
+                Modal::ConnectInvite(JoinStep::ChooseHandle { .. }) => 306.0 * s,
+                Modal::ConnectInvite(JoinStep::ResetPassphrase { .. }) => 242.0 * s,
+                Modal::SetPassphrase { has_existing, .. } => {
+                    if *has_existing {
+                        330.0 * s
+                    } else {
+                        252.0 * s
+                    }
                 }
                 Modal::Settings { tab, pair_info, .. } => {
                     let h = if *tab == 1 {
@@ -10720,7 +11075,9 @@ impl ChadApp for VibecordApp {
                     }
                     JoinStep::ChooseHandle {
                         server_name,
+                        focused_field,
                         handle,
+                        passphrase,
                         error,
                         busy,
                         ..
@@ -10741,29 +11098,52 @@ impl ChadApp for VibecordApp {
                         );
                         self.renderer.label(
                             &mut layer,
-                            "Choose a handle",
-                            Vec2::new(card.x + pad, card.y + 54.0 * s),
-                            12.5 * s,
+                            "Handle",
+                            Vec2::new(card.x + pad, card.y + 52.0 * s),
+                            12.0 * s,
                             color(0x9fb0c7),
                             false,
                             card,
                         );
-                        let field_rect = Rect::new(card.x + pad, card.y + 76.0 * s, fw, 38.0 * s);
+                        let h_rect = Rect::new(card.x + pad, card.y + 72.0 * s, fw, 36.0 * s);
                         handle.draw(
                             &mut self.renderer,
                             &mut layer,
-                            field_rect,
-                            14.0 * s,
-                            app_focused && self.focus == Focus::ModalField,
+                            h_rect,
+                            13.5 * s,
+                            app_focused && self.focus == Focus::ModalField && *focused_field == 0,
                             "your_handle",
                             card,
                         );
-                        self.hit_rects.push((Hit::ModalField(0), field_rect));
+                        self.hit_rects.push((Hit::ModalField(0), h_rect));
+
+                        self.renderer.label(
+                            &mut layer,
+                            "Passphrase  (optional — needed to sign in on other devices)",
+                            Vec2::new(card.x + pad, card.y + 118.0 * s),
+                            12.0 * s,
+                            color(0x9fb0c7),
+                            false,
+                            card,
+                        );
+                        let p_rect = Rect::new(card.x + pad, card.y + 138.0 * s, fw, 36.0 * s);
+                        passphrase.draw(
+                            &mut self.renderer,
+                            &mut layer,
+                            p_rect,
+                            13.5 * s,
+                            app_focused && self.focus == Focus::ModalField && *focused_field == 1,
+                            "min 8 characters (or set later in Settings)",
+                            card,
+                        );
+                        self.hit_rects.push((Hit::ModalField(1), p_rect));
+
                         if let Some(err) = error.as_deref() {
-                            self.renderer.label(
+                            self.renderer.wrapped_text(
                                 &mut layer,
                                 err,
-                                Vec2::new(card.x + pad, card.y + 124.0 * s),
+                                Vec2::new(card.x + pad, card.y + 184.0 * s),
+                                fw,
                                 12.0 * s,
                                 color(0xeb7882),
                                 false,
@@ -10772,8 +11152,8 @@ impl ChadApp for VibecordApp {
                         } else {
                             self.renderer.label(
                                 &mut layer,
-                                "You can change this anytime in Settings.",
-                                Vec2::new(card.x + pad, card.y + 124.0 * s),
+                                "You can set or change your passphrase anytime in Settings.",
+                                Vec2::new(card.x + pad, card.y + 186.0 * s),
                                 11.5 * s,
                                 color(0x7c8ca3),
                                 false,
@@ -10818,73 +11198,295 @@ impl ChadApp for VibecordApp {
                             );
                         }
                     }
-                    JoinStep::EnterInvite {
-                        input,
-                        web_origin,
+                    JoinStep::ResetPassphrase {
+                        server_name,
+                        member_handle,
+                        passphrase,
                         error,
+                        busy,
+                        ..
                     } => {
+                        let title = if server_name.trim().is_empty() {
+                            format!("Recover @{member_handle}")
+                        } else {
+                            format!("Recover @{member_handle} on {server_name}")
+                        };
                         self.renderer.label(
                             &mut layer,
-                            "Join Vibecord",
+                            &title,
                             Vec2::new(card.x + pad, card.y + pad),
-                            17.0 * s,
+                            16.5 * s,
                             color(0xeff5fc),
                             true,
                             card,
                         );
-                        let label = if web_origin.is_some() {
-                            "Invite link or code"
-                        } else {
-                            "Invite link"
-                        };
-                        let placeholder = if web_origin.is_some() {
-                            "Paste invite link or code"
-                        } else {
-                            "https://server.example/#invite=..."
-                        };
                         self.renderer.label(
                             &mut layer,
-                            label,
+                            "Choose a new passphrase (signs out old devices)",
                             Vec2::new(card.x + pad, card.y + 54.0 * s),
-                            12.5 * s,
+                            12.0 * s,
                             color(0x9fb0c7),
                             false,
                             card,
                         );
-                        let field_rect = Rect::new(card.x + pad, card.y + 76.0 * s, fw, 38.0 * s);
-                        input.draw(
+                        let p_rect = Rect::new(card.x + pad, card.y + 76.0 * s, fw, 38.0 * s);
+                        passphrase.draw(
                             &mut self.renderer,
                             &mut layer,
-                            field_rect,
+                            p_rect,
                             14.0 * s,
                             app_focused && self.focus == Focus::ModalField,
-                            placeholder,
+                            "New passphrase (min 8 characters)",
                             card,
                         );
-                        self.hit_rects.push((Hit::ModalField(0), field_rect));
+                        self.hit_rects.push((Hit::ModalField(0), p_rect));
                         if let Some(err) = error.as_deref() {
-                            self.renderer.label(
+                            self.renderer.wrapped_text(
                                 &mut layer,
                                 err,
                                 Vec2::new(card.x + pad, card.y + 124.0 * s),
+                                fw,
                                 12.0 * s,
                                 color(0xeb7882),
                                 false,
                                 card,
                             );
                         }
+                        let submit_label = if *busy {
+                            "Saving..."
+                        } else {
+                            "Reset & Sign In"
+                        };
+                        let can_submit = !*busy && passphrase.text.trim().chars().count() >= 8;
                         self.paint_button_styled(
                             &mut layer,
                             Hit::ModalSubmit,
                             Rect::new(
-                                card.x + card.width - pad - 110.0 * s,
+                                card.x + card.width - pad - 144.0 * s,
                                 card.y + card.height - pad - 34.0 * s,
-                                110.0 * s,
+                                144.0 * s,
                                 34.0 * s,
                             ),
-                            "Continue",
+                            submit_label,
+                            13.0 * s,
+                            can_submit,
+                            true,
+                            card,
+                        );
+                        if has_profile {
+                            self.paint_button(
+                                &mut layer,
+                                Hit::ModalCancel,
+                                Rect::new(
+                                    card.x + pad,
+                                    card.y + card.height - pad - 34.0 * s,
+                                    88.0 * s,
+                                    34.0 * s,
+                                ),
+                                "Cancel",
+                                13.0 * s,
+                                false,
+                                card,
+                            );
+                        }
+                    }
+                    JoinStep::EnterInvite {
+                        mode,
+                        focused_field,
+                        input,
+                        server_url,
+                        handle,
+                        passphrase,
+                        web_origin,
+                        error,
+                        busy,
+                    } => {
+                        self.renderer.label(
+                            &mut layer,
+                            "Connect to Vibecord",
+                            Vec2::new(card.x + pad, card.y + pad),
+                            17.0 * s,
+                            color(0xeff5fc),
+                            true,
+                            card,
+                        );
+                        let tab_y = card.y + 46.0 * s;
+                        let tab_h = 28.0 * s;
+                        let tab_w = 112.0 * s;
+                        for (m_idx, m_label) in [(0u8, "Invite Link"), (1u8, "Sign In")] {
+                            let tr = Rect::new(
+                                card.x + pad + (m_idx as f32) * (tab_w + 8.0 * s),
+                                tab_y,
+                                tab_w,
+                                tab_h,
+                            );
+                            let active = *mode == m_idx;
+                            let hit = Hit::ConnectMode(m_idx);
+                            let hov = self.controls.is_hovered(&hit);
+                            layer.rounded(
+                                tr,
+                                [7.0 * s; 4],
+                                color(if active { 0x3b8ec2 } else if hov { 0x31435c } else { 0x243042 }),
+                                card,
+                            );
+                            layer.rounded(
+                                Rect::new(tr.x + 1.0, tr.y + 1.0, tr.width - 2.0, tr.height - 2.0),
+                                [6.0 * s; 4],
+                                color(if active { 0x1b4563 } else if hov { 0x202d40 } else { 0x161e2b }),
+                                card,
+                            );
+                            self.renderer.centered_label(
+                                &mut layer,
+                                m_label,
+                                tr,
+                                12.0 * s,
+                                color(if active { 0xe6f7ff } else { 0x9ab0c9 }),
+                                active,
+                                true,
+                                card,
+                            );
+                            self.hit_rects.push((hit, intersect(tr, card)));
+                        }
+                        let mut fy = tab_y + tab_h + 14.0 * s;
+                        if *mode == 0 {
+                            let label = if web_origin.is_some() {
+                                "Invite link or code"
+                            } else {
+                                "Invite link"
+                            };
+                            let placeholder = if web_origin.is_some() {
+                                "Paste invite link or code"
+                            } else {
+                                "https://server.example/invite/..."
+                            };
+                            self.renderer.label(
+                                &mut layer,
+                                label,
+                                Vec2::new(card.x + pad, fy),
+                                12.5 * s,
+                                color(0x9fb0c7),
+                                false,
+                                card,
+                            );
+                            fy += 20.0 * s;
+                            let field_rect = Rect::new(card.x + pad, fy, fw, 38.0 * s);
+                            input.draw(
+                                &mut self.renderer,
+                                &mut layer,
+                                field_rect,
+                                14.0 * s,
+                                app_focused && self.focus == Focus::ModalField,
+                                placeholder,
+                                card,
+                            );
+                            self.hit_rects.push((Hit::ModalField(0), field_rect));
+                            fy += 46.0 * s;
+                        } else {
+                            self.renderer.label(
+                                &mut layer,
+                                "SERVER URL",
+                                Vec2::new(card.x + pad, fy),
+                                10.5 * s,
+                                color(0x6d7d94),
+                                true,
+                                card,
+                            );
+                            fy += 16.0 * s;
+                            let r1 = Rect::new(card.x + pad, fy, fw, 34.0 * s);
+                            server_url.draw(
+                                &mut self.renderer,
+                                &mut layer,
+                                r1,
+                                13.0 * s,
+                                app_focused && self.focus == Focus::ModalField && *focused_field == 1,
+                                "https://pburke.dev/vibecord",
+                                card,
+                            );
+                            self.hit_rects.push((Hit::ModalField(1), r1));
+                            fy += 42.0 * s;
+
+                            self.renderer.label(
+                                &mut layer,
+                                "HANDLE",
+                                Vec2::new(card.x + pad, fy),
+                                10.5 * s,
+                                color(0x6d7d94),
+                                true,
+                                card,
+                            );
+                            fy += 16.0 * s;
+                            let r2 = Rect::new(card.x + pad, fy, fw, 34.0 * s);
+                            handle.draw(
+                                &mut self.renderer,
+                                &mut layer,
+                                r2,
+                                13.0 * s,
+                                app_focused && self.focus == Focus::ModalField && *focused_field == 2,
+                                "your_handle",
+                                card,
+                            );
+                            self.hit_rects.push((Hit::ModalField(2), r2));
+                            fy += 42.0 * s;
+
+                            self.renderer.label(
+                                &mut layer,
+                                "PASSPHRASE",
+                                Vec2::new(card.x + pad, fy),
+                                10.5 * s,
+                                color(0x6d7d94),
+                                true,
+                                card,
+                            );
+                            fy += 16.0 * s;
+                            let r3 = Rect::new(card.x + pad, fy, fw, 34.0 * s);
+                            passphrase.draw(
+                                &mut self.renderer,
+                                &mut layer,
+                                r3,
+                                13.0 * s,
+                                app_focused && self.focus == Focus::ModalField && *focused_field == 3,
+                                "Your passphrase",
+                                card,
+                            );
+                            self.hit_rects.push((Hit::ModalField(3), r3));
+                            fy += 42.0 * s;
+                        }
+                        if let Some(err) = error.as_deref() {
+                            self.renderer.wrapped_text(
+                                &mut layer,
+                                err,
+                                Vec2::new(card.x + pad, fy),
+                                fw,
+                                12.0 * s,
+                                color(0xeb7882),
+                                false,
+                                card,
+                            );
+                        }
+                        let (btn_label, can_go) = if *mode == 0 {
+                            ("Continue", !input.text.trim().is_empty())
+                        } else if *busy {
+                            ("Signing in...", false)
+                        } else {
+                            (
+                                "Sign In",
+                                !server_url.text.trim().is_empty()
+                                    && !handle.text.trim().is_empty()
+                                    && !passphrase.text.trim().is_empty(),
+                            )
+                        };
+                        self.paint_button_styled(
+                            &mut layer,
+                            Hit::ModalSubmit,
+                            Rect::new(
+                                card.x + card.width - pad - 116.0 * s,
+                                card.y + card.height - pad - 34.0 * s,
+                                116.0 * s,
+                                34.0 * s,
+                            ),
+                            btn_label,
                             13.5 * s,
-                            !input.text.trim().is_empty(),
+                            can_go,
                             true,
                             card,
                         );
@@ -10957,6 +11559,158 @@ impl ChadApp for VibecordApp {
                         }
                     }
                 },
+                Modal::SetPassphrase {
+                    has_existing,
+                    prompted,
+                    focused_field,
+                    current,
+                    next,
+                    revoke_others,
+                    error,
+                    busy,
+                } => {
+                    let title = if *has_existing {
+                        "Change Passphrase"
+                    } else {
+                        "Set a Passphrase"
+                    };
+                    self.renderer.label(
+                        &mut layer,
+                        title,
+                        Vec2::new(card.x + pad, card.y + pad),
+                        17.0 * s,
+                        color(0xeff5fc),
+                        true,
+                        card,
+                    );
+                    let subtitle = if *has_existing {
+                        "Use your passphrase to sign in on any device without an invite."
+                    } else {
+                        "You need a passphrase to sign in on another device without a new invite."
+                    };
+                    self.renderer.wrapped_text(
+                        &mut layer,
+                        subtitle,
+                        Vec2::new(card.x + pad, card.y + 46.0 * s),
+                        fw,
+                        12.0 * s,
+                        color(0x9fb0c7),
+                        false,
+                        card,
+                    );
+                    let mut py = card.y + 84.0 * s;
+                    if *has_existing {
+                        self.renderer.label(
+                            &mut layer,
+                            "CURRENT PASSPHRASE",
+                            Vec2::new(card.x + pad, py),
+                            10.5 * s,
+                            color(0x6d7d94),
+                            true,
+                            card,
+                        );
+                        py += 16.0 * s;
+                        let r0 = Rect::new(card.x + pad, py, fw, 36.0 * s);
+                        current.draw(
+                            &mut self.renderer,
+                            &mut layer,
+                            r0,
+                            13.5 * s,
+                            app_focused && self.focus == Focus::ModalField && *focused_field == 0,
+                            "Current passphrase",
+                            card,
+                        );
+                        self.hit_rects.push((Hit::ModalField(0), r0));
+                        py += 46.0 * s;
+                    }
+                    self.renderer.label(
+                        &mut layer,
+                        "NEW PASSPHRASE  (min 8 characters)",
+                        Vec2::new(card.x + pad, py),
+                        10.5 * s,
+                        color(0x6d7d94),
+                        true,
+                        card,
+                    );
+                    py += 16.0 * s;
+                    let next_idx = if *has_existing { 1 } else { 0 };
+                    let r1 = Rect::new(card.x + pad, py, fw, 36.0 * s);
+                    next.draw(
+                        &mut self.renderer,
+                        &mut layer,
+                        r1,
+                        13.5 * s,
+                        app_focused && self.focus == Focus::ModalField && *focused_field == next_idx,
+                        "Choose a memorable passphrase",
+                        card,
+                    );
+                    self.hit_rects.push((Hit::ModalField(next_idx), r1));
+                    py += 44.0 * s;
+                    if *has_existing {
+                        let tog_label = if *revoke_others {
+                            "[x] Sign out other devices"
+                        } else {
+                            "[ ] Sign out other devices"
+                        };
+                        let tog_r = Rect::new(card.x + pad, py, 200.0 * s, 26.0 * s);
+                        self.paint_button(
+                            &mut layer,
+                            Hit::ToggleRevokeOtherDevices,
+                            tog_r,
+                            tog_label,
+                            11.5 * s,
+                            *revoke_others,
+                            card,
+                        );
+                        py += 32.0 * s;
+                    }
+                    if let Some(err) = error.as_deref() {
+                        self.renderer.wrapped_text(
+                            &mut layer,
+                            err,
+                            Vec2::new(card.x + pad, py),
+                            fw,
+                            12.0 * s,
+                            color(0xeb7882),
+                            false,
+                            card,
+                        );
+                    }
+                    let btn_y = card.y + card.height - pad - 34.0 * s;
+                    self.paint_button(
+                        &mut layer,
+                        Hit::ModalCancel,
+                        Rect::new(card.x + pad, btn_y, 92.0 * s, 34.0 * s),
+                        if *prompted { "Later" } else { "Cancel" },
+                        13.0 * s,
+                        false,
+                        card,
+                    );
+                    let can_save = !*busy
+                        && next.text.trim().chars().count() >= 8
+                        && (!*has_existing || !current.text.trim().is_empty());
+                    self.paint_button_styled(
+                        &mut layer,
+                        Hit::ModalSubmit,
+                        Rect::new(
+                            card.x + card.width - pad - 144.0 * s,
+                            btn_y,
+                            144.0 * s,
+                            34.0 * s,
+                        ),
+                        if *busy {
+                            "Saving..."
+                        } else if *has_existing {
+                            "Save Passphrase"
+                        } else {
+                            "Set Passphrase"
+                        },
+                        13.0 * s,
+                        can_save,
+                        true,
+                        card,
+                    );
+                }
                 Modal::Settings {
                     tab,
                     focused_field,
@@ -11271,26 +12025,42 @@ impl ChadApp for VibecordApp {
                     } else {
                         self.paint_button(
                             &mut layer,
-                            Hit::PairDevice,
-                            Rect::new(card.x + pad, sy, 180.0 * s, 34.0 * s),
-                            "Pair Another Device",
+                            Hit::OpenPassphraseModal,
+                            Rect::new(card.x + pad, sy, 166.0 * s, 34.0 * s),
+                            if self.self_has_passphrase {
+                                "Change Passphrase"
+                            } else {
+                                "Set Passphrase"
+                            },
                             12.5 * s,
-                            true,
+                            !self.self_has_passphrase,
                             card,
                         );
-                        if let Some(ps) = pair_status.as_deref()
-                            && !ps.is_empty()
-                        {
-                            self.renderer.label(
-                                &mut layer,
-                                ps,
-                                Vec2::new(card.x + pad, sy + 40.0 * s),
-                                12.0 * s,
-                                color(0x9fb0c7),
-                                false,
-                                card,
-                            );
-                        }
+                        self.paint_button(
+                            &mut layer,
+                            Hit::PairDevice,
+                            Rect::new(card.x + pad + 174.0 * s, sy, 162.0 * s, 34.0 * s),
+                            "Quick Pair Link",
+                            12.5 * s,
+                            false,
+                            card,
+                        );
+                        let sub_msg = pair_status.as_deref().filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| {
+                            if self.self_has_passphrase {
+                                "Passphrase set — sign in on any device with handle + passphrase.".into()
+                            } else {
+                                "No passphrase set yet — set one to sign in on other devices.".into()
+                            }
+                        });
+                        self.renderer.label(
+                            &mut layer,
+                            &sub_msg,
+                            Vec2::new(card.x + pad, sy + 40.0 * s),
+                            11.5 * s,
+                            color(if self.self_has_passphrase { 0x7be8a8 } else { 0xe5b869 }),
+                            false,
+                            card,
+                        );
                     }
                     } else if cfg!(target_arch = "wasm32") {
                         self.renderer.wrapped_text(
@@ -12345,10 +13115,7 @@ impl ChadApp for VibecordApp {
                 Focus::Composer => Some(Hit::Composer),
                 Focus::ForumTitle => Some(Hit::ForumPostField(0)),
                 Focus::ForumBody => Some(Hit::ForumPostField(1)),
-                Focus::ModalField => Some(Hit::ModalField(match &self.modal {
-                    Some(Modal::Settings { focused_field, .. }) => *focused_field,
-                    _ => 0,
-                })),
+                Focus::ModalField => Some(Hit::ModalField(modal_focused_field(&self.modal))),
                 Focus::None => None,
             }
             && let Some(ed) = editor_for_hit_in(
@@ -13149,6 +13916,30 @@ impl ChadApp for VibecordApp {
     }
 }
 
+fn modal_focused_field(modal: &Option<Modal>) -> usize {
+    match modal {
+        Some(Modal::Settings { focused_field, .. })
+        | Some(Modal::SetPassphrase { focused_field, .. })
+        | Some(Modal::ConnectInvite(JoinStep::EnterInvite { focused_field, .. }))
+        | Some(Modal::ConnectInvite(JoinStep::ChooseHandle { focused_field, .. })) => {
+            *focused_field
+        }
+        _ => 0,
+    }
+}
+
+fn set_modal_focused_field(modal: &mut Option<Modal>, idx: usize) {
+    match modal {
+        Some(Modal::Settings { focused_field, .. })
+        | Some(Modal::SetPassphrase { focused_field, .. })
+        | Some(Modal::ConnectInvite(JoinStep::EnterInvite { focused_field, .. }))
+        | Some(Modal::ConnectInvite(JoinStep::ChooseHandle { focused_field, .. })) => {
+            *focused_field = idx;
+        }
+        _ => {}
+    }
+}
+
 fn active_input_in<'a>(
     focus: Focus,
     modal: &'a mut Option<Modal>,
@@ -13165,9 +13956,50 @@ fn active_input_in<'a>(
             return None;
         }
         return match m {
-            Modal::ConnectInvite(JoinStep::EnterInvite { input, .. }) => Some(input),
-            Modal::ConnectInvite(JoinStep::ChooseHandle { handle, .. }) => Some(handle),
+            Modal::ConnectInvite(JoinStep::EnterInvite {
+                mode,
+                focused_field,
+                input,
+                server_url,
+                handle,
+                passphrase,
+                ..
+            }) => {
+                if *mode == 0 {
+                    Some(input)
+                } else {
+                    match *focused_field {
+                        1 => Some(server_url),
+                        2 => Some(handle),
+                        3 => Some(passphrase),
+                        _ => Some(server_url),
+                    }
+                }
+            }
+            Modal::ConnectInvite(JoinStep::ChooseHandle {
+                focused_field,
+                handle,
+                passphrase,
+                ..
+            }) => match *focused_field {
+                1 => Some(passphrase),
+                _ => Some(handle),
+            },
+            Modal::ConnectInvite(JoinStep::ResetPassphrase { passphrase, .. }) => Some(passphrase),
             Modal::ConnectInvite(_) => None,
+            Modal::SetPassphrase {
+                has_existing,
+                focused_field,
+                current,
+                next,
+                ..
+            } => {
+                if *has_existing && *focused_field == 0 {
+                    Some(current)
+                } else {
+                    Some(next)
+                }
+            }
             Modal::Feedback { body, .. } => Some(body),
             Modal::ConfirmUpload { caption, .. } => Some(caption),
             Modal::ConfirmDelete { .. } => None,
@@ -13218,8 +14050,44 @@ fn editor_for_hit_in<'a>(
         Hit::ForumPostField(0) => Some(forum_title),
         Hit::ForumPostField(1) => Some(forum_body),
         Hit::ModalField(idx) => match modal.as_mut()? {
-            Modal::ConnectInvite(JoinStep::EnterInvite { input, .. }) => Some(input),
-            Modal::ConnectInvite(JoinStep::ChooseHandle { handle, .. }) => Some(handle),
+            Modal::ConnectInvite(JoinStep::EnterInvite {
+                mode,
+                input,
+                server_url,
+                handle,
+                passphrase,
+                ..
+            }) => {
+                if *mode == 0 {
+                    Some(input)
+                } else {
+                    match *idx {
+                        1 => Some(server_url),
+                        2 => Some(handle),
+                        3 => Some(passphrase),
+                        _ => Some(server_url),
+                    }
+                }
+            }
+            Modal::ConnectInvite(JoinStep::ChooseHandle {
+                handle, passphrase, ..
+            }) => match *idx {
+                1 => Some(passphrase),
+                _ => Some(handle),
+            },
+            Modal::ConnectInvite(JoinStep::ResetPassphrase { passphrase, .. }) => Some(passphrase),
+            Modal::SetPassphrase {
+                has_existing,
+                current,
+                next,
+                ..
+            } => {
+                if *has_existing && *idx == 0 {
+                    Some(current)
+                } else {
+                    Some(next)
+                }
+            }
             Modal::Settings {
                 handle,
                 tr_base_url,
@@ -13415,13 +14283,32 @@ fn parse_invite_input(raw: &str, default_origin: Option<&str>) -> Result<(String
         };
         return Ok((server_url, code.to_owned()));
     }
+    if let Some((base, rest)) = trimmed.rsplit_once("/invite/") {
+        let code = rest
+            .split(['/', '?', '#', '&', ' ', '\t', '\r', '\n'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let url = base.trim().trim_end_matches('/');
+        if code.is_empty() {
+            return Err("Invite link is missing a code");
+        }
+        let server_url = if !url.is_empty() {
+            url.to_owned()
+        } else if let Some(origin) = default_origin {
+            origin.trim_end_matches('/').to_owned()
+        } else {
+            return Err("Invite link is missing the server URL");
+        };
+        return Ok((server_url, code.to_owned()));
+    }
     if let Some(origin) = default_origin {
         if trimmed.contains("://") {
-            return Err("Invite link must include #invite=<code>");
+            return Err("Invite link must be .../invite/<code>");
         }
         return Ok((origin.trim_end_matches('/').to_owned(), trimmed.to_owned()));
     }
-    Err("Paste the full invite link (https://.../#invite=...)")
+    Err("Paste the full invite link (https://.../invite/...)")
 }
 
 fn fmt_ts(unix: i64) -> String {
@@ -13787,5 +14674,22 @@ mod tests {
         assert!(decoded.height() <= 256);
         assert_eq!(decoded.get_pixel(0, 0).0[3], 0);
         assert_eq!(decoded.get_pixel(128, decoded.height() / 2).0[3], 255);
+    }
+
+    #[test]
+    fn parse_invite_input_accepts_path_and_legacy_hash() {
+        assert_eq!(
+            parse_invite_input("https://pburke.dev/vibecord/invite/AbC123_-xy", None).unwrap(),
+            ("https://pburke.dev/vibecord".into(), "AbC123_-xy".into())
+        );
+        assert_eq!(
+            parse_invite_input("https://pburke.dev/vibecord/#invite=legacy99", None).unwrap(),
+            ("https://pburke.dev/vibecord".into(), "legacy99".into())
+        );
+        assert_eq!(
+            parse_invite_input("shortCode", Some("https://pburke.dev/vibecord/")).unwrap(),
+            ("https://pburke.dev/vibecord".into(), "shortCode".into())
+        );
+        assert!(parse_invite_input("https://pburke.dev/vibecord/invite/", None).is_err());
     }
 }

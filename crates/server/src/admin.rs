@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tokio::fs;
 use vibecord_proto::{
     AdminCreateChannelRequest, AdminCreateInviteRequest, AdminCreateInviteResponse,
-    AdminReorderChannelsRequest, AdminStatus, ServerFrame,
+    AdminReorderChannelsRequest, AdminStatus, InviteKind, ServerFrame,
 };
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -70,16 +70,28 @@ async fn create_invite(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AdminCreateInviteRequest>,
 ) -> Response {
-    let ttl_secs = (req.ttl_hours.unwrap_or(24) as i64) * 3600;
+    let invite_kind = req.invite_kind.unwrap_or_else(|| {
+        if req.target_member_id.is_some() {
+            InviteKind::Recovery
+        } else {
+            InviteKind::Join
+        }
+    });
+    let ttl_secs = req
+        .ttl_hours
+        .filter(|&h| h > 0)
+        .map(|h| (h as i64) * 3600);
     match state.store.create_invite(
         req.kind,
+        invite_kind,
         &req.label,
         req.target_member_id.as_deref(),
+        req.max_uses,
         ttl_secs,
     ) {
         Ok(inv) => {
             let invite_url = format!(
-                "{}/#invite={}",
+                "{}/invite/{}",
                 state.public_url.trim_end_matches('/'),
                 inv.code
             );
@@ -90,6 +102,7 @@ async fn create_invite(
                     code: inv.code,
                     invite_url,
                     expires_at: inv.expires_at,
+                    max_uses: inv.max_uses,
                 }),
             )
                 .into_response()
@@ -322,11 +335,24 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <option value="bot">bot</option>
     </select>
   </label>
-  <label>Admin note (optional):
-    <input id="inv-label" size="22" placeholder="who it is for">
+  <label>Note (optional):
+    <input id="inv-label" size="20" placeholder="who / group">
   </label>
-  <label>Expires (hours):
-    <input id="inv-ttl" type="number" value="24" min="1" max="720" style="width:64px">
+  <label>Max uses:
+    <select id="inv-max-uses">
+      <option value="">Unlimited</option>
+      <option value="1">1 (single-use)</option>
+      <option value="5">5</option>
+      <option value="10">10</option>
+    </select>
+  </label>
+  <label>Expires:
+    <select id="inv-ttl">
+      <option value="">Never</option>
+      <option value="24">24 hours</option>
+      <option value="168">7 days</option>
+      <option value="720">30 days</option>
+    </select>
   </label>
   <button type="button" onclick="createInvite()">Generate</button>
   <div id="inv-output"></div>
@@ -365,7 +391,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 
 <h2>Invites</h2>
 <table>
-  <thead><tr><th>Note</th><th>Kind</th><th>Status</th><th>Expires</th><th>Action</th></tr></thead>
+  <thead><tr><th>Note</th><th>Kind</th><th>Uses</th><th>Status</th><th>Expires</th><th>Action</th></tr></thead>
   <tbody id="invites-body"></tbody>
 </table>
 
@@ -380,6 +406,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const fmtTime = ts => ts ? new Date(ts * 1000).toLocaleString() : '-';
 const fmtBytes = b => b < 1024 ? b + ' B' : b < 1048576 ? (b/1024).toFixed(1) + ' KB' : (b/1048576).toFixed(2) + ' MB';
 let currentChannels = [];
+let currentPublicUrl = '';
 let showDoneFeedback = true;
 
 async function api(path, opts) {
@@ -428,12 +455,16 @@ function showInviteBox(inv, heading = '') {
 
 async function createInvite(targetMemberId = null, labelOverride = null, heading = '') {
   const kind = targetMemberId ? 'user' : document.getElementById('inv-kind').value;
+  const invite_kind = targetMemberId ? 'recovery' : 'join';
   const label = labelOverride ?? document.getElementById('inv-label').value;
-  const ttl_hours = targetMemberId ? 1 : (parseInt(document.getElementById('inv-ttl').value, 10) || 24);
+  const rawTtl = document.getElementById('inv-ttl').value;
+  const ttl_hours = targetMemberId ? 24 : (rawTtl ? parseInt(rawTtl, 10) : null);
+  const rawMax = document.getElementById('inv-max-uses').value;
+  const max_uses = targetMemberId ? 1 : (rawMax ? parseInt(rawMax, 10) : null);
   const inv = await api('/admin/api/invites', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ kind, label, target_member_id: targetMemberId, ttl_hours })
+    body: JSON.stringify({ kind, invite_kind, label, target_member_id: targetMemberId, max_uses, ttl_hours })
   });
   showInviteBox(inv, heading);
   document.getElementById('inv-label').value = '';
@@ -525,6 +556,7 @@ async function refreshAll() {
     api('/admin/api/feedback')
   ]);
   currentChannels = channels;
+  currentPublicUrl = (st.public_url || '').replace(/\/+$/, '');
   const srv = st.server_name || 'unnamed';
   document.title = 'Vibecord Admin — ' + srv;
   document.getElementById('srv-title').textContent = '— server: ' + srv;
@@ -557,12 +589,13 @@ async function refreshAll() {
       `</div>`
     ).join('');
     const stText = m.revoked_at ? '<span class="err">revoked</span>' : (m.online ? '<span class="ok">online</span>' : 'offline');
+    const passBadge = m.member.kind === 'bot' ? '' : (m.has_passphrase ? ' <span class="ok">[passphrase]</span>' : ' <span class="muted">[no passphrase]</span>');
     return `<tr>
-      <td>@${esc(m.member.handle)}${m.member.kind === 'bot' ? ' [bot]' : ''}</td>
+      <td>@${esc(m.member.handle)}${m.member.kind === 'bot' ? ' [bot]' : ''}${passBadge}</td>
       <td>${stText}</td>
       <td>${devs || '<span class="muted">none</span>'}</td>
       <td style="white-space:nowrap">${m.revoked_at ? '' : `
-        <button type="button" onclick="createInvite('${m.member.id}', 'recovery:${esc(m.member.handle)}', 'Recovery link for @${esc(m.member.handle)} (single-use, 1h):')">Recovery Link</button>
+        <button type="button" onclick="createInvite('${m.member.id}', 'recovery:${esc(m.member.handle)}', 'Passphrase recovery link for @${esc(m.member.handle)} (single-use, 24h):')">Recovery Link</button>
         <button type="button" onclick="revokeMember('${m.member.id}')">Revoke</button>`}
       </td>
     </tr>`;
@@ -570,18 +603,26 @@ async function refreshAll() {
 
   const now = Math.floor(Date.now() / 1000);
   document.getElementById('invites-body').innerHTML = invites.map(inv => {
-    let status = '<span class="ok">pending</span>';
-    let action = `<button type="button" onclick="revokeInvite('${inv.id}')">Revoke</button>`;
-    if (inv.revoked_at) { status = '<span class="err">revoked</span>'; action = ''; }
-    else if (inv.redeemed_at) { status = 'redeemed'; action = ''; }
-    else if (inv.expires_at < now) { status = 'expired'; action = ''; }
-    const kind = inv.target_member_id ? 'pair' : inv.kind;
+    const exhausted = inv.max_uses != null && inv.use_count >= inv.max_uses;
+    const expired = inv.expires_at != null && inv.expires_at < now;
+    let status = '<span class="ok">active</span>';
+    let active = true;
+    if (inv.revoked_at) { status = '<span class="err">revoked</span>'; active = false; }
+    else if (exhausted || (inv.redeemed_at && inv.max_uses == null && inv.target_member_id)) { status = 'used'; active = false; }
+    else if (expired) { status = 'expired'; active = false; }
+    const copyUrl = active && inv.code ? `${currentPublicUrl}/invite/${inv.code}` : '';
+    const copyBtn = copyUrl ? `<button type="button" onclick="copyText('${esc(copyUrl)}', this)">Copy</button> ` : '';
+    const action = active ? `${copyBtn}<button type="button" onclick="revokeInvite('${inv.id}')">Revoke</button>` : '';
+    const kind = inv.invite_kind && inv.invite_kind !== 'join' ? inv.invite_kind : inv.kind;
+    const usesText = `${inv.use_count || 0} / ${inv.max_uses == null ? '∞' : inv.max_uses}`;
+    const expText = inv.expires_at == null ? 'Never' : fmtTime(inv.expires_at);
     return `<tr>
       <td>${esc(inv.label || '-')}</td>
       <td>${esc(kind)}</td>
+      <td class="muted">${usesText}</td>
       <td>${status}</td>
-      <td class="muted">${fmtTime(inv.expires_at)}</td>
-      <td>${action}</td>
+      <td class="muted">${expText}</td>
+      <td style="white-space:nowrap">${action}</td>
     </tr>`;
   }).join('');
 

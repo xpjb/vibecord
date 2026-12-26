@@ -13,7 +13,21 @@ pub enum NetCommand {
         server_url: String,
         code: String,
         handle: Option<String>,
+        passphrase: Option<String>,
         device_label: String,
+    },
+    Login {
+        server_url: String,
+        handle: String,
+        passphrase: String,
+        device_label: String,
+    },
+    SetPassphrase {
+        server_url: String,
+        token: String,
+        current_passphrase: Option<String>,
+        new_passphrase: String,
+        revoke_other_devices: bool,
     },
     Connect {
         server_url: String,
@@ -77,6 +91,8 @@ pub enum NetEvent {
         bytes: Vec<u8>,
     },
     FeedbackSent,
+    PassphraseUpdated,
+    PassphraseFailed(String),
     Error(String),
 }
 
@@ -122,8 +138,9 @@ mod imp {
     use tokio_tungstenite::tungstenite::Message as WsMessage;
     use vibecord_proto::{
         ClientFrame, ErrorResponse, FeedbackEntry, InspectInviteRequest, InspectInviteResponse,
-        PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest, RedeemInviteResponse,
-        ServerFrame, SubmitFeedbackRequest, UploadAttachmentResponse,
+        LoginRequest, PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest,
+        RedeemInviteResponse, ServerFrame, SetPassphraseRequest, SubmitFeedbackRequest,
+        UploadAttachmentResponse,
     };
 
     pub struct NetClient {
@@ -384,6 +401,7 @@ mod imp {
                                     server_url,
                                     code,
                                     handle,
+                                    passphrase,
                                     device_label,
                                 } => {
                                     let http = http.clone();
@@ -396,6 +414,7 @@ mod imp {
                                             .json(&RedeemInviteRequest {
                                                 code,
                                                 handle,
+                                                passphrase,
                                                 device_label,
                                             })
                                             .send()
@@ -426,6 +445,102 @@ mod imp {
                                             }
                                             Err(err) => {
                                                 let _ = ev_tx.send(NetEvent::Error(err.to_string()));
+                                            }
+                                        }
+                                        waker.wake();
+                                    });
+                                }
+                                NetCommand::Login {
+                                    server_url,
+                                    handle,
+                                    passphrase,
+                                    device_label,
+                                } => {
+                                    let http = http.clone();
+                                    let ev_tx = ev_tx.clone();
+                                    let waker = waker.clone();
+                                    tokio::spawn(async move {
+                                        let url = http_url_for(&server_url, "/api/auth/login");
+                                        let res = http
+                                            .post(&url)
+                                            .json(&LoginRequest {
+                                                handle,
+                                                passphrase,
+                                                device_label,
+                                            })
+                                            .send()
+                                            .await;
+                                        match res {
+                                            Ok(resp) if resp.status().is_success() => {
+                                                match resp.json::<RedeemInviteResponse>().await {
+                                                    Ok(parsed) => {
+                                                        let _ = ev_tx.send(NetEvent::Redeemed {
+                                                            server_url,
+                                                            response: parsed,
+                                                        });
+                                                    }
+                                                    Err(err) => {
+                                                        let _ = ev_tx.send(NetEvent::Error(
+                                                            err.to_string(),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            Ok(resp) => {
+                                                let msg = resp
+                                                    .json::<ErrorResponse>()
+                                                    .await
+                                                    .map(|e| e.message)
+                                                    .unwrap_or_else(|_| "sign in failed".into());
+                                                let _ = ev_tx.send(NetEvent::Error(msg));
+                                            }
+                                            Err(err) => {
+                                                let _ = ev_tx.send(NetEvent::Error(err.to_string()));
+                                            }
+                                        }
+                                        waker.wake();
+                                    });
+                                }
+                                NetCommand::SetPassphrase {
+                                    server_url,
+                                    token,
+                                    current_passphrase,
+                                    new_passphrase,
+                                    revoke_other_devices,
+                                } => {
+                                    let http = http.clone();
+                                    let ev_tx = ev_tx.clone();
+                                    let waker = waker.clone();
+                                    tokio::spawn(async move {
+                                        let url = http_url_for(&server_url, "/api/auth/passphrase");
+                                        let res = http
+                                            .post(&url)
+                                            .bearer_auth(&token)
+                                            .json(&SetPassphraseRequest {
+                                                current_passphrase,
+                                                new_passphrase,
+                                                revoke_other_devices,
+                                            })
+                                            .send()
+                                            .await;
+                                        match res {
+                                            Ok(resp) if resp.status().is_success() => {
+                                                let _ = ev_tx.send(NetEvent::PassphraseUpdated);
+                                            }
+                                            Ok(resp) => {
+                                                let msg = resp
+                                                    .json::<ErrorResponse>()
+                                                    .await
+                                                    .map(|e| e.message)
+                                                    .unwrap_or_else(|_| {
+                                                        "failed updating passphrase".into()
+                                                    });
+                                                let _ = ev_tx.send(NetEvent::PassphraseFailed(msg));
+                                            }
+                                            Err(err) => {
+                                                let _ = ev_tx.send(NetEvent::PassphraseFailed(
+                                                    err.to_string(),
+                                                ));
                                             }
                                         }
                                         waker.wake();
@@ -635,8 +750,9 @@ mod imp {
     use std::{cell::RefCell, rc::Rc};
     use vibecord_proto::{
         ClientFrame, ErrorResponse, FeedbackEntry, InspectInviteRequest, InspectInviteResponse,
-        PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest, RedeemInviteResponse,
-        ServerFrame, SubmitFeedbackRequest, UploadAttachmentResponse,
+        LoginRequest, PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest,
+        RedeemInviteResponse, ServerFrame, SetPassphraseRequest, SubmitFeedbackRequest,
+        UploadAttachmentResponse,
     };
     use wasm_bindgen::{JsCast, JsValue, closure::Closure};
     use wasm_bindgen_futures::JsFuture;
@@ -1085,6 +1201,7 @@ mod imp {
                     server_url,
                     code,
                     handle,
+                    passphrase,
                     device_label,
                 } => {
                     let events = self.events.clone();
@@ -1094,6 +1211,7 @@ mod imp {
                         let body = serde_json::to_string(&RedeemInviteRequest {
                             code,
                             handle,
+                            passphrase,
                             device_label,
                         })
                         .unwrap();
@@ -1106,6 +1224,61 @@ mod imp {
                                     .push(NetEvent::Redeemed { server_url, response });
                             }
                             Err(err) => events.borrow_mut().push(NetEvent::Error(err)),
+                        }
+                        waker.wake();
+                    });
+                }
+                NetCommand::Login {
+                    server_url,
+                    handle,
+                    passphrase,
+                    device_label,
+                } => {
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let url = http_url_for(&server_url, "/api/auth/login");
+                        let body = serde_json::to_string(&LoginRequest {
+                            handle,
+                            passphrase,
+                            device_label,
+                        })
+                        .unwrap();
+                        match fetch_json::<RedeemInviteResponse>(&url, "POST", None, Some(body))
+                            .await
+                        {
+                            Ok(response) => {
+                                events
+                                    .borrow_mut()
+                                    .push(NetEvent::Redeemed { server_url, response });
+                            }
+                            Err(err) => events.borrow_mut().push(NetEvent::Error(err)),
+                        }
+                        waker.wake();
+                    });
+                }
+                NetCommand::SetPassphrase {
+                    server_url,
+                    token,
+                    current_passphrase,
+                    new_passphrase,
+                    revoke_other_devices,
+                } => {
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let url = http_url_for(&server_url, "/api/auth/passphrase");
+                        let body = serde_json::to_string(&SetPassphraseRequest {
+                            current_passphrase,
+                            new_passphrase,
+                            revoke_other_devices,
+                        })
+                        .unwrap();
+                        match fetch_json::<()>(&url, "POST", Some(&token), Some(body)).await {
+                            Ok(()) => events.borrow_mut().push(NetEvent::PassphraseUpdated),
+                            Err(err) => {
+                                events.borrow_mut().push(NetEvent::PassphraseFailed(err))
+                            }
                         }
                         waker.wake();
                     });
@@ -1250,7 +1423,12 @@ mod imp {
                 .unwrap_or(text);
             return Err(msg);
         }
-        serde_json::from_str(&text).map_err(|e| e.to_string())
+        let json_text = if text.trim().is_empty() {
+            "null"
+        } else {
+            text.as_str()
+        };
+        serde_json::from_str(json_text).map_err(|e| e.to_string())
     }
 
     async fn upload_multipart(

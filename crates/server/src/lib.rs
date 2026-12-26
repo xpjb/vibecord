@@ -10,7 +10,12 @@ use axum::{
 };
 use db::{Store, StoreError};
 use hub::Hub;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use tokio::net::TcpListener;
 use vibecord_proto::{ErrorResponse, IceServer};
 
@@ -46,6 +51,7 @@ pub struct AppState {
     pub fonts_dir: PathBuf,
     pub releases_dir: PathBuf,
     pub ice_servers: Vec<IceServer>,
+    pub login_failures: Mutex<HashMap<String, Vec<i64>>>,
 }
 
 impl AppState {
@@ -60,6 +66,7 @@ impl AppState {
             fonts_dir: config.fonts_dir.clone(),
             releases_dir: config.releases_dir.clone(),
             ice_servers: config.ice_servers.clone(),
+            login_failures: Mutex::new(HashMap::new()),
         }))
     }
 }
@@ -108,6 +115,7 @@ pub(crate) fn error_response(err: StoreError) -> Response {
         StoreError::Forbidden(c, m) => (StatusCode::FORBIDDEN, c, m),
         StoreError::NotFound(c, m) => (StatusCode::NOT_FOUND, c, m),
         StoreError::Conflict(c, m) => (StatusCode::CONFLICT, c, m),
+        StoreError::TooManyRequests(c, m) => (StatusCode::TOO_MANY_REQUESTS, c, m),
         StoreError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error", m),
     };
     (

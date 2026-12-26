@@ -22,9 +22,12 @@ Authenticated routes require `Authorization: Bearer <access_token>`. Error respo
 
 | Method | Path | Auth | Request / Response (`vibecord-proto`) |
 |---|---|---|---|
-| `GET` | `/api/info` | None | `-> ServerInfo` |
-| `POST` | `/api/invites/inspect` | None | `InspectInviteRequest -> InspectInviteResponse` |
-| `POST` | `/api/invites/redeem` | None | `RedeemInviteRequest -> RedeemInviteResponse` |
+| `GET` | `/api/info` | None | `-> ServerInfo` (includes `auth_modes`: `["invite", "passphrase"]`) |
+| `GET` | `/invite/{code}` | None | Canonical shareable invite URL (HTML landing/redirect for web; clients parse `/invite/{code}` and legacy `/#invite={code}`) |
+| `POST` | `/api/invites/inspect` | None | `InspectInviteRequest -> InspectInviteResponse` (`kind`: `join \| recovery \| pair`, `expires_at`, `uses_remaining`) |
+| `POST` | `/api/invites/redeem` | None | `RedeemInviteRequest -> RedeemInviteResponse` (optional `passphrase` on `join`; required new `passphrase` on `recovery`) |
+| `POST` | `/api/auth/login` | None | `LoginRequest -> RedeemInviteResponse` (handle + passphrase multi-device sign-in) |
+| `POST` | `/api/auth/passphrase` | Bearer | `SetPassphraseRequest -> 204` (set or change passphrase; optionally revokes other devices) |
 | `GET` | `/api/devices` | Bearer | `-> Vec<DeviceInfo>` (caller's active devices) |
 | `POST` | `/api/devices/pair` | Bearer | `PairDeviceRequest -> PairDeviceResponse` |
 | `DELETE` | `/api/devices/{id}` | Bearer | Revokes one of the caller's devices -> `204` |

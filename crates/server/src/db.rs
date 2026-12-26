@@ -1,3 +1,7 @@
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -9,8 +13,8 @@ use std::{
 use uuid::Uuid;
 use vibecord_proto::{
     AdminDeviceSummary, AdminInviteSummary, AdminMemberSummary, Attachment, Channel, ChannelKind,
-    CustomEmoji, DeviceInfo, FeedbackEntry, Member, MemberKind, Message, ReactionGroup, Thread,
-    normalize_channel_name, normalize_emoji_name, normalize_handle, normalize_reaction,
+    CustomEmoji, DeviceInfo, FeedbackEntry, InviteKind, Member, MemberKind, Message, ReactionGroup,
+    Thread, normalize_channel_name, normalize_emoji_name, normalize_handle, normalize_reaction,
 };
 
 #[derive(Debug)]
@@ -20,6 +24,7 @@ pub enum StoreError {
     Forbidden(&'static str, String),
     NotFound(&'static str, String),
     Conflict(&'static str, String),
+    TooManyRequests(&'static str, String),
     Internal(String),
 }
 
@@ -38,7 +43,15 @@ impl From<std::io::Error> for StoreError {
 pub struct CreatedInvite {
     pub id: String,
     pub code: String,
-    pub expires_at: i64,
+    pub expires_at: Option<i64>,
+    pub max_uses: Option<u32>,
+}
+
+pub struct InspectedInvite {
+    pub kind: InviteKind,
+    pub member_handle: Option<String>,
+    pub expires_at: Option<i64>,
+    pub uses_remaining: Option<u32>,
 }
 
 pub struct RedeemedInvite {
@@ -46,6 +59,7 @@ pub struct RedeemedInvite {
     pub device_id: String,
     pub access_token: String,
     pub created_member: bool,
+    pub revoked_device_ids: Vec<String>,
 }
 
 pub struct StoredAttachment {
@@ -211,6 +225,29 @@ impl Store {
             "ALTER TABLE messages ADD COLUMN pinned_at INTEGER",
             [],
         );
+        let _ = conn.execute("ALTER TABLE members ADD COLUMN password_hash TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE invites ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE invites ADD COLUMN invite_kind TEXT NOT NULL DEFAULT 'join'",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE invites ADD COLUMN display_code TEXT", []);
+        if conn
+            .execute("ALTER TABLE invites ADD COLUMN max_uses INTEGER", [])
+            .is_ok()
+        {
+            let _ = conn.execute(
+                "UPDATE invites SET max_uses = 1, use_count = CASE WHEN redeemed_at IS NOT NULL THEN 1 ELSE 0 END",
+                [],
+            );
+            let _ = conn.execute(
+                "UPDATE invites SET invite_kind = 'pair' WHERE target_member_id IS NOT NULL",
+                [],
+            );
+        }
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS member_pinned_threads (
@@ -250,13 +287,35 @@ impl Store {
     pub fn create_invite(
         &self,
         kind: MemberKind,
+        invite_kind: InviteKind,
         label: &str,
         target_member_id: Option<&str>,
-        ttl_secs: i64,
+        max_uses: Option<u32>,
+        ttl_secs: Option<i64>,
     ) -> Result<CreatedInvite, StoreError> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().timestamp();
-        let expires_at = now + ttl_secs.clamp(60, 30 * 86400);
+        let effective_kind = if target_member_id.is_some() && invite_kind == InviteKind::Join {
+            InviteKind::Pair
+        } else {
+            invite_kind
+        };
+        if matches!(effective_kind, InviteKind::Recovery | InviteKind::Pair)
+            && target_member_id.is_none()
+        {
+            return Err(StoreError::BadRequest(
+                "missing_target_member",
+                "recovery and pair links require a target member".into(),
+            ));
+        }
+        let effective_max_uses = if matches!(effective_kind, InviteKind::Recovery | InviteKind::Pair)
+        {
+            Some(1)
+        } else {
+            max_uses.filter(|&m| m > 0)
+        };
+        let expires_at = ttl_secs.map(|s| now + s.clamp(60, 365 * 86400));
+        let expires_at_db = expires_at.unwrap_or(0);
         if let Some(member_id) = target_member_id {
             let exists: Option<Option<i64>> = conn
                 .query_row(
@@ -267,37 +326,75 @@ impl Store {
                 .optional()?;
             match exists {
                 None => return Err(StoreError::NotFound("member_not_found", "member not found".into())),
-                Some(Some(_)) => return Err(StoreError::BadRequest("member_revoked", "cannot pair a revoked member".into())),
+                Some(Some(_)) => return Err(StoreError::BadRequest("member_revoked", "cannot target a revoked member".into())),
                 Some(None) => {}
             }
         }
         let id = Uuid::new_v4().to_string();
-        let code = mint_secret();
+        let code = if effective_kind == InviteKind::Join {
+            mint_secret()[..12].to_owned()
+        } else {
+            mint_secret()
+        };
+        let display_code = (effective_kind == InviteKind::Join).then_some(code.as_str());
         let code_hash = hash_secret(&code);
         conn.execute(
-            "INSERT INTO invites (id, code_hash, kind, label, target_member_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, code_hash, kind.as_str(), label.trim(), target_member_id, now, expires_at],
+            "INSERT INTO invites (id, code_hash, kind, invite_kind, label, display_code, target_member_id, max_uses, use_count, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10)",
+            params![
+                id,
+                code_hash,
+                kind.as_str(),
+                effective_kind.as_str(),
+                label.trim(),
+                display_code,
+                target_member_id,
+                effective_max_uses.map(|m| m as i64),
+                now,
+                expires_at_db,
+            ],
         )?;
-        Ok(CreatedInvite { id, code, expires_at })
+        Ok(CreatedInvite {
+            id,
+            code,
+            expires_at,
+            max_uses: effective_max_uses,
+        })
     }
 
     pub fn list_invites(&self) -> Result<Vec<AdminInviteSummary>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, kind, label, target_member_id, created_at, expires_at, redeemed_at, revoked_at
+            "SELECT id, kind, invite_kind, label, display_code, target_member_id, created_at, expires_at, max_uses, use_count, redeemed_at, revoked_at
              FROM invites ORDER BY created_at DESC LIMIT 200",
         )?;
         let rows = stmt.query_map([], |r| {
             let kind_str: String = r.get(1)?;
+            let inv_kind_str: String = r.get(2)?;
+            let target_member_id: Option<String> = r.get(5)?;
+            let expires_raw: i64 = r.get(7)?;
+            let max_uses_raw: Option<i64> = r.get(8)?;
+            let use_count_raw: i64 = r.get(9)?;
+            let invite_kind = InviteKind::from_str(&inv_kind_str).unwrap_or_else(|| {
+                if target_member_id.is_some() {
+                    InviteKind::Pair
+                } else {
+                    InviteKind::Join
+                }
+            });
             Ok(AdminInviteSummary {
                 id: r.get(0)?,
                 kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
-                label: r.get(2)?,
-                target_member_id: r.get(3)?,
-                created_at: r.get(4)?,
-                expires_at: r.get(5)?,
-                redeemed_at: r.get(6)?,
-                revoked_at: r.get(7)?,
+                invite_kind,
+                label: r.get(3)?,
+                code: r.get(4)?,
+                target_member_id,
+                created_at: r.get(6)?,
+                expires_at: (expires_raw > 0).then_some(expires_raw),
+                max_uses: max_uses_raw.and_then(|v| (v > 0).then_some(v as u32)),
+                use_count: use_count_raw.max(0) as u32,
+                redeemed_at: r.get(10)?,
+                revoked_at: r.get(11)?,
             })
         })?;
         let mut out = Vec::new();
@@ -320,28 +417,46 @@ impl Store {
         Ok(())
     }
 
-    pub fn inspect_invite(&self, code: &str) -> Result<(bool, Option<String>), StoreError> {
+    pub fn inspect_invite(&self, code: &str) -> Result<InspectedInvite, StoreError> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().timestamp();
         let code_hash = hash_secret(code.trim());
-        let invite: Option<(Option<String>, i64, Option<i64>, Option<i64>)> = conn
+        let invite: Option<(String, Option<String>, i64, Option<i64>, i64, Option<i64>, Option<i64>)> = conn
             .query_row(
-                "SELECT target_member_id, expires_at, redeemed_at, revoked_at FROM invites WHERE code_hash = ?1",
+                "SELECT invite_kind, target_member_id, expires_at, max_uses, use_count, redeemed_at, revoked_at
+                 FROM invites WHERE code_hash = ?1",
                 params![code_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .optional()?;
-        let (target_member_id, expires_at, redeemed_at, revoked_at) = invite
-            .ok_or_else(|| StoreError::Unauthorized("invalid_invite", "invite code is invalid".into()))?;
+        let (inv_kind_str, target_member_id, expires_raw, max_uses_raw, use_count_raw, redeemed_at, revoked_at) =
+            invite.ok_or_else(|| {
+                StoreError::Unauthorized("invalid_invite", "invite code is invalid".into())
+            })?;
         if revoked_at.is_some() {
             return Err(StoreError::Unauthorized("invite_revoked", "invite has been revoked".into()));
         }
-        if redeemed_at.is_some() {
+        let max_uses = max_uses_raw.and_then(|v| (v > 0).then_some(v as u32));
+        let use_count = use_count_raw.max(0) as u32;
+        if let Some(limit) = max_uses {
+            if use_count >= limit {
+                return Err(StoreError::Unauthorized("invite_used", "invite has reached its usage limit".into()));
+            }
+        } else if redeemed_at.is_some() && target_member_id.is_some() {
             return Err(StoreError::Unauthorized("invite_used", "invite has already been redeemed".into()));
         }
-        if expires_at < now {
+        let expires_at = (expires_raw > 0).then_some(expires_raw);
+        if expires_at.is_some_and(|exp| exp < now) {
             return Err(StoreError::Unauthorized("invite_expired", "invite has expired".into()));
         }
+        let kind = InviteKind::from_str(&inv_kind_str).unwrap_or_else(|| {
+            if target_member_id.is_some() {
+                InviteKind::Pair
+            } else {
+                InviteKind::Join
+            }
+        });
+        let uses_remaining = max_uses.map(|limit| limit.saturating_sub(use_count));
         if let Some(member_id) = target_member_id {
             let row: Option<(String, Option<i64>)> = conn
                 .query_row(
@@ -355,9 +470,19 @@ impl Store {
             if m_revoked.is_some() {
                 return Err(StoreError::Forbidden("member_revoked", "member is revoked".into()));
             }
-            Ok((true, Some(handle)))
+            Ok(InspectedInvite {
+                kind,
+                member_handle: Some(handle),
+                expires_at,
+                uses_remaining,
+            })
         } else {
-            Ok((false, None))
+            Ok(InspectedInvite {
+                kind,
+                member_handle: None,
+                expires_at,
+                uses_remaining,
+            })
         }
     }
 
@@ -365,6 +490,7 @@ impl Store {
         &self,
         code: &str,
         handle: Option<&str>,
+        passphrase: Option<&str>,
         device_label: &str,
     ) -> Result<RedeemedInvite, StoreError> {
         let mut conn = self.conn.lock().unwrap();
@@ -372,27 +498,76 @@ impl Store {
         let now = Utc::now().timestamp();
         let code_hash = hash_secret(code.trim());
 
-        let invite: Option<(String, String, Option<String>, i64, Option<i64>, Option<i64>)> = tx
+        let invite: Option<(
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            Option<i64>,
+            i64,
+            Option<i64>,
+            Option<i64>,
+        )> = tx
             .query_row(
-                "SELECT id, kind, target_member_id, expires_at, redeemed_at, revoked_at FROM invites WHERE code_hash = ?1",
+                "SELECT id, kind, invite_kind, target_member_id, expires_at, max_uses, use_count, redeemed_at, revoked_at
+                 FROM invites WHERE code_hash = ?1",
                 params![code_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
             )
             .optional()?;
 
-        let (invite_id, kind_str, target_member_id, expires_at, redeemed_at, revoked_at) = invite
-            .ok_or_else(|| StoreError::Unauthorized("invalid_invite", "invite code is invalid".into()))?;
+        let (
+            invite_id,
+            kind_str,
+            inv_kind_str,
+            target_member_id,
+            expires_raw,
+            max_uses_raw,
+            use_count_raw,
+            redeemed_at,
+            revoked_at,
+        ) = invite.ok_or_else(|| {
+            StoreError::Unauthorized("invalid_invite", "invite code is invalid".into())
+        })?;
 
         if revoked_at.is_some() {
             return Err(StoreError::Unauthorized("invite_revoked", "invite has been revoked".into()));
         }
-        if redeemed_at.is_some() {
+        let max_uses = max_uses_raw.and_then(|v| (v > 0).then_some(v as u32));
+        let use_count = use_count_raw.max(0) as u32;
+        if let Some(limit) = max_uses {
+            if use_count >= limit {
+                return Err(StoreError::Unauthorized("invite_used", "invite has reached its usage limit".into()));
+            }
+        } else if redeemed_at.is_some() && target_member_id.is_some() {
             return Err(StoreError::Unauthorized("invite_used", "invite has already been redeemed".into()));
         }
-        if expires_at < now {
+        if expires_raw > 0 && expires_raw < now {
             return Err(StoreError::Unauthorized("invite_expired", "invite has expired".into()));
         }
 
+        let invite_kind = InviteKind::from_str(&inv_kind_str).unwrap_or_else(|| {
+            if target_member_id.is_some() {
+                InviteKind::Pair
+            } else {
+                InviteKind::Join
+            }
+        });
+
+        let mut revoked_device_ids = Vec::new();
         let (member, created_member) = if let Some(member_id) = target_member_id {
             let row: Option<(String, String, String, i64, Option<i64>, Option<String>)> = tx
                 .query_row(
@@ -405,6 +580,32 @@ impl Store {
                 row.ok_or_else(|| StoreError::NotFound("member_not_found", "target member missing".into()))?;
             if m_revoked.is_some() {
                 return Err(StoreError::Forbidden("member_revoked", "member is revoked".into()));
+            }
+            if invite_kind == InviteKind::Recovery {
+                let raw_pass = passphrase.map(str::trim).unwrap_or("");
+                if raw_pass.is_empty() {
+                    return Err(StoreError::BadRequest(
+                        "passphrase_required",
+                        "recovery link requires setting a new passphrase (min 8 characters)".into(),
+                    ));
+                }
+                let hash = hash_passphrase(raw_pass)?;
+                tx.execute(
+                    "UPDATE members SET password_hash = ?1 WHERE id = ?2",
+                    params![hash, id],
+                )?;
+                let mut d_stmt = tx.prepare(
+                    "SELECT id FROM devices WHERE member_id = ?1 AND revoked_at IS NULL",
+                )?;
+                let old_ids: Vec<String> = d_stmt
+                    .query_map(params![id], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                drop(d_stmt);
+                tx.execute(
+                    "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?1) WHERE member_id = ?2",
+                    params![now, id],
+                )?;
+                revoked_device_ids = old_ids;
             }
             (
                 Member {
@@ -430,11 +631,15 @@ impl Store {
             if taken.is_some() {
                 return Err(StoreError::Conflict("handle_taken", "handle is already in use".into()));
             }
+            let password_hash = match passphrase.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw_pass) => Some(hash_passphrase(raw_pass)?),
+                None => None,
+            };
             let kind = MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User);
             let id = Uuid::new_v4().to_string();
             tx.execute(
-                "INSERT INTO members (id, handle, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![id, normalized, kind.as_str(), now],
+                "INSERT INTO members (id, handle, kind, created_at, password_hash) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, normalized, kind.as_str(), now, password_hash],
             )?;
             (
                 Member {
@@ -464,10 +669,19 @@ impl Store {
             "INSERT INTO devices (id, member_id, label, token_hash, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
             params![device_id, member.id, label, token_hash, now],
         )?;
-        tx.execute(
-            "UPDATE invites SET redeemed_at = ?1 WHERE id = ?2",
-            params![now, invite_id],
-        )?;
+        let next_uses = use_count.saturating_add(1);
+        let mark_redeemed = max_uses.is_some_and(|limit| next_uses >= limit);
+        if mark_redeemed {
+            tx.execute(
+                "UPDATE invites SET use_count = ?1, redeemed_at = ?2 WHERE id = ?3",
+                params![next_uses as i64, now, invite_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE invites SET use_count = ?1 WHERE id = ?2",
+                params![next_uses as i64, invite_id],
+            )?;
+        }
         tx.commit()?;
 
         Ok(RedeemedInvite {
@@ -475,7 +689,171 @@ impl Store {
             device_id,
             access_token,
             created_member,
+            revoked_device_ids,
         })
+    }
+
+    pub fn login_with_passphrase(
+        &self,
+        handle: &str,
+        passphrase: &str,
+        device_label: &str,
+    ) -> Result<RedeemedInvite, StoreError> {
+        let normalized = handle.trim().trim_start_matches('@');
+        if normalized.is_empty() || passphrase.trim().is_empty() {
+            return Err(StoreError::Unauthorized(
+                "invalid_credentials",
+                "invalid handle or passphrase".into(),
+            ));
+        }
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+        )> = conn
+            .query_row(
+                "SELECT id, handle, kind, created_at, avatar_attachment_id, revoked_at, password_hash
+                 FROM members WHERE handle = ?1",
+                params![normalized],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, handle, kind_str, created_at, avatar_attachment_id, revoked_at, password_hash)) =
+            row
+        else {
+            return Err(StoreError::Unauthorized(
+                "invalid_credentials",
+                "invalid handle or passphrase".into(),
+            ));
+        };
+        if revoked_at.is_some() {
+            return Err(StoreError::Forbidden(
+                "member_revoked",
+                "member is revoked".into(),
+            ));
+        }
+        let Some(stored_hash) = password_hash.as_deref() else {
+            return Err(StoreError::Unauthorized(
+                "no_passphrase",
+                "no passphrase set on this account yet — set one in Settings or use a recovery link".into(),
+            ));
+        };
+        if !verify_passphrase(passphrase.trim(), stored_hash) {
+            return Err(StoreError::Unauthorized(
+                "invalid_credentials",
+                "invalid handle or passphrase".into(),
+            ));
+        }
+        let now = Utc::now().timestamp();
+        let device_id = Uuid::new_v4().to_string();
+        let access_token = mint_secret();
+        let token_hash = hash_secret(&access_token);
+        let label = {
+            let trimmed = device_label.trim();
+            if trimmed.is_empty() {
+                "device"
+            } else {
+                &trimmed[..trimmed.len().min(64)]
+            }
+        };
+        conn.execute(
+            "INSERT INTO devices (id, member_id, label, token_hash, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![device_id, id, label, token_hash, now],
+        )?;
+        Ok(RedeemedInvite {
+            member: Member {
+                id,
+                handle,
+                kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
+                created_at,
+                avatar_attachment_id,
+            },
+            device_id,
+            access_token,
+            created_member: false,
+            revoked_device_ids: Vec::new(),
+        })
+    }
+
+    pub fn has_passphrase(&self, member_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let hash: Option<Option<String>> = conn
+            .query_row(
+                "SELECT password_hash FROM members WHERE id = ?1",
+                params![member_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hash.flatten().is_some())
+    }
+
+    pub fn set_passphrase(
+        &self,
+        member_id: &str,
+        current_device_id: &str,
+        current_passphrase: Option<&str>,
+        new_passphrase: &str,
+        revoke_other_devices: bool,
+    ) -> Result<Vec<String>, StoreError> {
+        let new_pass = new_passphrase.trim();
+        let new_hash = hash_passphrase(new_pass)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let existing_hash: Option<Option<String>> = tx
+            .query_row(
+                "SELECT password_hash FROM members WHERE id = ?1 AND revoked_at IS NULL",
+                params![member_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(existing_hash) = existing_hash else {
+            return Err(StoreError::NotFound("member_not_found", "member not found".into()));
+        };
+        if let Some(stored) = existing_hash.as_deref() {
+            let cur = current_passphrase.map(str::trim).unwrap_or("");
+            if cur.is_empty() || !verify_passphrase(cur, stored) {
+                return Err(StoreError::Unauthorized(
+                    "invalid_passphrase",
+                    "current passphrase is incorrect".into(),
+                ));
+            }
+        }
+        tx.execute(
+            "UPDATE members SET password_hash = ?1 WHERE id = ?2",
+            params![new_hash, member_id],
+        )?;
+        let mut revoked_ids = Vec::new();
+        if revoke_other_devices {
+            let now = Utc::now().timestamp();
+            let mut stmt = tx.prepare(
+                "SELECT id FROM devices WHERE member_id = ?1 AND id != ?2 AND revoked_at IS NULL",
+            )?;
+            revoked_ids = stmt
+                .query_map(params![member_id, current_device_id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            drop(stmt);
+            tx.execute(
+                "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?1) WHERE member_id = ?2 AND id != ?3",
+                params![now, member_id, current_device_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(revoked_ids)
     }
 
     pub fn authenticate_token(&self, token: &str) -> Result<(Member, String), StoreError> {
@@ -549,7 +927,7 @@ impl Store {
     pub fn list_members_admin(&self, online_ids: &[String]) -> Result<Vec<AdminMemberSummary>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut m_stmt = conn.prepare(
-            "SELECT id, handle, kind, created_at, avatar_attachment_id, revoked_at FROM members ORDER BY created_at ASC",
+            "SELECT id, handle, kind, created_at, avatar_attachment_id, revoked_at, password_hash FROM members ORDER BY created_at ASC",
         )?;
         let member_rows = m_stmt.query_map([], |r| {
             let kind_str: String = r.get(2)?;
@@ -562,6 +940,7 @@ impl Store {
                     avatar_attachment_id: r.get(4)?,
                 },
                 r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<String>>(6)?.is_some(),
             ))
         })?;
 
@@ -586,7 +965,7 @@ impl Store {
 
         let mut out = Vec::new();
         for m in member_rows {
-            let (member, revoked_at) = m?;
+            let (member, revoked_at, has_passphrase) = m?;
             let online = online_ids.iter().any(|id| id == &member.id);
             let devices = devices_all
                 .iter()
@@ -596,6 +975,7 @@ impl Store {
             out.push(AdminMemberSummary {
                 member,
                 online,
+                has_passphrase,
                 revoked_at,
                 devices,
             });
@@ -2379,4 +2759,34 @@ fn hash_secret(secret: &str) -> String {
         let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
+}
+
+fn hash_passphrase(passphrase: &str) -> Result<String, StoreError> {
+    if passphrase.chars().count() < 8 {
+        return Err(StoreError::BadRequest(
+            "weak_passphrase",
+            "passphrase must be at least 8 characters".into(),
+        ));
+    }
+    if passphrase.len() > 256 {
+        return Err(StoreError::BadRequest(
+            "passphrase_too_long",
+            "passphrase must be at most 256 bytes".into(),
+        ));
+    }
+    let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())
+        .map_err(|e| StoreError::Internal(format!("salt error: {e}")))?;
+    Argon2::default()
+        .hash_password(passphrase.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| StoreError::Internal(format!("hash error: {e}")))
+}
+
+fn verify_passphrase(passphrase: &str, stored_hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(stored_hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(passphrase.as_bytes(), &parsed)
+        .is_ok()
 }

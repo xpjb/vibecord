@@ -15,16 +15,18 @@ use futures_util::{SinkExt, StreamExt};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::fs;
 use vibecord_proto::{
-    ClientFrame, ErrorResponse, InspectInviteRequest, InspectInviteResponse, Member, MemberKind,
-    PROTOCOL_VERSION, PairDeviceRequest, PairDeviceResponse, RedeemInviteRequest,
-    RedeemInviteResponse, ServerFrame, ServerInfo, SubmitFeedbackRequest,
-    UploadAttachmentResponse,
+    ClientFrame, ErrorResponse, InspectInviteRequest, InspectInviteResponse, InviteKind,
+    LoginRequest, Member, MemberKind, PROTOCOL_VERSION, PairDeviceRequest, PairDeviceResponse,
+    RedeemInviteRequest, RedeemInviteResponse, ServerFrame, ServerInfo, SetPassphraseRequest,
+    SubmitFeedbackRequest, UploadAttachmentResponse,
 };
 
 pub fn router(state: Arc<AppState>) -> Router {
     let api = Router::new()
         .route("/api/info", get(server_info))
         .route("/api/feedback", post(submit_feedback))
+        .route("/api/auth/login", post(login_with_passphrase))
+        .route("/api/auth/passphrase", post(set_passphrase))
         .route("/api/invites/inspect", post(inspect_invite))
         .route("/api/invites/redeem", post(redeem_invite))
         .route("/api/devices", get(list_own_devices))
@@ -41,6 +43,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/ws", get(ws_upgrade))
         .merge(api)
+        .route("/invite/{code}", get(serve_invite_page))
         .route("/releases", get(serve_releases_index))
         .route("/releases/", get(serve_releases_index))
         .route("/releases/{file}", get(serve_release_file))
@@ -81,6 +84,7 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
         protocol_version: PROTOCOL_VERSION,
         server_name: state.server_name.clone(),
         public_url: state.public_url.clone(),
+        auth_modes: vec!["invite".into(), "passphrase".into()],
     })
 }
 
@@ -123,12 +127,15 @@ async fn inspect_invite(
     Json(req): Json<InspectInviteRequest>,
 ) -> Response {
     match state.store.inspect_invite(&req.code) {
-        Ok((is_pair, member_handle)) => (
+        Ok(info) => (
             StatusCode::OK,
             Json(InspectInviteResponse {
                 server_name: state.server_name.clone(),
-                is_pair,
-                member_handle,
+                is_pair: matches!(info.kind, InviteKind::Pair | InviteKind::Recovery),
+                kind: info.kind,
+                member_handle: info.member_handle,
+                expires_at: info.expires_at,
+                uses_remaining: info.uses_remaining,
             }),
         )
             .into_response(),
@@ -140,11 +147,24 @@ async fn redeem_invite(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RedeemInviteRequest>,
 ) -> Response {
-    match state
-        .store
-        .redeem_invite(&req.code, req.handle.as_deref(), &req.device_label)
-    {
+    match state.store.redeem_invite(
+        &req.code,
+        req.handle.as_deref(),
+        req.passphrase.as_deref(),
+        &req.device_label,
+    ) {
         Ok(res) => {
+            let mut voice_changed = false;
+            for did in &res.revoked_device_ids {
+                if state.hub.disconnect_device(did) {
+                    voice_changed = true;
+                }
+            }
+            if voice_changed {
+                state.hub.broadcast(ServerFrame::VoiceUpdated {
+                    participants: state.hub.voice_participants(),
+                });
+            }
             if res.created_member {
                 state.hub.broadcast(ServerFrame::MemberJoined {
                     member: res.member.clone(),
@@ -159,6 +179,88 @@ async fn redeem_invite(
                 }),
             )
                 .into_response()
+        }
+        Err(err) => error_response(err),
+    }
+}
+
+async fn login_with_passphrase(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LoginRequest>,
+) -> Response {
+    let key = req.handle.trim().trim_start_matches('@').to_ascii_lowercase();
+    let now = chrono::Utc::now().timestamp();
+    {
+        let mut map = state.login_failures.lock().unwrap();
+        let entries = map.entry(key.clone()).or_default();
+        entries.retain(|&ts| now - ts < 300);
+        if entries.len() >= 10 {
+            return error_response(StoreError::TooManyRequests(
+                "rate_limited",
+                "too many failed login attempts — try again in a few minutes".into(),
+            ));
+        }
+    }
+    match state
+        .store
+        .login_with_passphrase(&req.handle, &req.passphrase, &req.device_label)
+    {
+        Ok(res) => {
+            state.login_failures.lock().unwrap().remove(&key);
+            (
+                StatusCode::OK,
+                Json(RedeemInviteResponse {
+                    member: res.member,
+                    device_id: res.device_id,
+                    access_token: res.access_token,
+                }),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            if matches!(err, StoreError::Unauthorized(_, _)) {
+                state
+                    .login_failures
+                    .lock()
+                    .unwrap()
+                    .entry(key)
+                    .or_default()
+                    .push(now);
+            }
+            error_response(err)
+        }
+    }
+}
+
+async fn set_passphrase(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SetPassphraseRequest>,
+) -> Response {
+    let (member, device_id) = match bearer_auth(&state, &headers) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state.store.set_passphrase(
+        &member.id,
+        &device_id,
+        req.current_passphrase.as_deref(),
+        &req.new_passphrase,
+        req.revoke_other_devices,
+    ) {
+        Ok(revoked_ids) => {
+            let mut voice_changed = false;
+            for did in &revoked_ids {
+                if state.hub.disconnect_device(did) {
+                    voice_changed = true;
+                }
+            }
+            if voice_changed {
+                state.hub.broadcast(ServerFrame::VoiceUpdated {
+                    participants: state.hub.voice_participants(),
+                });
+            }
+            StatusCode::NO_CONTENT.into_response()
         }
         Err(err) => error_response(err),
     }
@@ -214,18 +316,22 @@ async fn pair_device(
     } else {
         req.label
     };
-    match state
-        .store
-        .create_invite(MemberKind::User, &label, Some(&member.id), 600)
-    {
+    match state.store.create_invite(
+        MemberKind::User,
+        InviteKind::Pair,
+        &label,
+        Some(&member.id),
+        Some(1),
+        Some(600),
+    ) {
         Ok(inv) => {
-            let invite_url = format!("{}/#invite={}", state.public_url.trim_end_matches('/'), inv.code);
+            let invite_url = format!("{}/invite/{}", state.public_url.trim_end_matches('/'), inv.code);
             (
                 StatusCode::OK,
                 Json(PairDeviceResponse {
                     code: inv.code,
                     invite_url,
-                    expires_at: inv.expires_at,
+                    expires_at: inv.expires_at.unwrap_or(0),
                 }),
             )
                 .into_response()
@@ -421,6 +527,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
             pinned_thread_ids,
             custom_emojis,
             read_states,
+            has_passphrase: state.store.has_passphrase(&member.id).unwrap_or(false),
         },
     )
     .await
@@ -907,7 +1014,8 @@ fn error_code_msg(err: StoreError) -> (String, String) {
         | StoreError::Unauthorized(c, m)
         | StoreError::Forbidden(c, m)
         | StoreError::NotFound(c, m)
-        | StoreError::Conflict(c, m) => (c.into(), m),
+        | StoreError::Conflict(c, m)
+        | StoreError::TooManyRequests(c, m) => (c.into(), m),
         StoreError::Internal(m) => ("internal_error".into(), m),
     }
 }
@@ -985,6 +1093,52 @@ async fn serve_font_file(
         &headers,
     )
     .await
+}
+
+async fn serve_invite_page(
+    State(state): State<Arc<AppState>>,
+    Path(code): Path<String>,
+) -> Response {
+    let base_url = state.public_url.trim_end_matches('/');
+    let clean_code: String = code
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let target = format!("{base_url}/#invite={clean_code}");
+    let esc_name = html_escape(&state.server_name);
+    let esc_target = html_escape(&target);
+    let js_target = serde_json::to_string(&target).unwrap_or_else(|_| "\"/\"".into());
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Join {esc_name} on Vibecord</title>
+<meta property="og:title" content="Join {esc_name} on Vibecord">
+<meta property="og:description" content="Open this invite in Vibecord to join {esc_name}.">
+<meta http-equiv="refresh" content="0;url={esc_target}">
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{ margin:32px; background:#11151c; color:#d8e2f0; font:14px/1.6 system-ui,-apple-system,sans-serif; }}
+  a {{ color:#67d4ff; }}
+</style>
+</head>
+<body>
+<p>Opening invite for <strong>{esc_name}</strong>…</p>
+<p><a href="{esc_target}">Continue to Vibecord</a></p>
+<script>location.replace({js_target});</script>
+</body>
+</html>"#
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Body::from(html))
+        .unwrap()
 }
 
 async fn serve_releases_index(State(state): State<Arc<AppState>>) -> Response {

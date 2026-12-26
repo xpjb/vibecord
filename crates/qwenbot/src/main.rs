@@ -825,6 +825,7 @@ async fn resolve_token(
         .json(&RedeemInviteRequest {
             code: code.trim().to_owned(),
             handle: Some(handle.to_owned()),
+            passphrase: None,
             device_label: format!("bot:{handle}"),
         })
         .send()

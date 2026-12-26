@@ -36,6 +36,7 @@ async fn main() {
             .json(&RedeemInviteRequest {
                 code,
                 handle: Some(handle.clone()),
+                passphrase: None,
                 device_label: "bot-cli".into(),
             })
             .send()

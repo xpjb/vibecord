@@ -5,8 +5,9 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use vibecord_proto::{
     AdminCreateChannelRequest, AdminCreateInviteRequest, AdminCreateInviteResponse, AdminStatus,
-    Channel, ChannelKind, ClientFrame, MemberKind, PairDeviceRequest, PairDeviceResponse,
-    RedeemInviteRequest, RedeemInviteResponse, ServerFrame, UploadAttachmentResponse,
+    Channel, ChannelKind, ClientFrame, InviteKind, LoginRequest, MemberKind, PairDeviceRequest,
+    PairDeviceResponse, RedeemInviteRequest, RedeemInviteResponse, ServerFrame,
+    SetPassphraseRequest, UploadAttachmentResponse,
 };
 use vibecord_server::{
     AppState, ServerConfig, build_admin_router, build_public_router, default_ice_servers,
@@ -96,14 +97,16 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .unwrap();
     assert!(rel_html.contains("Vibecord Releases"));
 
-    // 1. Admin creates user invite, bot invite, and a forum channel.
+    // 1. Admin creates single-use user invite, bot invite, and a forum channel.
     let user_inv: AdminCreateInviteResponse = http
         .post(format!("{adm_url}/admin/api/invites"))
         .json(&AdminCreateInviteRequest {
             kind: MemberKind::User,
+            invite_kind: Some(InviteKind::Join),
             label: "alice".into(),
             target_member_id: None,
-            ttl_hours: Some(24),
+            max_uses: Some(1),
+            ttl_hours: None,
         })
         .send()
         .await
@@ -111,14 +114,28 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .json()
         .await
         .unwrap();
-    assert!(user_inv.invite_url.contains("/#invite="));
+    assert!(user_inv.invite_url.contains("/invite/"));
+    assert_eq!(user_inv.expires_at, None);
+
+    let inv_page = http
+        .get(format!("{pub_url}/invite/{}", user_inv.code))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(inv_page.contains("Join Leeknet on Vibecord"));
+    assert!(inv_page.contains(&format!("/#invite={}", user_inv.code)));
 
     let bot_inv: AdminCreateInviteResponse = http
         .post(format!("{adm_url}/admin/api/invites"))
         .json(&AdminCreateInviteRequest {
             kind: MemberKind::Bot,
+            invite_kind: Some(InviteKind::Join),
             label: "qwenbot".into(),
             target_member_id: None,
+            max_uses: Some(1),
             ttl_hours: Some(24),
         })
         .send()
@@ -143,12 +160,13 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .unwrap();
     assert_eq!(forum.kind, ChannelKind::Forum);
 
-    // 2. Redeem invites once; replay must fail.
+    // 2. Redeem single-use invite once; replay must fail.
     let alice: RedeemInviteResponse = http
         .post(format!("{pub_url}/api/invites/redeem"))
         .json(&RedeemInviteRequest {
             code: user_inv.code.clone(),
             handle: Some("alice".into()),
+            passphrase: None,
             device_label: "laptop".into(),
         })
         .send()
@@ -164,6 +182,7 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .json(&RedeemInviteRequest {
             code: user_inv.code.clone(),
             handle: Some("eve".into()),
+            passphrase: None,
             device_label: "attacker".into(),
         })
         .send()
@@ -176,6 +195,7 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .json(&RedeemInviteRequest {
             code: bot_inv.code,
             handle: Some("qwenbot".into()),
+            passphrase: None,
             device_label: "bot-host".into(),
         })
         .send()
@@ -606,6 +626,7 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         .json(&RedeemInviteRequest {
             code: pair.code,
             handle: None,
+            passphrase: None,
             device_label: "phone".into(),
         })
         .send()
@@ -996,4 +1017,165 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         ServerFrame::Error { code, .. } => assert_eq!(code, "token_revoked"),
         other => panic!("expected token_revoked error, got {other:?}"),
     }
+
+    // 9. Reusable non-expiring invite + passphrase login + passphrase change + recovery reset.
+    let multi_inv: AdminCreateInviteResponse = http
+        .post(format!("{adm_url}/admin/api/invites"))
+        .json(&AdminCreateInviteRequest {
+            kind: MemberKind::User,
+            invite_kind: Some(InviteKind::Join),
+            label: "friends".into(),
+            target_member_id: None,
+            max_uses: None,
+            ttl_hours: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(multi_inv.expires_at, None);
+    assert_eq!(multi_inv.max_uses, None);
+
+    let carol: RedeemInviteResponse = http
+        .post(format!("{pub_url}/api/invites/redeem"))
+        .json(&RedeemInviteRequest {
+            code: multi_inv.code.clone(),
+            handle: Some("carol".into()),
+            passphrase: Some("correct horse battery".into()),
+            device_label: "desktop".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dave: RedeemInviteResponse = http
+        .post(format!("{pub_url}/api/invites/redeem"))
+        .json(&RedeemInviteRequest {
+            code: multi_inv.code.clone(),
+            handle: Some("dave".into()),
+            passphrase: None,
+            device_label: "desktop".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(carol.member.id, dave.member.id);
+
+    // Carol logs in on a 2nd device using handle + passphrase (no invite needed).
+    let bad_login = http
+        .post(format!("{pub_url}/api/auth/login"))
+        .json(&LoginRequest {
+            handle: "carol".into(),
+            passphrase: "wrong passphrase".into(),
+            device_label: "phone".into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_login.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let carol_phone: RedeemInviteResponse = http
+        .post(format!("{pub_url}/api/auth/login"))
+        .json(&LoginRequest {
+            handle: "carol".into(),
+            passphrase: "correct horse battery".into(),
+            device_label: "phone".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(carol_phone.member.id, carol.member.id);
+    assert_ne!(carol_phone.device_id, carol.device_id);
+
+    // Dave (joined without passphrase) sets one later via /api/auth/passphrase.
+    let set_pass = http
+        .post(format!("{pub_url}/api/auth/passphrase"))
+        .bearer_auth(&dave.access_token)
+        .json(&SetPassphraseRequest {
+            current_passphrase: None,
+            new_passphrase: "dave-secret-pass".into(),
+            revoke_other_devices: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_pass.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let dave_phone: RedeemInviteResponse = http
+        .post(format!("{pub_url}/api/auth/login"))
+        .json(&LoginRequest {
+            handle: "dave".into(),
+            passphrase: "dave-secret-pass".into(),
+            device_label: "phone".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dave_phone.member.id, dave.member.id);
+
+    // Recovery link resets Carol's passphrase and revokes her old devices.
+    let rec_inv: AdminCreateInviteResponse = http
+        .post(format!("{adm_url}/admin/api/invites"))
+        .json(&AdminCreateInviteRequest {
+            kind: MemberKind::User,
+            invite_kind: Some(InviteKind::Recovery),
+            label: "recovery:carol".into(),
+            target_member_id: Some(carol.member.id.clone()),
+            max_uses: Some(1),
+            ttl_hours: Some(24),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let carol_recovered: RedeemInviteResponse = http
+        .post(format!("{pub_url}/api/invites/redeem"))
+        .json(&RedeemInviteRequest {
+            code: rec_inv.code,
+            handle: None,
+            passphrase: Some("brand new secret".into()),
+            device_label: "new-laptop".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(carol_recovered.member.id, carol.member.id);
+    // Old device token was revoked by recovery.
+    let old_dev_check = http
+        .get(format!("{pub_url}/api/devices"))
+        .bearer_auth(&carol.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_dev_check.status(), reqwest::StatusCode::UNAUTHORIZED);
+    // New passphrase works.
+    let carol_relogin = http
+        .post(format!("{pub_url}/api/auth/login"))
+        .json(&LoginRequest {
+            handle: "carol".into(),
+            passphrase: "brand new secret".into(),
+            device_label: "tablet".into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(carol_relogin.status(), reqwest::StatusCode::OK);
 }
