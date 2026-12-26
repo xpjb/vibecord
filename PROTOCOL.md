@@ -4,6 +4,7 @@
 **Public HTTP + WebSocket router:** [crates/server/src/public.rs](crates/server/src/public.rs)
 
 This document describes the transport lifecycle and conventions without duplicating field tables from `vibecord-proto`.
+Want a protocol change or addition for a third-party client? Open a PR against [crates/proto/src/lib.rs](crates/proto/src/lib.rs).
 
 ---
 
