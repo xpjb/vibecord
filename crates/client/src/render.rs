@@ -429,7 +429,7 @@ pub struct Selection {
     pub focus: TextPoint,
 }
 
-const INLINE_EMOJI_PLACEHOLDER: &str = "\u{00A0}\u{00A0}\u{00A0}\u{00A0}";
+const INLINE_EMOJI_PLACEHOLDER: &str = "\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}";
 
 struct CachedMarkdown {
     source_hash: u64,
@@ -684,6 +684,7 @@ impl Renderer {
             label: Some("vibenet-image-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
 
@@ -895,6 +896,7 @@ impl Renderer {
         } else {
             (w, h, &rgba[..(w as usize) * (h as usize) * 4])
         };
+        let mip_levels = (w.max(h).ilog2() + 1).max(1);
         let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("vibenet-inline-img"),
             size: wgpu::Extent3d {
@@ -902,32 +904,14 @@ impl Renderer {
                 height: h,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: mip_levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        ctx.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * w),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+        upload_rgba_mips(&ctx.queue, &texture, w, h, pixels, mip_levels);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vibenet-inline-img-bg"),
@@ -969,25 +953,8 @@ impl Renderer {
                     && cached.size == gif.size
                 {
                     let (w, h) = gif.size;
-                    ctx.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &cached.texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        pixels,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(4 * w),
-                            rows_per_image: Some(h),
-                        },
-                        wgpu::Extent3d {
-                            width: w,
-                            height: h,
-                            depth_or_array_layers: 1,
-                        },
-                    );
+                    let mip_levels = (w.max(h).ilog2() + 1).max(1);
+                    upload_rgba_mips(&ctx.queue, &cached.texture, w, h, pixels, mip_levels);
                     updated = true;
                 }
             }
@@ -2066,7 +2033,11 @@ impl Renderer {
             if max_x > min_x && max_y > min_y {
                 let cx = (min_x + max_x) * 0.5;
                 let cy = (min_y + max_y) * 0.5;
-                let side = ((max_y - min_y) * 1.15).max(max_x - min_x);
+                let span_w = max_x - min_x;
+                let pad_x = (span_w * 0.11).max(2.0);
+                let side = (span_w - pad_x * 2.0)
+                    .max(4.0)
+                    .min((max_y - min_y) * 1.18);
                 let box_rect = Rect::new(cx - side * 0.5, cy - side * 0.5, side, side);
                 if let Some(img_size) = self.images.get(att_id).map(|i| i.size) {
                     layer.image_contain(att_id.clone(), box_rect, img_size, [2.0; 4], clip);
@@ -2674,6 +2645,115 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return vec4<f32>(srgb_to_linear(srgb), 1.0);
 }
 "#;
+
+fn upload_rgba_mips(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    w: u32,
+    h: u32,
+    pixels: &[u8],
+    mip_levels: u32,
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * w),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    if mip_levels <= 1 {
+        return;
+    }
+    let mut srgb_to_lin = [0.0f32; 256];
+    for (i, slot) in srgb_to_lin.iter_mut().enumerate() {
+        let c = i as f32 / 255.0;
+        *slot = if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        };
+    }
+    let lin_to_srgb = |l: f32| -> u8 {
+        let c = l.clamp(0.0, 1.0);
+        let s = if c <= 0.0031308 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+    };
+    let mut cur_w = w;
+    let mut cur_h = h;
+    let mut cur = pixels.to_vec();
+    for level in 1..mip_levels {
+        let nw = (cur_w / 2).max(1);
+        let nh = (cur_h / 2).max(1);
+        let mut next = vec![0u8; (nw as usize) * (nh as usize) * 4];
+        for y in 0..nh {
+            let sy0 = (y * 2).min(cur_h - 1);
+            let sy1 = (sy0 + 1).min(cur_h - 1);
+            for x in 0..nw {
+                let sx0 = (x * 2).min(cur_w - 1);
+                let sx1 = (sx0 + 1).min(cur_w - 1);
+                let mut r = 0.0f32;
+                let mut g = 0.0f32;
+                let mut b = 0.0f32;
+                let mut a = 0.0f32;
+                for &(sx, sy) in &[(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)] {
+                    let off = ((sy as usize) * (cur_w as usize) + (sx as usize)) * 4;
+                    let alpha = cur[off + 3] as f32 / 255.0;
+                    r += srgb_to_lin[cur[off] as usize] * alpha;
+                    g += srgb_to_lin[cur[off + 1] as usize] * alpha;
+                    b += srgb_to_lin[cur[off + 2] as usize] * alpha;
+                    a += alpha;
+                }
+                let out = ((y as usize) * (nw as usize) + (x as usize)) * 4;
+                let avg_a = a * 0.25;
+                next[out + 3] = (avg_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                if a > 1e-5 {
+                    let inv = 1.0 / a;
+                    next[out] = lin_to_srgb(r * inv);
+                    next[out + 1] = lin_to_srgb(g * inv);
+                    next[out + 2] = lin_to_srgb(b * inv);
+                }
+            }
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &next,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * nw),
+                rows_per_image: Some(nh),
+            },
+            wgpu::Extent3d {
+                width: nw,
+                height: nh,
+                depth_or_array_layers: 1,
+            },
+        );
+        cur_w = nw;
+        cur_h = nh;
+        cur = next;
+    }
+}
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {

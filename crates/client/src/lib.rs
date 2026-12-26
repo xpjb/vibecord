@@ -21,10 +21,22 @@ use chad::{Config, RedrawMode};
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn run_native() -> Result<(), String> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let icon = image::load_from_memory(include_bytes!("../../../assets/icon-64.png"))
+        .ok()
+        .map(|img| {
+            let rgba = img.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            chad::AppIcon {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            }
+        });
     let cfg = Config {
         title: "Vibecord".into(),
         size: (1220, 780),
         redraw: RedrawMode::OnDemand,
+        icon,
         ..Default::default()
     };
     chad::run(cfg, |ctx| {

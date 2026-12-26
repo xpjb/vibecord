@@ -25,7 +25,7 @@ TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import js
 WASM="$TARGET_DIR/wasm32-unknown-unknown/release/vibenet_client.wasm"
 wasm-bindgen --target web --remove-name-section --remove-producers-section \
     --out-name app --out-dir web-dist/pkg "$WASM"
-cp web/index.html web/app.js web/webrtc.js web-dist/
+cp web/index.html web/app.js web/webrtc.js web/favicon.svg web-dist/
 
 python3 - <<'PY'
 import hashlib, json, pathlib

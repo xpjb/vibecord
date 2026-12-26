@@ -439,6 +439,11 @@ pub enum ClientFrame {
         name: String,
         attachment_id: String,
     },
+    UpdateEmoji {
+        emoji_id: String,
+        name: String,
+        attachment_id: String,
+    },
     DeleteEmoji {
         emoji_id: String,
     },
@@ -541,6 +546,9 @@ pub enum ServerFrame {
         member_id: String,
     },
     EmojiCreated {
+        emoji: CustomEmoji,
+    },
+    EmojiUpdated {
         emoji: CustomEmoji,
     },
     EmojiDeleted {

@@ -874,6 +874,30 @@ async fn full_invite_chat_replies_reactions_forum_voice_and_revoke_flow() {
         other => panic!("expected ReactionUpdated, got {other:?}"),
     }
     let _ = recv_frame(&mut stream_b).await;
+    // Creator can rename/replace custom emoji; broadcast to both peers.
+    sink_a
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientFrame::UpdateEmoji {
+                emoji_id: created_emoji.id.clone(),
+                name: "super_parrot".into(),
+                attachment_id: emoji_att.attachment.id.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_frame(&mut stream_a).await {
+        ServerFrame::EmojiUpdated { emoji } => {
+            assert_eq!(emoji.id, created_emoji.id);
+            assert_eq!(emoji.name, "super_parrot");
+        }
+        other => panic!("expected EmojiUpdated on alice, got {other:?}"),
+    }
+    match recv_frame(&mut stream_b).await {
+        ServerFrame::EmojiUpdated { emoji } => assert_eq!(emoji.name, "super_parrot"),
+        other => panic!("expected EmojiUpdated on bob, got {other:?}"),
+    }
     // Creator can delete; non-creator is rejected.
     sink_b
         .send(WsMessage::Text(

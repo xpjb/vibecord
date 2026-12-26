@@ -1991,6 +1991,107 @@ impl Store {
         })
     }
 
+    pub fn update_custom_emoji(
+        &self,
+        emoji_id: &str,
+        requester_id: &str,
+        raw_name: &str,
+        attachment_id: &str,
+    ) -> Result<CustomEmoji, StoreError> {
+        let name = normalize_emoji_name(raw_name)
+            .map_err(|msg| StoreError::BadRequest("invalid_emoji_name", msg.into()))?;
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT name, creator_id, created_at FROM custom_emojis WHERE id = ?1",
+                params![emoji_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((old_name, creator_id, created_at)) = existing else {
+            return Err(StoreError::NotFound(
+                "emoji_not_found",
+                "custom emoji not found".into(),
+            ));
+        };
+        if creator_id != requester_id {
+            return Err(StoreError::Forbidden(
+                "not_emoji_creator",
+                "only the creator can edit this custom emoji".into(),
+            ));
+        }
+        let att: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT filename, mime, size FROM attachments WHERE id = ?1",
+                params![attachment_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((filename, mime, size)) = att else {
+            return Err(StoreError::NotFound(
+                "attachment_not_found",
+                "emoji image attachment not found".into(),
+            ));
+        };
+        let is_img = mime.starts_with("image/")
+            || matches!(
+                filename
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp"
+            );
+        if !is_img {
+            return Err(StoreError::BadRequest(
+                "invalid_emoji_image",
+                "custom emoji must be an image or GIF".into(),
+            ));
+        }
+        if size > 8 * 1024 * 1024 {
+            return Err(StoreError::BadRequest(
+                "emoji_too_large",
+                "custom emoji image exceeds 8 MiB".into(),
+            ));
+        }
+        if name != old_name {
+            let taken: bool = conn
+                .query_row(
+                    "SELECT 1 FROM custom_emojis WHERE name = ?1 AND id != ?2",
+                    params![name, emoji_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if taken {
+                return Err(StoreError::Conflict(
+                    "emoji_exists",
+                    format!(":{name}: already exists"),
+                ));
+            }
+        }
+        conn.execute(
+            "UPDATE custom_emojis SET name = ?1, attachment_id = ?2 WHERE id = ?3",
+            params![name, attachment_id, emoji_id],
+        )?;
+        if name != old_name {
+            let old_tag = format!(":{old_name}:");
+            let new_tag = format!(":{name}:");
+            let _ = conn.execute(
+                "UPDATE OR IGNORE reactions SET emoji = ?1 WHERE emoji = ?2",
+                params![new_tag, old_tag],
+            );
+        }
+        Ok(CustomEmoji {
+            id: emoji_id.to_owned(),
+            name,
+            attachment_id: attachment_id.to_owned(),
+            creator_id,
+            created_at,
+        })
+    }
+
     pub fn delete_custom_emoji(
         &self,
         emoji_id: &str,

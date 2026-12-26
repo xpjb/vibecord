@@ -39,6 +39,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/", get(serve_index))
         .route("/app.js", get(serve_app_js))
         .route("/webrtc.js", get(serve_webrtc_js))
+        .route("/favicon.svg", get(serve_favicon_svg))
         .route("/pkg/{*file}", get(serve_pkg_file))
         .route("/fonts/{*file}", get(serve_font_file))
         .with_state(state)
@@ -748,6 +749,26 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                                 .send_to(session_id, ServerFrame::Error { code, message });
                         }
                     },
+                    ClientFrame::UpdateEmoji {
+                        emoji_id,
+                        name,
+                        attachment_id,
+                    } => match state.store.update_custom_emoji(
+                        &emoji_id,
+                        &member.id,
+                        &name,
+                        &attachment_id,
+                    ) {
+                        Ok(emoji) => {
+                            state.hub.broadcast(ServerFrame::EmojiUpdated { emoji });
+                        }
+                        Err(err) => {
+                            let (code, message) = error_code_msg(err);
+                            state
+                                .hub
+                                .send_to(session_id, ServerFrame::Error { code, message });
+                        }
+                    },
                     ClientFrame::DeleteEmoji { emoji_id } => {
                         match state.store.delete_custom_emoji(&emoji_id, &member.id) {
                             Ok(()) => {
@@ -833,6 +854,16 @@ async fn serve_webrtc_js(State(state): State<Arc<AppState>>, headers: HeaderMap)
         state.web_dir.join("webrtc.js"),
         "text/javascript; charset=utf-8",
         "no-cache",
+        &headers,
+    )
+    .await
+}
+
+async fn serve_favicon_svg(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    serve_static_file(
+        state.web_dir.join("favicon.svg"),
+        "image/svg+xml",
+        "public, max-age=3600",
         &headers,
     )
     .await

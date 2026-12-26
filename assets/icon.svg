@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="512" height="512">
+  <defs>
+    <mask id="vc_can_cut" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+      <rect width="100" height="100" fill="white"/>
+      <g transform="translate(0 -3.00)">
+        <g transform="rotate(-17 14.90 49.20)">
+          <path d="M 13.90 30.20 H 20.40 Q 23.90 30.20 23.90 33.70 V 62.70 Q 23.90 66.20 20.40 66.20 H 13.90 C 6.90 66.20 3.90 56.70 3.90 48.20 C 3.90 39.70 6.90 30.20 13.90 30.20 Z" fill="black" stroke="black" stroke-width="4.5" stroke-linejoin="round"/>
+        </g>
+        <g transform="rotate(17 85.10 49.20)">
+          <path d="M 86.10 30.20 H 79.60 Q 76.10 30.20 76.10 33.70 V 62.70 Q 76.10 66.20 79.60 66.20 H 86.10 C 93.10 66.20 96.10 56.70 96.10 48.20 C 96.10 39.70 93.10 30.20 86.10 30.20 Z" fill="black" stroke="black" stroke-width="4.5" stroke-linejoin="round"/>
+        </g>
+      </g>
+    </mask>
+  </defs>
+  <g mask="url(#vc_can_cut)">
+    <g transform="translate(0 -3.00)">
+      <path d="M 18 40 C 16 29.5, 22 27.5, 31 27.5 C 37.5 27.5, 41 30.5, 43.5 36.5 L 50 52 L 56.5 36.5 C 59 30.5, 62.5 27.5, 69 27.5 C 78 27.5, 84 29.5, 82 40 C 78 58, 69 75, 61.5 82.5 C 55 89, 45 89, 38.5 82.5 C 31 75, 22 58, 18 40 Z" fill="#52C8FF"/>
+    </g>
+  </g>
+  <g transform="translate(0 -3.00)">
+    <path d="M 9.20 45.00 C 8.70 13, 22 8.5, 50 8.5 C 78 8.5, 91.30 13, 90.80 45.00" fill="none" stroke="#52C8FF" stroke-width="8.6" stroke-linecap="round"/>
+    <g transform="rotate(-17 14.90 49.20)">
+      <path d="M 13.90 30.20 H 20.40 Q 23.90 30.20 23.90 33.70 V 62.70 Q 23.90 66.20 20.40 66.20 H 13.90 C 6.90 66.20 3.90 56.70 3.90 48.20 C 3.90 39.70 6.90 30.20 13.90 30.20 Z" fill="#52C8FF"/>
+    </g>
+    <g transform="rotate(17 85.10 49.20)">
+      <path d="M 86.10 30.20 H 79.60 Q 76.10 30.20 76.10 33.70 V 62.70 Q 76.10 66.20 79.60 66.20 H 86.10 C 93.10 66.20 96.10 56.70 96.10 48.20 C 96.10 39.70 93.10 30.20 86.10 30.20 Z" fill="#52C8FF"/>
+    </g>
+  </g>
+  <path d="M 83.10 61.20 C 83.00 82.60, 75.5 93.00, 63.0 93.00" fill="none" stroke="#52C8FF" stroke-width="6.5" stroke-linecap="round"/>
+  <rect x="50.5" y="87.50" width="16.5" height="11" rx="5.5" fill="#52C8FF"/>
+</svg>

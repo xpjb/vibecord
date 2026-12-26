@@ -1,7 +1,7 @@
 /target
 /web-dist
 /dist
-/assets
+/assets/fonts
 *.db
 *.db-wal
 *.db-shm
