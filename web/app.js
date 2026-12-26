@@ -22,47 +22,63 @@ window.addEventListener("unhandledrejection", (ev) => fail(ev.reason));
 
 function bindVisualViewport() {
   let settleTimer = null;
-  const sync = () => {
-    const vv = window.visualViewport;
-    const canvas = document.querySelector("canvas");
-    // On Android Chrome/Brave, interactive-widget=resizes-content shrinks window.innerHeight
-    // cleanly to the exact keyboard top; forcing vv.height there leaves a ~48dp bottom gap.
-    // On iOS Safari (which ignores interactive-widget), vv.height shrinks well below innerHeight.
-    if (vv && window.innerHeight - vv.height > 80) {
-      const h = `${Math.round(vv.height)}px`;
-      const top = `${Math.round(vv.offsetTop)}px`;
-      document.documentElement.style.height = h;
-      document.body.style.height = h;
-      document.body.style.top = top;
-      if (canvas) {
-        canvas.style.height = h;
-        canvas.style.top = top;
+  let syncing = false;
+  let lastApplied = "";
+  const sync = (fromWindowResize = false) => {
+    if (syncing) return;
+    syncing = true;
+    try {
+      const vv = window.visualViewport;
+      const canvas = document.querySelector("canvas");
+      // On Android Chrome/Brave, interactive-widget=resizes-content shrinks window.innerHeight
+      // cleanly to the exact keyboard top; forcing vv.height there leaves a ~48dp bottom gap.
+      // On iOS Safari (which ignores interactive-widget), vv.height shrinks well below innerHeight.
+      let applied;
+      if (vv && window.innerHeight - vv.height > 80) {
+        const h = `${Math.round(vv.height)}px`;
+        const top = `${Math.round(vv.offsetTop)}px`;
+        applied = `${h}|${top}`;
+        document.documentElement.style.height = h;
+        document.body.style.height = h;
+        document.body.style.top = top;
+        if (canvas) {
+          canvas.style.height = h;
+          canvas.style.top = top;
+        }
+      } else {
+        applied = "full";
+        document.documentElement.style.height = "";
+        document.body.style.height = "";
+        document.body.style.top = "";
+        if (canvas) {
+          canvas.style.height = "100%";
+          canvas.style.top = "0";
+        }
       }
-    } else {
-      document.documentElement.style.height = "";
-      document.body.style.height = "";
-      document.body.style.top = "";
-      if (canvas) {
-        canvas.style.height = "100%";
-        canvas.style.top = "0";
+      window.scrollTo(0, 0);
+      if (!fromWindowResize && applied !== lastApplied) {
+        lastApplied = applied;
+        window.dispatchEvent(new Event("resize"));
+      } else {
+        lastApplied = applied;
       }
+    } finally {
+      syncing = false;
     }
-    window.scrollTo(0, 0);
-    window.dispatchEvent(new Event("resize"));
   };
   const scheduleSync = () => {
-    sync();
+    sync(false);
     if (settleTimer) clearTimeout(settleTimer);
-    settleTimer = setTimeout(sync, 180);
+    settleTimer = setTimeout(() => sync(false), 180);
   };
   if (window.visualViewport) {
     window.visualViewport.addEventListener("resize", scheduleSync);
     window.visualViewport.addEventListener("scroll", scheduleSync);
   }
-  window.addEventListener("resize", sync);
+  window.addEventListener("resize", () => sync(true));
   window.addEventListener("focusin", scheduleSync);
   window.addEventListener("focusout", scheduleSync);
-  sync();
+  sync(true);
 }
 
 async function fetchWithProgress(url, onBytes) {
