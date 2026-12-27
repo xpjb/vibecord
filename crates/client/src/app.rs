@@ -1474,9 +1474,37 @@ impl VibecordApp {
     }
 
     fn open_drop_confirm(&mut self, ctx: &mut Ctx, filename: String, mime: String, bytes: Vec<u8>) {
+        if matches!(self.modal, Some(Modal::Settings { tab: 0, .. })) {
+            self.drag_hover = false;
+            self.open_avatar_crop(ctx, bytes);
+            ctx.request_redraw();
+            return;
+        }
+        if matches!(self.modal, Some(Modal::EmojiManager { .. })) {
+            self.drag_hover = false;
+            self.load_emoji_candidate(ctx, &filename, bytes);
+            ctx.request_redraw();
+            return;
+        }
         if let Err(err) = Self::check_upload_size(bytes.len()) {
             self.drag_hover = false;
             self.set_toast(err);
+            ctx.request_redraw();
+            return;
+        }
+        if matches!(self.modal, Some(Modal::Feedback { .. }))
+            && let Some(profile) = self.store.active_profile().cloned()
+        {
+            self.drag_hover = false;
+            self.upload_target = UploadTarget::Feedback;
+            self.net.send(NetCommand::UploadAttachment {
+                server_url: profile.url,
+                token: profile.access_token,
+                filename,
+                mime,
+                bytes,
+            });
+            self.set_toast("Uploading feedback attachment...".into());
             ctx.request_redraw();
             return;
         }
@@ -2263,9 +2291,7 @@ impl VibecordApp {
                         self.stick_to_bottom = true;
                         self.toast = None;
                         self.enqueue_send_message(key, reply_to, caption, vec![att.id]);
-                    } else if self.upload_target == UploadTarget::Avatar
-                        && matches!(self.modal, Some(Modal::Settings { .. }))
-                    {
+                    } else if self.upload_target == UploadTarget::Avatar {
                         self.upload_target = UploadTarget::Composer;
                         self.ensure_attachment_download(&att);
                         self.net
