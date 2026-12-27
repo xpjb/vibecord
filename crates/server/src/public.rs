@@ -876,6 +876,21 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                             }
                         }
                     }
+                    ClientFrame::UpdateBio { bio } => {
+                        match state.store.update_member_bio(&member.id, &bio) {
+                            Ok(updated) => {
+                                state.hub.broadcast(ServerFrame::MemberUpdated {
+                                    member: updated,
+                                });
+                            }
+                            Err(err) => {
+                                let (code, message) = error_code_msg(err);
+                                state
+                                    .hub
+                                    .send_to(session_id, ServerFrame::Error { code, message });
+                            }
+                        }
+                    }
                     ClientFrame::TogglePinMessage { message_id } => {
                         match state.store.toggle_pin_message(&message_id) {
                             Ok(message) => {

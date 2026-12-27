@@ -301,6 +301,8 @@ enum Modal {
         focused_field: usize,
         handle: Editor,
         handle_status: Option<String>,
+        bio: Editor,
+        bio_status: Option<String>,
         pair_info: Option<PairDeviceResponse>,
         pair_status: Option<String>,
         tr_base_url: Editor,
@@ -309,6 +311,9 @@ enum Modal {
         tr_target_lang: Editor,
         tr_custom_headers: Editor,
         tr_status: Option<(bool, String)>,
+    },
+    MemberProfile {
+        member_id: String,
     },
     Feedback {
         body: Editor,
@@ -475,6 +480,8 @@ pub struct VibecordApp {
     sidebar_motion: ScrollMotion,
     sidebar_open: bool,
     modal: Option<Modal>,
+    feedback_draft_text: String,
+    feedback_draft_attachments: Vec<Attachment>,
     reaction_picker_msg: Option<String>,
     mobile_action_msg: Option<String>,
     touch_selection_active: bool,
@@ -636,6 +643,8 @@ impl VibecordApp {
             modifiers: ModifiersState::empty(),
             hovered_reaction_tooltip: None,
             toast: None,
+            feedback_draft_text: String::new(),
+            feedback_draft_attachments: Vec::new(),
             #[cfg(target_os = "android")]
             android_input_id: 1,
             #[cfg(target_os = "android")]
@@ -2327,6 +2336,8 @@ impl VibecordApp {
                     }
                 }
                 NetEvent::FeedbackSent => {
+                    self.feedback_draft_text.clear();
+                    self.feedback_draft_attachments.clear();
                     let return_connect = match self.modal.take() {
                         Some(Modal::Feedback {
                             return_to_connect, ..
@@ -2936,6 +2947,10 @@ impl VibecordApp {
                         .self_member
                         .as_ref()
                         .is_some_and(|m| m.handle != member.handle);
+                    let bio_changed = self
+                        .self_member
+                        .as_ref()
+                        .is_some_and(|m| m.bio != member.bio);
                     self.self_member = Some(member.clone());
                     self.connected = true;
                     self.conn_state = ConnState::Live;
@@ -2947,12 +2962,18 @@ impl VibecordApp {
                     if let Some(Modal::Settings {
                         handle,
                         handle_status,
+                        bio,
+                        bio_status,
                         ..
                     }) = &mut self.modal
                     {
                         if handle_changed {
                             handle.set(member.handle.clone());
                             *handle_status = Some("Saved".into());
+                        }
+                        if bio_changed || bio_status.as_deref() == Some("Saving...") {
+                            bio.set(member.bio.clone().unwrap_or_default());
+                            *bio_status = Some("Saved".into());
                         }
                     } else if handle_changed {
                         self.set_toast(format!("Handle changed to @{}", member.handle));
@@ -3657,8 +3678,12 @@ impl VibecordApp {
                         "web"
                     } else if cfg!(target_os = "android") {
                         "android"
+                    } else if cfg!(target_os = "windows") {
+                        "windows"
+                    } else if cfg!(target_os = "macos") {
+                        "macos"
                     } else {
-                        "desktop"
+                        "linux"
                     };
                     let attachment_ids = attachments.iter().map(|a| a.id.clone()).collect();
                     *error = None;
@@ -3667,7 +3692,7 @@ impl VibecordApp {
                         server_url,
                         token,
                         body: text,
-                        context: format!("{target} · {ch_ctx}"),
+                        context: format!("{target} v{} · {ch_ctx}", env!("CARGO_PKG_VERSION")),
                         attachment_ids,
                     };
                 }
@@ -3706,6 +3731,7 @@ impl VibecordApp {
                 Modal::ConfirmDelete { message_id, .. } => {
                     action = Action::DeleteMessage(message_id.clone());
                 }
+                Modal::MemberProfile { .. } => {}
                 Modal::AvatarCrop {
                     raw_rgba,
                     img_w,
@@ -4248,6 +4274,34 @@ impl VibecordApp {
             Hit::SaveHandle => {
                 self.submit_modal();
             }
+            Hit::SaveBio => {
+                if let Some(Modal::Settings {
+                    bio, bio_status, ..
+                }) = &mut self.modal
+                {
+                    let trimmed = bio.text.trim().to_owned();
+                    if trimmed.chars().count() > 500 {
+                        *bio_status = Some("Bio must be 500 characters or fewer".into());
+                    } else {
+                        *bio_status = Some("Saving...".into());
+                        self.net
+                            .send(NetCommand::Send(ClientFrame::UpdateBio { bio: trimmed }));
+                    }
+                }
+            }
+            Hit::OpenMemberProfile(member_id) => {
+                if let Some(m) = self.members.get(&member_id) {
+                    if let Some(aid) = m.avatar_attachment_id.clone() {
+                        self.ensure_attachment_id_download(&aid);
+                    }
+                    self.modal = Some(Modal::MemberProfile { member_id });
+                    self.focus = Focus::None;
+                }
+            }
+            Hit::OpenProfileAvatar(att_id) => {
+                self.modal = None;
+                self.open_media_viewer(&att_id);
+            }
             Hit::PickAvatar => {
                 self.pick_and_upload_file(ctx, UploadTarget::Avatar);
             }
@@ -4315,8 +4369,8 @@ impl VibecordApp {
                     _ => None,
                 };
                 self.modal = Some(Modal::Feedback {
-                    body: Editor::multi(""),
-                    attachments: Vec::new(),
+                    body: Editor::multi(self.feedback_draft_text.clone()),
+                    attachments: self.feedback_draft_attachments.clone(),
                     error: None,
                     busy: false,
                     return_to_connect,
@@ -4849,7 +4903,17 @@ impl VibecordApp {
                     self.focus = Focus::ModalField;
                 }
             }
-            Hit::ModalBackdrop | Hit::ModalCancel => {
+            Hit::ModalBackdrop => {
+                let protect_feedback = matches!(
+                    &self.modal,
+                    Some(Modal::Feedback { body, attachments, .. })
+                        if !body.text.trim().is_empty() || !attachments.is_empty()
+                );
+                if !protect_feedback {
+                    self.dismiss_modal();
+                }
+            }
+            Hit::ModalCancel => {
                 self.dismiss_modal();
             }
             Hit::ModalField(idx) => {
@@ -4889,12 +4953,19 @@ impl VibecordApp {
             .as_ref()
             .map(|m| m.handle.clone())
             .unwrap_or_default();
+        let cur_bio = self
+            .self_member
+            .as_ref()
+            .and_then(|m| m.bio.clone())
+            .unwrap_or_default();
         let tr = &self.store.translate;
         self.modal = Some(Modal::Settings {
             tab,
             focused_field: if tab == 0 { 0 } else { 1 },
             handle: Editor::single(cur_handle),
             handle_status: None,
+            bio: Editor::multi(cur_bio),
+            bio_status: None,
             pair_info: None,
             pair_status: None,
             tr_base_url: Editor::single(tr.base_url.clone()),
@@ -4908,6 +4979,13 @@ impl VibecordApp {
     }
 
     fn dismiss_modal(&mut self) -> bool {
+        if let Some(Modal::Feedback {
+            body, attachments, ..
+        }) = &self.modal
+        {
+            self.feedback_draft_text = body.text.clone();
+            self.feedback_draft_attachments = attachments.clone();
+        }
         match &self.modal {
             None => false,
             Some(Modal::ConnectInvite(_)) if self.store.active_profile().is_none() => false,
@@ -5029,9 +5107,11 @@ impl VibecordApp {
                 }
                 Modal::Feedback { .. } => Some((20, true)),
                 Modal::ConfirmUpload { .. } => Some((21, true)),
-                Modal::ConfirmDelete { .. } | Modal::AvatarCrop { .. } => None,
+                Modal::ConfirmDelete { .. }
+                | Modal::AvatarCrop { .. }
+                | Modal::MemberProfile { .. } => None,
                 Modal::Settings { focused_field, .. } => {
-                    Some((25 + (*focused_field as u8).min(5), *focused_field == 5))
+                    Some((25 + (*focused_field as u8).min(6), *focused_field == 5 || *focused_field == 6))
                 }
                 Modal::EmojiManager { .. } => Some((26, false)),
             };
@@ -5366,6 +5446,12 @@ impl VibecordApp {
                 15.0 * s,
                 clip,
             );
+            if !offscreen {
+                self.hit_rects.push((
+                    Hit::OpenMemberProfile(msg.author_id.clone()),
+                    intersect(av_rect, clip),
+                ));
+            }
 
             let hrow = Rect::new(content_x, cy, content_w, 19.0 * s);
             let name_color = if is_self {
@@ -5385,6 +5471,13 @@ impl VibecordApp {
                 false,
                 clip,
             );
+            if !offscreen {
+                let name_hit_rect = Rect::new(content_x, hrow.y, nw.min(content_w), hrow.height);
+                self.hit_rects.push((
+                    Hit::OpenMemberProfile(msg.author_id.clone()),
+                    intersect(name_hit_rect, clip),
+                ));
+            }
             let handle_baseline_y = hrow.y + hrow.height * 0.5 + 0.36 * 13.5 * s;
             let mut mx = content_x + nw + 8.0 * s;
             if is_bot {
@@ -8038,7 +8131,7 @@ impl ChadApp for VibecordApp {
         let chat_scale = self.store.clamped_chat_text_scale();
         let composer_h = if has_stream {
             let probe = Layout::compute(viewport, scale, show_rail, self.sidebar_open, 60.0 * scale);
-            let field_w = (probe.composer.width - 128.0 * scale).max(60.0);
+            let field_w = (probe.composer.width - 170.0 * scale).max(60.0);
             let field_h = self.composer.height(
                 &mut self.renderer,
                 field_w,
@@ -11072,10 +11165,15 @@ impl ChadApp for VibecordApp {
             });
             let mut member_dots: Vec<(Rect, u32)> = Vec::new();
             for m in sorted_members {
-                let row = Rect::new(sb.x + 12.0 * s, y, sb.width - 22.0 * s, 26.0 * s);
+                let row = Rect::new(sb.x + 8.0 * s, y, sb.width - 16.0 * s, 26.0 * s);
+                let hit = Hit::OpenMemberProfile(m.id.clone());
+                if self.controls.is_hovered(&hit) {
+                    layer.rounded(row, [6.0 * s; 4], color(0x1b2434), list_clip);
+                }
+                let inner_x = sb.x + 12.0 * s;
                 let online = self.online_members.contains(&m.id);
                 let av_d = 20.0 * s;
-                let av_r = Rect::new(row.x, row.y + (row.height - av_d) * 0.5, av_d, av_d);
+                let av_r = Rect::new(inner_x, row.y + (row.height - av_d) * 0.5, av_d, av_d);
                 self.paint_avatar(
                     &mut layer,
                     av_r,
@@ -11093,7 +11191,7 @@ impl ChadApp for VibecordApp {
                 let nw = self.renderer.centered_label(
                     &mut layer,
                     &m.handle,
-                    Rect::new(row.x + av_d + 8.0 * s, row.y, row.width - av_d - 46.0 * s, row.height),
+                    Rect::new(inner_x + av_d + 8.0 * s, row.y, sb.width - 22.0 * s - av_d - 46.0 * s, row.height),
                     13.0 * s,
                     color(if online { 0xd8e4f2 } else { 0x6f7e94 }),
                     false,
@@ -11103,7 +11201,7 @@ impl ChadApp for VibecordApp {
                 if m.kind == MemberKind::Bot {
                     let pill_h = 15.0 * s;
                     let pill = Rect::new(
-                        row.x + av_d + 8.0 * s + nw + 6.0 * s,
+                        inner_x + av_d + 8.0 * s + nw + 6.0 * s,
                         row.y + (row.height - pill_h) * 0.5,
                         30.0 * s,
                         pill_h,
@@ -11120,6 +11218,7 @@ impl ChadApp for VibecordApp {
                         list_clip,
                     );
                 }
+                self.hit_rects.push((hit, intersect(row, list_clip)));
                 y += 26.0 * s;
             }
             if !member_dots.is_empty() {
@@ -11390,11 +11489,26 @@ impl ChadApp for VibecordApp {
                             596.0 * s
                         }
                     } else if pair_info.is_some() {
-                        612.0 * s
+                        708.0 * s
                     } else {
-                        532.0 * s
+                        628.0 * s
                     };
                     h.min(layout.screen.height - 24.0 * s)
+                }
+                Modal::MemberProfile { member_id } => {
+                    let bio_h = self
+                        .members
+                        .get(member_id)
+                        .and_then(|m| m.bio.as_deref())
+                        .filter(|b| !b.trim().is_empty())
+                        .map(|b| {
+                            let lines = ((b.chars().count() as f32 / 42.0).ceil()
+                                + b.matches('\n').count() as f32)
+                                .clamp(1.0, 8.0);
+                            lines * 18.0 * s + 16.0 * s
+                        })
+                        .unwrap_or(32.0 * s);
+                    (226.0 * s + bio_h).min(layout.screen.height - 24.0 * s)
                 }
                 Modal::Feedback { attachments, .. } => {
                     let h = if attachments.is_empty() {
@@ -12127,6 +12241,8 @@ impl ChadApp for VibecordApp {
                     focused_field,
                     handle,
                     handle_status,
+                    bio,
+                    bio_status,
                     pair_info,
                     pair_status,
                     tr_base_url,
@@ -12294,6 +12410,56 @@ impl ChadApp for VibecordApp {
                         sy += 18.0 * s;
                     } else {
                         sy += 8.0 * s;
+                    }
+
+                    self.renderer.label(
+                        &mut layer,
+                        "ABOUT ME",
+                        Vec2::new(card.x + pad, sy),
+                        10.5 * s,
+                        color(0x6d7d94),
+                        true,
+                        card,
+                    );
+                    sy += 18.0 * s;
+                    let bio_h = 54.0 * s;
+                    let bio_rect = Rect::new(card.x + pad, sy, field_w, bio_h);
+                    bio.draw(
+                        &mut self.renderer,
+                        &mut layer,
+                        bio_rect,
+                        12.5 * s,
+                        app_focused && self.focus == Focus::ModalField && *focused_field == 6,
+                        "Write a short bio...",
+                        card,
+                    );
+                    self.hit_rects.push((Hit::ModalField(6), bio_rect));
+                    self.paint_button(
+                        &mut layer,
+                        Hit::SaveBio,
+                        Rect::new(card.x + pad + field_w + 8.0 * s, sy, save_w, 34.0 * s),
+                        "Save",
+                        13.0 * s,
+                        true,
+                        card,
+                    );
+                    sy += bio_h + 6.0 * s;
+                    if let Some(st) = bio_status.as_deref()
+                        && !st.is_empty()
+                    {
+                        let ok = st == "Saved" || st == "Saving...";
+                        self.renderer.label(
+                            &mut layer,
+                            st,
+                            Vec2::new(card.x + pad, sy),
+                            11.5 * s,
+                            color(if ok { 0x7be8a8 } else { 0xeb7882 }),
+                            false,
+                            card,
+                        );
+                        sy += 18.0 * s;
+                    } else {
+                        sy += 6.0 * s;
                     }
 
                     self.renderer.label(
@@ -13002,6 +13168,197 @@ impl ChadApp for VibecordApp {
                         13.5 * s,
                         !*busy,
                         true,
+                        card,
+                    );
+                }
+                Modal::MemberProfile { member_id } => {
+                    let member = self.members.get(member_id).cloned();
+                    let is_self = self
+                        .self_member
+                        .as_ref()
+                        .is_some_and(|m| m.id == *member_id);
+                    let online = self.online_members.contains(member_id);
+                    let handle_str = member
+                        .as_ref()
+                        .map(|m| m.handle.clone())
+                        .unwrap_or_else(|| "member".into());
+                    let is_bot = member
+                        .as_ref()
+                        .is_some_and(|m| m.kind == MemberKind::Bot);
+                    let av_id = member.as_ref().and_then(|m| m.avatar_attachment_id.clone());
+                    let bio_text = member
+                        .as_ref()
+                        .and_then(|m| m.bio.clone())
+                        .unwrap_or_default();
+                    let joined = member
+                        .as_ref()
+                        .and_then(|m| chrono::DateTime::from_timestamp(m.created_at, 0))
+                        .map(|dt| dt.format("%Y-%m-%d").to_string())
+                        .unwrap_or_default();
+
+                    let av_d = 96.0 * s;
+                    let av_r = Rect::new(card.x + pad, card.y + pad, av_d, av_d);
+                    if let Some(ref aid) = av_id {
+                        let hit = Hit::OpenProfileAvatar(aid.clone());
+                        if self.controls.is_hovered(&hit) {
+                            layer.rounded(
+                                Rect::new(av_r.x - 2.0 * s, av_r.y - 2.0 * s, av_d + 4.0 * s, av_d + 4.0 * s),
+                                [(av_d + 4.0 * s) * 0.5; 4],
+                                color(0x5bbce8),
+                                card,
+                            );
+                        }
+                        self.hit_rects.push((hit, intersect(av_r, card)));
+                    }
+                    self.paint_avatar(
+                        &mut layer,
+                        av_r,
+                        &handle_str,
+                        av_id.as_deref(),
+                        is_bot,
+                        36.0 * s,
+                        card,
+                    );
+                    let dot_d = 16.0 * s;
+                    let dot_r = Rect::new(
+                        av_r.x + av_d - dot_d + 1.0 * s,
+                        av_r.y + av_d - dot_d + 1.0 * s,
+                        dot_d,
+                        dot_d,
+                    );
+                    let ring_pad = 3.0 * s;
+                    layer.above();
+                    layer.rounded(
+                        Rect::new(
+                            dot_r.x - ring_pad,
+                            dot_r.y - ring_pad,
+                            dot_d + ring_pad * 2.0,
+                            dot_d + ring_pad * 2.0,
+                        ),
+                        [(dot_d + ring_pad * 2.0) * 0.5; 4],
+                        color(0x19202b),
+                        card,
+                    );
+                    layer.rounded(
+                        dot_r,
+                        [dot_d * 0.5; 4],
+                        color(if online { 0x57c985 } else { 0x647388 }),
+                        card,
+                    );
+
+                    let info_x = av_r.x + av_d + 16.0 * s;
+                    let info_w = (card.x + card.width - pad - info_x).max(60.0);
+                    let nw = self.renderer.centered_label_fit(
+                        &mut layer,
+                        &handle_str,
+                        Rect::new(info_x, card.y + pad + 6.0 * s, info_w - if is_bot { 40.0 * s } else { 0.0 }, 24.0 * s),
+                        18.5 * s,
+                        color(0xeff5fc),
+                        true,
+                        false,
+                        card,
+                    );
+                    if is_bot {
+                        let pill = Rect::new(info_x + nw + 8.0 * s, card.y + pad + 9.0 * s, 32.0 * s, 18.0 * s);
+                        layer.rounded(pill, [4.0 * s; 4], color(0x52429c), card);
+                        self.renderer.centered_label(
+                            &mut layer,
+                            "BOT",
+                            pill,
+                            9.5 * s,
+                            color(0xf0ebff),
+                            true,
+                            true,
+                            card,
+                        );
+                    }
+                    self.renderer.label(
+                        &mut layer,
+                        if online { "Online" } else { "Offline" },
+                        Vec2::new(info_x, card.y + pad + 34.0 * s),
+                        12.5 * s,
+                        color(if online { 0x7be8a8 } else { 0x7d90a8 }),
+                        false,
+                        card,
+                    );
+                    if !joined.is_empty() {
+                        self.renderer.label(
+                            &mut layer,
+                            &format!("Joined {joined}"),
+                            Vec2::new(info_x, card.y + pad + 54.0 * s),
+                            11.5 * s,
+                            color(0x7d90a8),
+                            false,
+                            card,
+                        );
+                    }
+                    if av_id.is_some() {
+                        self.renderer.label(
+                            &mut layer,
+                            "Click avatar to view full size",
+                            Vec2::new(info_x, card.y + pad + 74.0 * s),
+                            10.5 * s,
+                            color(0x5f748f),
+                            false,
+                            card,
+                        );
+                    }
+
+                    let mut py = av_r.y + av_d + 18.0 * s;
+                    layer.rect(Rect::new(card.x + pad, py, fw, 1.0), color(0x273245), card);
+                    py += 14.0 * s;
+                    self.renderer.label(
+                        &mut layer,
+                        "ABOUT ME",
+                        Vec2::new(card.x + pad, py),
+                        10.5 * s,
+                        color(0x6d7d94),
+                        true,
+                        card,
+                    );
+                    py += 18.0 * s;
+                    if bio_text.trim().is_empty() {
+                        self.renderer.label(
+                            &mut layer,
+                            "No bio yet.",
+                            Vec2::new(card.x + pad, py),
+                            13.0 * s,
+                            color(0x6e8099),
+                            false,
+                            card,
+                        );
+                    } else {
+                        self.renderer.wrapped_text(
+                            &mut layer,
+                            bio_text.trim(),
+                            Vec2::new(card.x + pad, py),
+                            fw,
+                            13.0 * s,
+                            color(0xd8e5f5),
+                            false,
+                            card,
+                        );
+                    }
+
+                    let btn_y = card.y + card.height - pad - 34.0 * s;
+                    if is_self {
+                        self.paint_button(
+                            &mut layer,
+                            Hit::OpenSettings,
+                            Rect::new(card.x + pad, btn_y, 110.0 * s, 34.0 * s),
+                            "Edit Profile",
+                            12.5 * s,
+                            true,
+                            card,
+                        );
+                    }
+                    self.paint_button(
+                        &mut layer,
+                        Hit::ModalCancel,
+                        Rect::new(card.x + card.width - pad - 88.0 * s, btn_y, 88.0 * s, 34.0 * s),
+                        "Close",
+                        12.5 * s,
+                        false,
                         card,
                     );
                 }
@@ -14549,10 +14906,13 @@ fn active_input_in<'a>(
             }
             Modal::Feedback { body, .. } => Some(body),
             Modal::ConfirmUpload { caption, .. } => Some(caption),
-            Modal::ConfirmDelete { .. } | Modal::AvatarCrop { .. } => None,
+            Modal::ConfirmDelete { .. }
+            | Modal::AvatarCrop { .. }
+            | Modal::MemberProfile { .. } => None,
             Modal::Settings {
                 focused_field,
                 handle,
+                bio,
                 tr_base_url,
                 tr_api_key,
                 tr_model,
@@ -14566,6 +14926,7 @@ fn active_input_in<'a>(
                 3 => Some(tr_model),
                 4 => Some(tr_target_lang),
                 5 => Some(tr_custom_headers),
+                6 => Some(bio),
                 _ => Some(handle),
             },
             Modal::EmojiManager { name, .. } => Some(name),
@@ -14637,6 +14998,7 @@ fn editor_for_hit_in<'a>(
             }
             Modal::Settings {
                 handle,
+                bio,
                 tr_base_url,
                 tr_api_key,
                 tr_model,
@@ -14650,11 +15012,14 @@ fn editor_for_hit_in<'a>(
                 3 => Some(tr_model),
                 4 => Some(tr_target_lang),
                 5 => Some(tr_custom_headers),
+                6 => Some(bio),
                 _ => Some(handle),
             },
             Modal::Feedback { body, .. } => Some(body),
             Modal::ConfirmUpload { caption, .. } => Some(caption),
-            Modal::ConfirmDelete { .. } | Modal::AvatarCrop { .. } => None,
+            Modal::ConfirmDelete { .. }
+            | Modal::AvatarCrop { .. }
+            | Modal::MemberProfile { .. } => None,
             Modal::EmojiManager { name, .. } => Some(name),
             _ => None,
         },

@@ -1152,6 +1152,7 @@ mod tests {
                 kind: MemberKind::User,
                 created_at: 0,
                 avatar_attachment_id: None,
+                bio: None,
             },
         );
         members.insert(
@@ -1162,6 +1163,7 @@ mod tests {
                 kind: MemberKind::Bot,
                 created_at: 0,
                 avatar_attachment_id: None,
+                bio: None,
             },
         );
 

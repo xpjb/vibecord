@@ -137,7 +137,7 @@ impl Editor {
             .0
             .block(&mut renderer.text, renderer.ui_regular, inner.width, size, false)
             .map_or(0.0, |b| renderer.text.measure(b).height_em() * size);
-        (text_h + size * 1.15).clamp(min_h, max_h)
+        (text_h + size * 1.55).clamp(min_h, max_h)
     }
 
     pub fn selection_handles(&self, text: &TextService) -> Vec<(bool, Rect, Rect)> {

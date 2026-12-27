@@ -67,6 +67,8 @@ pub struct Member {
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_attachment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bio: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -546,6 +548,9 @@ pub enum ClientFrame {
     UpdateAvatar {
         #[serde(default)]
         attachment_id: Option<String>,
+    },
+    UpdateBio {
+        bio: String,
     },
     TogglePinMessage {
         message_id: String,

@@ -31,6 +31,7 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
         kind: MemberKind::User,
         created_at: 1_700_000_000,
         avatar_attachment_id: None,
+        bio: None,
     };
     let peer = Member {
         id: "m2".into(),
@@ -38,6 +39,7 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
         kind: MemberKind::User,
         created_at: 1_700_000_000,
         avatar_attachment_id: None,
+        bio: None,
     };
     let bot = Member {
         id: "m3".into(),
@@ -45,6 +47,7 @@ fn headless_paint_walk_renders_modal_chat_bubbles_and_forum() {
         kind: MemberKind::Bot,
         created_at: 1_700_000_000,
         avatar_attachment_id: None,
+        bio: None,
     };
     let channels = vec![
         Channel {

@@ -218,6 +218,10 @@ impl Store {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE members ADD COLUMN bio TEXT",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE threads ADD COLUMN thumbnail_attachment_id TEXT",
             [],
         );
@@ -569,14 +573,14 @@ impl Store {
 
         let mut revoked_device_ids = Vec::new();
         let (member, created_member) = if let Some(member_id) = target_member_id {
-            let row: Option<(String, String, String, i64, Option<i64>, Option<String>)> = tx
+            let row: Option<(String, String, String, i64, Option<i64>, Option<String>, Option<String>)> = tx
                 .query_row(
-                    "SELECT id, handle, kind, created_at, revoked_at, avatar_attachment_id FROM members WHERE id = ?1",
+                    "SELECT id, handle, kind, created_at, revoked_at, avatar_attachment_id, bio FROM members WHERE id = ?1",
                     params![member_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
                 )
                 .optional()?;
-            let (id, handle, mk, created_at, m_revoked, avatar_attachment_id) =
+            let (id, handle, mk, created_at, m_revoked, avatar_attachment_id, bio) =
                 row.ok_or_else(|| StoreError::NotFound("member_not_found", "target member missing".into()))?;
             if m_revoked.is_some() {
                 return Err(StoreError::Forbidden("member_revoked", "member is revoked".into()));
@@ -614,6 +618,7 @@ impl Store {
                     kind: MemberKind::from_str(&mk).unwrap_or(MemberKind::User),
                     created_at,
                     avatar_attachment_id,
+                    bio,
                 },
                 false,
             )
@@ -648,6 +653,7 @@ impl Store {
                     kind,
                     created_at: now,
                     avatar_attachment_id: None,
+                    bio: None,
                 },
                 true,
             )
@@ -713,11 +719,12 @@ impl Store {
             String,
             i64,
             Option<String>,
+            Option<String>,
             Option<i64>,
             Option<String>,
         )> = conn
             .query_row(
-                "SELECT id, handle, kind, created_at, avatar_attachment_id, revoked_at, password_hash
+                "SELECT id, handle, kind, created_at, avatar_attachment_id, bio, revoked_at, password_hash
                  FROM members WHERE handle = ?1",
                 params![normalized],
                 |r| {
@@ -729,11 +736,12 @@ impl Store {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((id, handle, kind_str, created_at, avatar_attachment_id, revoked_at, password_hash)) =
+        let Some((id, handle, kind_str, created_at, avatar_attachment_id, bio, revoked_at, password_hash)) =
             row
         else {
             return Err(StoreError::Unauthorized(
@@ -782,6 +790,7 @@ impl Store {
                 kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
                 created_at,
                 avatar_attachment_id,
+                bio,
             },
             device_id,
             access_token,
@@ -859,9 +868,9 @@ impl Store {
     pub fn authenticate_token(&self, token: &str) -> Result<(Member, String), StoreError> {
         let conn = self.conn.lock().unwrap();
         let token_hash = hash_secret(token.trim());
-        let row: Option<(String, String, String, String, i64, Option<String>, Option<i64>, Option<i64>)> = conn
+        let row: Option<(String, String, String, String, i64, Option<String>, Option<String>, Option<i64>, Option<i64>)> = conn
             .query_row(
-                "SELECT d.id, m.id, m.handle, m.kind, m.created_at, m.avatar_attachment_id, d.revoked_at, m.revoked_at
+                "SELECT d.id, m.id, m.handle, m.kind, m.created_at, m.avatar_attachment_id, m.bio, d.revoked_at, m.revoked_at
                  FROM devices d JOIN members m ON m.id = d.member_id
                  WHERE d.token_hash = ?1",
                 params![token_hash],
@@ -875,12 +884,13 @@ impl Store {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get(8)?,
                     ))
                 },
             )
             .optional()?;
 
-        let (device_id, member_id, handle, kind_str, created_at, avatar_attachment_id, d_revoked, m_revoked) = row
+        let (device_id, member_id, handle, kind_str, created_at, avatar_attachment_id, bio, d_revoked, m_revoked) = row
             .ok_or_else(|| StoreError::Unauthorized("invalid_token", "invalid bearer token".into()))?;
         if d_revoked.is_some() || m_revoked.is_some() {
             return Err(StoreError::Unauthorized("token_revoked", "access has been revoked".into()));
@@ -897,6 +907,7 @@ impl Store {
                 kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
                 created_at,
                 avatar_attachment_id,
+                bio,
             },
             device_id,
         ))
@@ -905,7 +916,7 @@ impl Store {
     pub fn list_active_members(&self) -> Result<Vec<Member>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, handle, kind, created_at, avatar_attachment_id FROM members WHERE revoked_at IS NULL ORDER BY handle ASC",
+            "SELECT id, handle, kind, created_at, avatar_attachment_id, bio FROM members WHERE revoked_at IS NULL ORDER BY handle ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             let kind_str: String = r.get(2)?;
@@ -915,6 +926,7 @@ impl Store {
                 kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
                 created_at: r.get(3)?,
                 avatar_attachment_id: r.get(4)?,
+                bio: r.get(5)?,
             })
         })?;
         let mut out = Vec::new();
@@ -927,7 +939,7 @@ impl Store {
     pub fn list_members_admin(&self, online_ids: &[String]) -> Result<Vec<AdminMemberSummary>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut m_stmt = conn.prepare(
-            "SELECT id, handle, kind, created_at, avatar_attachment_id, revoked_at, password_hash FROM members ORDER BY created_at ASC",
+            "SELECT id, handle, kind, created_at, avatar_attachment_id, bio, revoked_at, password_hash FROM members ORDER BY created_at ASC",
         )?;
         let member_rows = m_stmt.query_map([], |r| {
             let kind_str: String = r.get(2)?;
@@ -938,9 +950,10 @@ impl Store {
                     kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
                     created_at: r.get(3)?,
                     avatar_attachment_id: r.get(4)?,
+                    bio: r.get(5)?,
                 },
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, Option<String>>(6)?.is_some(),
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<String>>(7)?.is_some(),
             ))
         })?;
 
@@ -1013,7 +1026,7 @@ impl Store {
             return Err(StoreError::NotFound("member_not_found", "member not found".into()));
         }
         let member: Member = tx.query_row(
-            "SELECT id, handle, kind, created_at, avatar_attachment_id FROM members WHERE id = ?1",
+            "SELECT id, handle, kind, created_at, avatar_attachment_id, bio FROM members WHERE id = ?1",
             params![member_id],
             |r| {
                 let kind_str: String = r.get(2)?;
@@ -1023,6 +1036,7 @@ impl Store {
                     kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
                     created_at: r.get(3)?,
                     avatar_attachment_id: r.get(4)?,
+                    bio: r.get(5)?,
                 })
             },
         )?;
@@ -1075,7 +1089,7 @@ impl Store {
             return Err(StoreError::NotFound("member_not_found", "member not found".into()));
         }
         let member: Member = tx.query_row(
-            "SELECT id, handle, kind, created_at, avatar_attachment_id FROM members WHERE id = ?1",
+            "SELECT id, handle, kind, created_at, avatar_attachment_id, bio FROM members WHERE id = ?1",
             params![member_id],
             |r| {
                 let kind_str: String = r.get(2)?;
@@ -1085,6 +1099,44 @@ impl Store {
                     kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
                     created_at: r.get(3)?,
                     avatar_attachment_id: r.get(4)?,
+                    bio: r.get(5)?,
+                })
+            },
+        )?;
+        tx.commit()?;
+        Ok(member)
+    }
+
+    pub fn update_member_bio(&self, member_id: &str, raw_bio: &str) -> Result<Member, StoreError> {
+        let trimmed = raw_bio.trim();
+        if trimmed.chars().count() > 500 {
+            return Err(StoreError::BadRequest(
+                "bio_too_long",
+                "bio must be 500 characters or fewer".into(),
+            ));
+        }
+        let stored: Option<&str> = (!trimmed.is_empty()).then_some(trimmed);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let updated = tx.execute(
+            "UPDATE members SET bio = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            params![stored, member_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound("member_not_found", "member not found".into()));
+        }
+        let member: Member = tx.query_row(
+            "SELECT id, handle, kind, created_at, avatar_attachment_id, bio FROM members WHERE id = ?1",
+            params![member_id],
+            |r| {
+                let kind_str: String = r.get(2)?;
+                Ok(Member {
+                    id: r.get(0)?,
+                    handle: r.get(1)?,
+                    kind: MemberKind::from_str(&kind_str).unwrap_or(MemberKind::User),
+                    created_at: r.get(3)?,
+                    avatar_attachment_id: r.get(4)?,
+                    bio: r.get(5)?,
                 })
             },
         )?;
