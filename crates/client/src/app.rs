@@ -5491,6 +5491,7 @@ impl VibecordApp {
         avatar_d: f32,
         font_px: f32,
         grouped: bool,
+        av_top_rel: Option<f32>,
         is_self: bool,
         is_bot: bool,
         has_reply: bool,
@@ -5500,11 +5501,12 @@ impl VibecordApp {
     ) {
         let full_x = row_rect.x + 16.0 * s;
         let full_w = (row_rect.width - 34.0 * s).max(80.0);
-        let content_x = if grouped { full_x } else { row_rect.x + gutter_w };
-        let content_w = if grouped {
-            full_w
-        } else {
+        let beside_av = !grouped || av_top_rel.is_some();
+        let content_x = if beside_av { row_rect.x + gutter_w } else { full_x };
+        let content_w = if beside_av {
             (row_rect.width - gutter_w - 18.0 * s).max(80.0)
+        } else {
+            full_w
         };
 
         if !offscreen {
@@ -5525,7 +5527,7 @@ impl VibecordApp {
             .and_then(|m| m.avatar_attachment_id.clone());
         let chat_scale = self.store.clamped_chat_text_scale();
 
-        let mut cy = row_rect.y + if grouped { 1.0 * s } else { 4.0 * s };
+        let mut cy = row_rect.y + if grouped { 2.0 * s } else { 4.0 * s };
 
         if has_reply {
             let quote_text = msg
@@ -5573,9 +5575,13 @@ impl VibecordApp {
             cy += 22.0 * s;
         }
 
-        let av_bottom = if !grouped { cy + 2.0 * s + avatar_d } else { cy };
-        if !grouped {
-            let av_rect = Rect::new(row_rect.x + 16.0 * s, cy + 2.0 * s, avatar_d, avatar_d);
+        let av_bottom = av_top_rel
+            .map(|top| row_rect.y + top + avatar_d)
+            .unwrap_or(cy);
+        if let Some(top_rel) = av_top_rel
+            && (!grouped || offscreen || is_hovered)
+        {
+            let av_rect = Rect::new(row_rect.x + 16.0 * s, row_rect.y + top_rel, avatar_d, avatar_d);
             self.paint_avatar(
                 layer,
                 av_rect,
@@ -5585,14 +5591,17 @@ impl VibecordApp {
                 (avatar_d * 0.42).max(15.0 * s),
                 clip,
             );
-            if !offscreen {
+            if !offscreen && !grouped {
                 self.hit_rects.push((
                     Hit::OpenMemberProfile(msg.author_id.clone()),
                     intersect(av_rect, clip),
                 ));
             }
+        }
 
-            let hrow = Rect::new(content_x, cy, content_w, 19.0 * s);
+        if !grouped {
+            let head_px = 13.5 * s * chat_scale;
+            let hrow = Rect::new(content_x, cy, content_w, 19.0 * s * chat_scale);
             let name_color = if is_self {
                 0x8fd4f8
             } else if is_bot {
@@ -5604,7 +5613,7 @@ impl VibecordApp {
                 layer,
                 &author_name,
                 hrow,
-                13.5 * s,
+                head_px,
                 color(name_color),
                 true,
                 false,
@@ -5617,14 +5626,14 @@ impl VibecordApp {
                     intersect(name_hit_rect, clip),
                 ));
             }
-            let handle_baseline_y = hrow.y + hrow.height * 0.5 + 0.36 * 13.5 * s;
+            let handle_baseline_y = hrow.y + hrow.height * 0.5 + 0.36 * head_px;
             let mut mx = content_x + nw + 8.0 * s;
             if is_bot {
-                let pill_h = 16.0 * s;
+                let pill_h = 16.0 * s * chat_scale;
                 let pill = Rect::new(
                     mx,
                     hrow.y + (hrow.height - pill_h) * 0.5,
-                    32.0 * s,
+                    32.0 * s * chat_scale,
                     pill_h,
                 );
                 layer.rounded(pill, [4.0 * s; 4], color(0x52429c), clip);
@@ -5632,20 +5641,20 @@ impl VibecordApp {
                     layer,
                     "BOT",
                     pill,
-                    9.5 * s,
+                    9.5 * s * chat_scale,
                     color(0xf0ebff),
                     true,
                     true,
                     clip,
                 );
-                mx += 38.0 * s;
+                mx += 38.0 * s * chat_scale;
             }
             if msg.pinned {
-                let pill_h = 16.0 * s;
+                let pill_h = 16.0 * s * chat_scale;
                 let pill = Rect::new(
                     mx,
                     hrow.y + (hrow.height - pill_h) * 0.5,
-                    44.0 * s,
+                    44.0 * s * chat_scale,
                     pill_h,
                 );
                 layer.rounded(pill, [4.0 * s; 4], color(0x284359), clip);
@@ -5653,13 +5662,13 @@ impl VibecordApp {
                     layer,
                     "PIN",
                     pill,
-                    9.0 * s,
+                    9.0 * s * chat_scale,
                     color(0x9ee0ff),
                     true,
                     true,
                     clip,
                 );
-                mx += 50.0 * s;
+                mx += 50.0 * s * chat_scale;
             }
             let is_pending = msg.id.starts_with("__outbox:");
             let (ts, ts_col) = if is_pending {
@@ -5682,24 +5691,24 @@ impl VibecordApp {
                 mx,
                 (content_w - (mx - content_x)).max(20.0),
                 handle_baseline_y,
-                11.0 * s,
+                11.0 * s * chat_scale,
                 color(ts_col),
                 is_pending,
                 false,
                 clip,
             );
-            cy += 20.0 * s;
+            cy += 20.0 * s * chat_scale;
         }
 
         let mut first_baseline_y: Option<f32> = None;
-        let mut wrapped_full = grouped;
+        let mut wrapped_full = !beside_av;
         if !msg.body.trim().is_empty() {
             let body_px = if is_emoji_only_message(&msg.body, &self.custom_emojis) {
                 font_px * 1.9
             } else {
                 font_px
             };
-            let split_at = if !grouped && body_px == font_px {
+            let split_at = if beside_av && body_px == font_px {
                 self.split_float_body(&msg.body, content_w, body_px, (av_bottom - cy).max(0.0))
             } else {
                 None
@@ -9545,7 +9554,7 @@ impl ChadApp for VibecordApp {
             let picker_msg = self.reaction_picker_msg.clone();
 
             let pad_y = 12.0 * s;
-            let avatar_d = 56.0 * s;
+            let avatar_d = 56.0 * s * chat_scale;
             let gutter_w = 16.0 * s + avatar_d + 12.0 * s;
             let reserve_map = if self.body_max_scroll > 1.0 {
                 minimap_strip_width(body.width, s)
@@ -9564,6 +9573,7 @@ impl ChadApp for VibecordApp {
                 doc_y: f32,
                 row_h: f32,
                 grouped: bool,
+                av_top_rel: Option<f32>,
                 is_self: bool,
                 is_bot: bool,
                 has_reply: bool,
@@ -9571,26 +9581,41 @@ impl ChadApp for VibecordApp {
 
             let mut layouts: Vec<MsgLayout> = Vec::with_capacity(messages.len());
             let mut total_h = pad_y;
+            let mut group_av_top = 0.0f32;
+            let mut group_av_bottom = 0.0f32;
             for (idx, msg) in messages.iter().enumerate() {
                 let has_reply = msg.reply_to.is_some();
                 let grouped = idx > 0
                     && !has_reply
-                    && messages[idx - 1].author_id == msg.author_id
-                    && (msg.created_at - messages[idx - 1].created_at) < 300;
+                    && messages[idx - 1].author_id == msg.author_id;
+                let next_grouped = messages
+                    .get(idx + 1)
+                    .is_some_and(|next| next.reply_to.is_none() && next.author_id == msg.author_id);
                 let is_self = msg.author_id == self_id;
                 let is_bot = self
                     .members
                     .get(&msg.author_id)
                     .is_some_and(|m| m.kind == MemberKind::Bot);
 
-                if idx > 0 {
-                    total_h += if grouped { 0.0 } else { 8.0 * s };
+                if idx > 0 && !grouped {
+                    total_h = total_h.max(group_av_bottom + 4.0 * s) + 8.0 * s;
                 }
                 let doc_y = total_h;
-                let pad_top = if grouped { 1.0 * s } else { 4.0 * s };
-                let pad_bot = if grouped { 1.0 * s } else { 3.0 * s };
+                let pad_top = if grouped { 2.0 * s } else { 4.0 * s };
+                let pad_bot = if grouped { 2.0 * s } else { 2.0 * s };
                 let reply_h = if has_reply { 22.0 * s } else { 0.0 };
-                let head_h = if grouped { 0.0 } else { 20.0 * s };
+                let head_h = if grouped { 0.0 } else { 20.0 * s * chat_scale };
+                if !grouped {
+                    group_av_top = doc_y + pad_top + reply_h + 2.0 * s;
+                    group_av_bottom = group_av_top + avatar_d;
+                }
+                let av_remain = (group_av_bottom - (doc_y + pad_top + reply_h + head_h)).max(0.0);
+                let beside_av = !grouped || av_remain > 1.0;
+                let av_top_rel = if beside_av {
+                    Some(group_av_top - doc_y)
+                } else {
+                    None
+                };
                 let md_h = if msg.body.trim().is_empty() {
                     0.0
                 } else {
@@ -9599,9 +9624,8 @@ impl ChadApp for VibecordApp {
                     } else {
                         font_px
                     };
-                    let eff_w = if grouped { full_w } else { content_w };
-                    let av_remain = (avatar_d + 2.0 * s - head_h).max(0.0);
-                    let mut h = if !grouped && body_px == font_px {
+                    let eff_w = if beside_av { content_w } else { full_w };
+                    let mut h = if beside_av && body_px == font_px {
                         if let Some(split_byte) =
                             self.split_float_body(&msg.body, content_w, body_px, av_remain)
                         {
@@ -9637,7 +9661,7 @@ impl ChadApp for VibecordApp {
                             .map(str::to_owned)
                     {
                         let tr_px = font_px * 0.94;
-                        let tr_w = (content_w - 10.0 * s).max(40.0);
+                        let tr_w = (eff_w - 10.0 * s).max(40.0);
                         h += 2.0 * s
                             + self.renderer.wrapped_text_height(&translated, tr_w, tr_px)
                             + 4.0 * s;
@@ -9645,7 +9669,7 @@ impl ChadApp for VibecordApp {
                     h
                 };
                 let mut att_h = 0.0;
-                let att_w = if grouped || head_h + md_h >= avatar_d + 2.0 * s {
+                let att_w = if !beside_av || doc_y + pad_top + reply_h + head_h + md_h >= group_av_bottom {
                     full_w
                 } else {
                     content_w
@@ -9678,23 +9702,23 @@ impl ChadApp for VibecordApp {
                 } else {
                     msg.reactions.len() as f32 * 34.0 * s + 4.0 * s
                 };
-                let row_h = (pad_top + reply_h + head_h + md_h + att_h + react_h + pad_bot)
-                    .max(if grouped {
-                        18.0 * s
-                    } else {
-                        pad_top + reply_h + avatar_d + 6.0 * s
-                    });
+                let mut row_h = (pad_top + reply_h + head_h + md_h + att_h + react_h + pad_bot)
+                    .max(18.0 * s);
+                if !next_grouped {
+                    row_h = row_h.max((group_av_bottom + 4.0 * s - doc_y).max(0.0));
+                }
                 total_h += row_h;
                 layouts.push(MsgLayout {
                     doc_y,
                     row_h,
                     grouped,
+                    av_top_rel,
                     is_self,
                     is_bot,
                     has_reply,
                 });
             }
-            total_h += pad_y;
+            total_h = total_h.max(group_av_bottom + 4.0 * s) + pad_y;
             self.hovered_reaction_tooltip = None;
 
             let max_scroll = (total_h - body.height).max(0.0);
@@ -9762,7 +9786,11 @@ impl ChadApp for VibecordApp {
                     let row_y = body.y + bottom_anchor + lay.doc_y - self.scroll_y;
                     let row_rect = Rect::new(body.x, row_y, row_w, lay.row_h);
 
-                    if row_rect.y + row_rect.height >= body.y && row_rect.y <= body.y + body.height {
+                    let vis_bottom = row_rect.y
+                        + row_rect.height.max(
+                            lay.av_top_rel.map_or(0.0, |t| t + avatar_d),
+                        );
+                    if vis_bottom >= body.y && row_rect.y <= body.y + body.height {
                         let is_outbox = msg.id.starts_with("__outbox:");
                         if !is_outbox && self.store.translate.enabled {
                             self.translator.observe_visible(
@@ -9789,6 +9817,7 @@ impl ChadApp for VibecordApp {
                             avatar_d,
                             font_px,
                             lay.grouped,
+                            lay.av_top_rel,
                             lay.is_self,
                             lay.is_bot,
                             lay.has_reply,
@@ -10215,7 +10244,7 @@ impl ChadApp for VibecordApp {
                         };
                         let tile_key = |t: u32| {
                             format!(
-                                "mini/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{tex_w}/{t}",
+                                "mini/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{tex_w}/{t}",
                                 msg.id,
                                 msg.edited_at.unwrap_or(0),
                                 msg.body.len(),
@@ -10224,6 +10253,7 @@ impl ChadApp for VibecordApp {
                                 react_total,
                                 emoji_count,
                                 lay.grouped as u8,
+                                lay.av_top_rel.map(f32::to_bits).unwrap_or(0),
                                 att_stamp,
                                 row_w.to_bits(),
                                 s.to_bits(),
@@ -10269,6 +10299,7 @@ impl ChadApp for VibecordApp {
                                     avatar_d,
                                     font_px,
                                     lay.grouped,
+                                    lay.av_top_rel,
                                     lay.is_self,
                                     lay.is_bot,
                                     lay.has_reply,
