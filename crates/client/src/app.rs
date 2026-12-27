@@ -928,6 +928,11 @@ impl VibecordApp {
         self.typing_until.clear();
     }
 
+    pub fn inject_demo_custom_emoji(&mut self, emoji: CustomEmoji) {
+        self.custom_emojis.push(emoji);
+        self.sync_custom_emojis();
+    }
+
     pub fn select_channel_by_index(&mut self, idx: usize) {
         if let Some(ch) = self.channels.get(idx).cloned() {
             self.save_active_draft();
