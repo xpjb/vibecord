@@ -1274,14 +1274,39 @@ async fn serve_release_file(
     let path = state.releases_dir.join(&rel);
     if file == "latest.json" {
         return match fs::read(&path).await {
-            Ok(bytes) => Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-                .header(header::CACHE_CONTROL, "no-cache")
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .header("X-Content-Type-Options", "nosniff")
-                .body(Body::from(bytes))
-                .unwrap(),
+            Ok(bytes) => {
+                let mut h: u64 = 0xcbf29ce484222325;
+                for &b in &bytes {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                let etag = format!("\"{h:016x}\"");
+                let not_modified = headers
+                    .get(header::IF_NONE_MATCH)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| {
+                        v.split(',')
+                            .any(|tag| tag.trim().trim_start_matches("W/") == etag)
+                    });
+                if not_modified {
+                    return Response::builder()
+                        .status(StatusCode::NOT_MODIFIED)
+                        .header(header::ETAG, &etag)
+                        .header(header::CACHE_CONTROL, "no-cache")
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                    .header(header::ETAG, &etag)
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(Body::from(bytes))
+                    .unwrap()
+            }
             Err(_) => StatusCode::NOT_FOUND.into_response(),
         };
     }

@@ -78,6 +78,7 @@ pub enum NetEvent {
         response: RedeemInviteResponse,
     },
     Connected,
+    PingRtt(u32),
     Reconnecting {
         attempt: u32,
         wait_secs: u32,
@@ -243,6 +244,7 @@ mod imp {
                                             );
                                             heartbeat.tick().await;
                                             let mut missed_pongs = 0u8;
+                                            let mut ping_sent: Option<std::time::Instant> = None;
                                             let mut reason = "connection closed".to_owned();
 
                                             loop {
@@ -253,6 +255,7 @@ mod imp {
                                                             break;
                                                         }
                                                         missed_pongs = missed_pongs.saturating_add(1);
+                                                        ping_sent = Some(std::time::Instant::now());
                                                         if out_tx.send(ClientFrame::Ping).is_err() {
                                                             break;
                                                         }
@@ -265,6 +268,12 @@ mod imp {
                                                                 if let Ok(frame) =
                                                                     serde_json::from_str::<ServerFrame>(&text)
                                                                 {
+                                                                    if matches!(frame, ServerFrame::Pong)
+                                                                        && let Some(t0) = ping_sent.take()
+                                                                    {
+                                                                        let ms = t0.elapsed().as_millis().min(9999) as u32;
+                                                                        let _ = ev_tx_c.send(NetEvent::PingRtt(ms));
+                                                                    }
                                                                     let _ = ev_tx_c.send(NetEvent::Frame(frame));
                                                                     waker_c.wake();
                                                                 }

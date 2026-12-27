@@ -44,7 +44,12 @@ pub enum UpdateState {
 
 #[derive(Debug)]
 enum UpdateEvent {
-    CheckDone(Option<UpdateAvailable>),
+    CheckDone {
+        found: Option<UpdateAvailable>,
+        #[cfg(not(target_arch = "wasm32"))]
+        etag: Option<String>,
+        manual: bool,
+    },
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     Progress { version: String, pct: u8 },
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -101,17 +106,133 @@ mod imp {
         waker: Waker,
         state: UpdateState,
         checking: bool,
+        etag: Option<String>,
+        last_check: Option<web_time::Instant>,
         ev_tx: mpsc::Sender<UpdateEvent>,
         ev_rx: mpsc::Receiver<UpdateEvent>,
+    }
+
+    async fn fetch_manifest_if_changed(
+        http: &reqwest::Client,
+        prev_etag: Option<&str>,
+    ) -> (Option<UpdateAvailable>, Option<String>) {
+        let manifest_url = format!("{OFFICIAL_RELEASES_BASE}/latest.json");
+        let mut req = http.get(&manifest_url);
+        if let Some(tag) = prev_etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, tag);
+        }
+        let Ok(resp) = req.send().await else {
+            return (None, prev_etag.map(str::to_owned));
+        };
+        let next_etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+            .or_else(|| prev_etag.map(str::to_owned));
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return (None, next_etag);
+        }
+        if !resp.status().is_success() {
+            return (None, next_etag);
+        }
+        let Ok(manifest) = resp.json::<ReleaseManifest>().await else {
+            return (None, next_etag);
+        };
+        if !is_newer_version(env!("CARGO_PKG_VERSION"), &manifest.version) {
+            return (None, next_etag);
+        }
+        let asset_key = if cfg!(target_os = "windows") {
+            "windows-x86_64"
+        } else if cfg!(target_os = "android") {
+            "android-arm64"
+        } else {
+            "linux-x86_64"
+        };
+        let asset = manifest.assets.get(asset_key);
+        let download_url = asset
+            .map(|a| format!("{OFFICIAL_RELEASES_BASE}/{}", a.file))
+            .unwrap_or_else(|| OFFICIAL_RELEASES_BASE.to_owned());
+        let sha256 = asset
+            .map(|a| a.sha256.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let size = asset.map_or(0, |a| a.size);
+
+        #[cfg(not(target_os = "android"))]
+        let can_self_replace = asset.is_some()
+            && sha256.is_some()
+            && std::env::current_exe().ok().is_some_and(|exe| {
+                let probe = super::sidecar_path(&exe, ".probe");
+                let ok = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&probe)
+                    .is_ok();
+                let _ = std::fs::remove_file(&probe);
+                ok
+            });
+        #[cfg(target_os = "android")]
+        let can_self_replace = false;
+
+        (
+            Some(UpdateAvailable {
+                version: manifest.version,
+                download_url,
+                sha256,
+                size,
+                can_self_replace,
+            }),
+            next_etag,
+        )
     }
 
     impl Updater {
         pub fn new(waker: Waker) -> Self {
             let (ev_tx, ev_rx) = mpsc::channel();
+            #[cfg(not(target_os = "android"))]
+            {
+                let bg_tx = ev_tx.clone();
+                let bg_waker = waker.clone();
+                let _ = std::thread::Builder::new()
+                    .name("vibecord-update-watch".into())
+                    .spawn(move || {
+                        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        else {
+                            return;
+                        };
+                        let Ok(http) = reqwest::Client::builder()
+                            .timeout(std::time::Duration::from_secs(12))
+                            .build()
+                        else {
+                            return;
+                        };
+                        let mut etag: Option<String> = None;
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_secs(300));
+                            let (found, next_etag) =
+                                rt.block_on(fetch_manifest_if_changed(&http, etag.as_deref()));
+                            etag = next_etag;
+                            if let Some(info) = found {
+                                let _ = bg_tx.send(UpdateEvent::CheckDone {
+                                    found: Some(info),
+                                    etag: etag.clone(),
+                                    manual: false,
+                                });
+                                bg_waker.wake();
+                                break;
+                            }
+                        }
+                    });
+            }
             Self {
                 waker,
                 state: UpdateState::Idle,
                 checking: false,
+                etag: None,
+                last_check: None,
                 ev_tx,
                 ev_rx,
             }
@@ -122,77 +243,52 @@ mod imp {
         }
 
         pub fn check_now(&mut self) {
+            self.start_check(false);
+        }
+
+        pub fn check_manual(&mut self) {
+            self.start_check(true);
+        }
+
+        pub fn check_if_stale(&mut self, min_age_secs: u64) {
+            if self
+                .last_check
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(min_age_secs))
+            {
+                return;
+            }
+            self.start_check(false);
+        }
+
+        fn start_check(&mut self, manual: bool) {
             if self.checking || !matches!(self.state, UpdateState::Idle) {
                 return;
             }
             self.checking = true;
+            self.last_check = Some(web_time::Instant::now());
+            let prev_etag = if manual { None } else { self.etag.clone() };
             let tx = self.ev_tx.clone();
             let waker = self.waker.clone();
             let _ = std::thread::Builder::new()
                 .name("vibecord-update-check".into())
                 .spawn(move || {
-                    let found = tokio::runtime::Builder::new_current_thread()
+                    let (found, etag) = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .ok()
                         .and_then(|rt| {
-                            rt.block_on(async move {
-                                let http = reqwest::Client::builder()
-                                    .timeout(std::time::Duration::from_secs(12))
-                                    .build()
-                                    .ok()?;
-                                let manifest_url = format!("{OFFICIAL_RELEASES_BASE}/latest.json");
-                                let resp = http.get(&manifest_url).send().await.ok()?;
-                                if !resp.status().is_success() {
-                                    return None;
-                                }
-                                let manifest = resp.json::<ReleaseManifest>().await.ok()?;
-                                if !is_newer_version(env!("CARGO_PKG_VERSION"), &manifest.version) {
-                                    return None;
-                                }
-                                let asset_key = if cfg!(target_os = "windows") {
-                                    "windows-x86_64"
-                                } else if cfg!(target_os = "android") {
-                                    "android-arm64"
-                                } else {
-                                    "linux-x86_64"
-                                };
-                                let asset = manifest.assets.get(asset_key);
-                                let download_url = asset
-                                    .map(|a| format!("{OFFICIAL_RELEASES_BASE}/{}", a.file))
-                                    .unwrap_or_else(|| OFFICIAL_RELEASES_BASE.to_owned());
-                                let sha256 = asset
-                                    .map(|a| a.sha256.trim().to_owned())
-                                    .filter(|s| !s.is_empty());
-                                let size = asset.map_or(0, |a| a.size);
-
-                                #[cfg(not(target_os = "android"))]
-                                let can_self_replace = asset.is_some()
-                                    && sha256.is_some()
-                                    && std::env::current_exe().ok().is_some_and(|exe| {
-                                        let probe = super::sidecar_path(&exe, ".probe");
-                                        let ok = std::fs::OpenOptions::new()
-                                            .create(true)
-                                            .write(true)
-                                            .truncate(true)
-                                            .open(&probe)
-                                            .is_ok();
-                                        let _ = std::fs::remove_file(&probe);
-                                        ok
-                                    });
-                                #[cfg(target_os = "android")]
-                                let can_self_replace = false;
-
-                                Some(UpdateAvailable {
-                                    version: manifest.version,
-                                    download_url,
-                                    sha256,
-                                    size,
-                                    can_self_replace,
-                                })
-                            })
-                        });
-                    let _ = tx.send(UpdateEvent::CheckDone(found));
+                            let http = reqwest::Client::builder()
+                                .timeout(std::time::Duration::from_secs(12))
+                                .build()
+                                .ok()?;
+                            Some(rt.block_on(fetch_manifest_if_changed(&http, prev_etag.as_deref())))
+                        })
+                        .unwrap_or((None, prev_etag));
+                    let _ = tx.send(UpdateEvent::CheckDone {
+                        found,
+                        etag,
+                        manual,
+                    });
                     waker.wake();
                 });
         }
@@ -345,14 +441,23 @@ mod imp {
 
         pub fn poll(&mut self) -> (bool, Option<String>) {
             let mut changed = false;
-            let mut err_toast = None;
+            let mut toast = None;
             while let Ok(ev) = self.ev_rx.try_recv() {
                 changed = true;
                 match ev {
-                    UpdateEvent::CheckDone(opt) => {
+                    UpdateEvent::CheckDone {
+                        found,
+                        etag,
+                        manual,
+                    } => {
                         self.checking = false;
-                        if let Some(info) = opt {
+                        if etag.is_some() {
+                            self.etag = etag;
+                        }
+                        if let Some(info) = found {
                             self.state = UpdateState::Available(info);
+                        } else if manual {
+                            toast = Some(format!("Up to date (v{})", env!("CARGO_PKG_VERSION")));
                         }
                     }
                     #[cfg(not(target_os = "android"))]
@@ -362,11 +467,11 @@ mod imp {
                     #[cfg(not(target_os = "android"))]
                     UpdateEvent::Failed { info, message } => {
                         self.state = UpdateState::Available(info);
-                        err_toast = Some(message);
+                        toast = Some(message);
                     }
                 }
             }
-            (changed, err_toast)
+            (changed, toast)
         }
     }
 }
@@ -383,6 +488,7 @@ mod imp {
         waker: Waker,
         state: UpdateState,
         checking: bool,
+        last_check: Option<web_time::Instant>,
         events: Rc<RefCell<Vec<UpdateEvent>>>,
     }
 
@@ -392,6 +498,7 @@ mod imp {
                 waker,
                 state: UpdateState::Idle,
                 checking: false,
+                last_check: None,
                 events: Rc::new(RefCell::new(Vec::new())),
             }
         }
@@ -401,10 +508,29 @@ mod imp {
         }
 
         pub fn check_now(&mut self) {
+            self.start_check(false);
+        }
+
+        pub fn check_manual(&mut self) {
+            self.start_check(true);
+        }
+
+        pub fn check_if_stale(&mut self, min_age_secs: u64) {
+            if self
+                .last_check
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(min_age_secs))
+            {
+                return;
+            }
+            self.start_check(false);
+        }
+
+        fn start_check(&mut self, manual: bool) {
             if self.checking || !matches!(self.state, UpdateState::Idle) {
                 return;
             }
             self.checking = true;
+            self.last_check = Some(web_time::Instant::now());
             let events = self.events.clone();
             let waker = self.waker.clone();
             wasm_bindgen_futures::spawn_local(async move {
@@ -432,7 +558,10 @@ mod imp {
                     })
                 }
                 .await;
-                events.borrow_mut().push(UpdateEvent::CheckDone(found));
+                events.borrow_mut().push(UpdateEvent::CheckDone {
+                    found,
+                    manual,
+                });
                 waker.wake();
             });
         }
@@ -448,15 +577,18 @@ mod imp {
 
         pub fn poll(&mut self) -> (bool, Option<String>) {
             let mut changed = false;
+            let mut toast = None;
             for ev in self.events.borrow_mut().drain(..) {
                 changed = true;
-                let UpdateEvent::CheckDone(opt) = ev;
+                let UpdateEvent::CheckDone { found, manual, .. } = ev;
                 self.checking = false;
-                if let Some(info) = opt {
+                if let Some(info) = found {
                     self.state = UpdateState::Available(info);
+                } else if manual {
+                    toast = Some(format!("Up to date (v{})", env!("CARGO_PKG_VERSION")));
                 }
             }
-            (changed, None)
+            (changed, toast)
         }
     }
 }

@@ -416,6 +416,7 @@ pub struct VibecordApp {
     server_name: String,
     connected: bool,
     conn_state: ConnState,
+    ping_rtt_ms: Option<u32>,
     status_line: String,
     self_member: Option<Member>,
     self_device_id: Option<String>,
@@ -524,6 +525,7 @@ pub struct VibecordApp {
     touch: Option<TouchDrag>,
     modifiers: ModifiersState,
     hovered_reaction_tooltip: Option<(Rect, String)>,
+    hovered_status_tooltip: Option<(Rect, String)>,
     toast: Option<(String, f64)>,
     #[cfg(target_os = "android")]
     android_input_id: u64,
@@ -564,6 +566,7 @@ impl VibecordApp {
             server_name: "Vibecord".into(),
             connected: false,
             conn_state: ConnState::Offline("Disconnected".into()),
+            ping_rtt_ms: None,
             status_line: "Disconnected".into(),
             self_member: None,
             self_device_id: None,
@@ -667,6 +670,7 @@ impl VibecordApp {
             touch: None,
             modifiers: ModifiersState::empty(),
             hovered_reaction_tooltip: None,
+            hovered_status_tooltip: None,
             toast: None,
             feedback_draft_text: String::new(),
             feedback_draft_attachments: Vec::new(),
@@ -2234,15 +2238,21 @@ impl VibecordApp {
                 }
                 NetEvent::Connected => {
                     self.conn_state = ConnState::Connecting;
+                    self.ping_rtt_ms = None;
                     self.status_line = "Authenticating...".into();
+                }
+                NetEvent::PingRtt(ms) => {
+                    self.ping_rtt_ms = Some(ms);
                 }
                 NetEvent::Reconnecting { attempt, wait_secs } => {
                     self.connected = false;
+                    self.ping_rtt_ms = None;
                     self.conn_state = ConnState::Reconnecting { attempt, wait_secs };
                     self.status_line = format!("Reconnecting in {wait_secs}s...");
                 }
                 NetEvent::Disconnected(reason) => {
                     self.connected = false;
+                    self.ping_rtt_ms = None;
                     self.loading_older.clear();
                     self.conn_state = ConnState::Offline(reason.clone());
                     self.status_line = reason;
@@ -2584,6 +2594,7 @@ impl VibecordApp {
                 }
                 self.connected = true;
                 self.conn_state = ConnState::Live;
+                self.updater.check_if_stale(60);
                 self.status_line = format!("Connected as {}", member.handle);
                 let is_user = member.kind == MemberKind::User;
                 self.self_member = Some(member);
@@ -4604,12 +4615,26 @@ impl VibecordApp {
             Hit::DismissToast => {
                 self.toast = None;
             }
-            Hit::Reconnect => {
-                if self.store.active_profile().is_some() {
+            Hit::ConnStatus => {
+                if !matches!(self.conn_state, ConnState::Live)
+                    && self.store.active_profile().is_some()
+                {
                     self.conn_state = ConnState::Connecting;
+                    self.ping_rtt_ms = None;
                     self.status_line = "Reconnecting...".into();
                     self.net.send(NetCommand::ReconnectNow);
                 }
+            }
+            Hit::Reconnect => {
+                if self.store.active_profile().is_some() {
+                    self.conn_state = ConnState::Connecting;
+                    self.ping_rtt_ms = None;
+                    self.status_line = "Reconnecting...".into();
+                    self.net.send(NetCommand::ReconnectNow);
+                }
+            }
+            Hit::CheckUpdate => {
+                self.updater.check_manual();
             }
             Hit::TriggerUpdate => {
                 if let Some(msg) = self.updater.trigger() {
@@ -5401,6 +5426,13 @@ impl VibecordApp {
             match hit_test(&self.hit_rects, self.cursor) {
                 Some(Hit::Composer | Hit::ModalField(_) | Hit::ForumPostField(_)) => {
                     CursorIcon::Text
+                }
+                Some(Hit::ConnStatus) => {
+                    if matches!(self.conn_state, ConnState::Live) {
+                        CursorIcon::Default
+                    } else {
+                        CursorIcon::Pointer
+                    }
                 }
                 Some(Hit::AvatarCropStage) => CursorIcon::Grab,
                 Some(Hit::ModalCard | Hit::ModalBackdrop) => CursorIcon::Default,
@@ -6781,7 +6813,9 @@ impl ChadApp for VibecordApp {
         match event {
             WindowEvent::CloseRequested => ctx.exit(),
             WindowEvent::Focused(focused) => {
-                if !focused {
+                if *focused {
+                    self.updater.check_if_stale(60);
+                } else {
                     self.touch = None;
                     self.touch_fling.cancel();
                     self.controls.press(None);
@@ -8796,178 +8830,135 @@ impl ChadApp for VibecordApp {
             0.0
         };
         let mut header_rx = layout.header.x + layout.header.width - fb_d - web_dl_w - 22.0 * s;
-        if self.store.active_profile().is_some() || self.connected {
-            let (dot_col, pill_bg, border_col, text_col, label, clickable) = match &self.conn_state {
+        self.hovered_status_tooltip = None;
+        let conn_dot_info = |conn: &ConnState, rtt: Option<u32>| -> (u32, String) {
+            match conn {
                 ConnState::Live => (
                     0x3cc47c,
-                    0x142620,
-                    0x244939,
-                    0x8fe0b3,
-                    if layout.compact { String::new() } else { "Live".into() },
-                    false,
-                ),
-                ConnState::Connecting => (
-                    0xe5a93b,
-                    0x282113,
-                    0x4f3f1d,
-                    0xf2cc7e,
-                    if layout.compact { "Sync".into() } else { "Connecting...".into() },
-                    true,
-                ),
-                ConnState::Reconnecting { wait_secs, .. } => (
-                    0xe5a93b,
-                    0x282113,
-                    0x4f3f1d,
-                    0xf2cc7e,
-                    if layout.compact {
-                        format!("{wait_secs}s")
-                    } else {
-                        format!("Reconnecting ({wait_secs}s)")
+                    match rtt {
+                        Some(ms) => format!("Connected · {ms} ms"),
+                        None => "Connected".into(),
                     },
-                    true,
                 ),
-                ConnState::Offline(_) => (
+                ConnState::Connecting => (0xe5a93b, "Connecting...".into()),
+                ConnState::Reconnecting { attempt, wait_secs } => (
+                    0xe5a93b,
+                    format!("Reconnecting in {wait_secs}s (attempt {attempt}) · Click to retry"),
+                ),
+                ConnState::Offline(reason) => (
                     0xe55b67,
-                    0x2b161b,
-                    0x572630,
-                    0xf59ea6,
-                    if layout.compact { "Offline".into() } else { "Offline · Retry".into() },
-                    true,
+                    if reason.trim().is_empty() {
+                        "Offline · Click to retry".into()
+                    } else {
+                        format!("Offline: {reason} · Click to retry")
+                    },
                 ),
-            };
-            let dot_d = 7.0 * s;
-            let text_w = if label.is_empty() {
-                0.0
-            } else {
-                self.renderer.measure_text(&label, 11.0 * s, true).x
-            };
-            let pill_w = if label.is_empty() {
-                22.0 * s
-            } else {
-                dot_d + text_w + 18.0 * s
-            };
-            let pill_h = 22.0 * s;
-            header_rx -= pill_w;
-            let pill = Rect::new(
+            }
+        };
+        if layout.sidebar.width <= 0.0 && (self.store.active_profile().is_some() || self.connected) {
+            let (dot_col, tip) = conn_dot_info(&self.conn_state, self.ping_rtt_ms);
+            let dot_d = 9.0 * s;
+            let hit_sz = 22.0 * s;
+            header_rx -= hit_sz;
+            let hit_r = Rect::new(
                 header_rx,
-                layout.header.y + (layout.header.height - pill_h) * 0.5,
-                pill_w,
-                pill_h,
+                layout.header.y + (layout.header.height - hit_sz) * 0.5,
+                hit_sz,
+                hit_sz,
             );
-            layer.rounded(pill, [11.0 * s; 4], color(border_col), layout.header);
             layer.rounded(
-                Rect::new(pill.x + 1.0, pill.y + 1.0, pill.width - 2.0, pill.height - 2.0),
-                [10.0 * s; 4],
-                color(pill_bg),
-                layout.header,
-            );
-            let dot_x = if label.is_empty() {
-                pill.x + (pill.width - dot_d) * 0.5
-            } else {
-                pill.x + 7.0 * s
-            };
-            layer.rounded(
-                Rect::new(dot_x, pill.y + (pill.height - dot_d) * 0.5, dot_d, dot_d),
+                Rect::new(
+                    hit_r.x + (hit_r.width - dot_d) * 0.5,
+                    hit_r.y + (hit_r.height - dot_d) * 0.5,
+                    dot_d,
+                    dot_d,
+                ),
                 [dot_d * 0.5; 4],
                 color(dot_col),
                 layout.header,
             );
-            if !label.is_empty() {
-                self.renderer.centered_label(
-                    &mut layer,
-                    &label,
-                    Rect::new(dot_x + dot_d + 5.0 * s, pill.y, text_w + 4.0 * s, pill.height),
-                    11.0 * s,
-                    color(text_col),
-                    true,
-                    false,
-                    intersect(pill, layout.header),
-                );
+            let clipped = intersect(hit_r, layout.header);
+            if self.controls.is_hovered(&Hit::ConnStatus) {
+                self.hovered_status_tooltip = Some((clipped, tip));
             }
-            if clickable {
-                self.hit_rects.push((Hit::Reconnect, intersect(pill, layout.header)));
-            }
-            header_rx -= 8.0 * s;
+            self.hit_rects.push((Hit::ConnStatus, clipped));
+            header_rx -= 6.0 * s;
         }
-        match self.updater.state().clone() {
-            UpdateState::Idle => {}
-            UpdateState::Available(info) => {
-                let upd_label = if cfg!(target_arch = "wasm32") {
-                    if layout.compact {
+        if layout.sidebar.width <= 0.0 {
+            match self.updater.state().clone() {
+                UpdateState::Idle => {}
+                UpdateState::Available(info) => {
+                    let upd_label = if cfg!(target_arch = "wasm32") {
                         "Refresh".to_owned()
                     } else {
-                        format!("Refresh v{}", info.version)
-                    }
-                } else if layout.compact {
-                    format!("v{}", info.version)
-                } else {
-                    format!("Update v{}", info.version)
-                };
-                let pill_h = 24.0 * s;
-                let pill_w = self.renderer.measure_text(&upd_label, 11.0 * s, true).x + 18.0 * s;
-                header_rx -= pill_w;
-                let ur = Rect::new(
-                    header_rx,
-                    layout.header.y + (layout.header.height - pill_h) * 0.5,
-                    pill_w,
-                    pill_h,
-                );
-                let hit = Hit::TriggerUpdate;
-                let hov = self.controls.is_hovered(&hit);
-                layer.rounded(
-                    ur,
-                    [12.0 * s; 4],
-                    color(if hov { 0x57eb95 } else { 0x35b86e }),
-                    layout.header,
-                );
-                layer.rounded(
-                    Rect::new(ur.x + 1.0, ur.y + 1.0, ur.width - 2.0, ur.height - 2.0),
-                    [11.0 * s; 4],
-                    color(if hov { 0x1d4f34 } else { 0x143b27 }),
-                    layout.header,
-                );
-                self.renderer.centered_label(
-                    &mut layer,
-                    &upd_label,
-                    ur,
-                    11.0 * s,
-                    color(0xc8ffe0),
-                    true,
-                    true,
-                    intersect(ur, layout.header),
-                );
-                self.hit_rects.push((hit, intersect(ur, layout.header)));
-                header_rx -= 8.0 * s;
-            }
-            UpdateState::Downloading { pct, .. } => {
-                let upd_label = format!("Updating {pct}%");
-                let pill_h = 24.0 * s;
-                let pill_w = self.renderer.measure_text(&upd_label, 11.0 * s, true).x + 18.0 * s;
-                header_rx -= pill_w;
-                let ur = Rect::new(
-                    header_rx,
-                    layout.header.y + (layout.header.height - pill_h) * 0.5,
-                    pill_w,
-                    pill_h,
-                );
-                layer.rounded(ur, [12.0 * s; 4], color(0x3b8ec2), layout.header);
-                layer.rounded(
-                    Rect::new(ur.x + 1.0, ur.y + 1.0, ur.width - 2.0, ur.height - 2.0),
-                    [11.0 * s; 4],
-                    color(0x16364d),
-                    layout.header,
-                );
-                self.renderer.centered_label(
-                    &mut layer,
-                    &upd_label,
-                    ur,
-                    11.0 * s,
-                    color(0xd8f3ff),
-                    true,
-                    true,
-                    intersect(ur, layout.header),
-                );
-                header_rx -= 8.0 * s;
+                        format!("v{}", info.version)
+                    };
+                    let pill_h = 22.0 * s;
+                    let pill_w = self.renderer.measure_text(&upd_label, 11.0 * s, true).x + 16.0 * s;
+                    header_rx -= pill_w;
+                    let ur = Rect::new(
+                        header_rx,
+                        layout.header.y + (layout.header.height - pill_h) * 0.5,
+                        pill_w,
+                        pill_h,
+                    );
+                    let hit = Hit::TriggerUpdate;
+                    let hov = self.controls.is_hovered(&hit);
+                    layer.rounded(
+                        ur,
+                        [11.0 * s; 4],
+                        color(if hov { 0x57eb95 } else { 0x35b86e }),
+                        layout.header,
+                    );
+                    layer.rounded(
+                        Rect::new(ur.x + 1.0, ur.y + 1.0, ur.width - 2.0, ur.height - 2.0),
+                        [10.0 * s; 4],
+                        color(if hov { 0x1d4f34 } else { 0x143b27 }),
+                        layout.header,
+                    );
+                    self.renderer.centered_label(
+                        &mut layer,
+                        &upd_label,
+                        ur,
+                        11.0 * s,
+                        color(0xc8ffe0),
+                        true,
+                        true,
+                        intersect(ur, layout.header),
+                    );
+                    self.hit_rects.push((hit, intersect(ur, layout.header)));
+                    header_rx -= 6.0 * s;
+                }
+                UpdateState::Downloading { pct, .. } => {
+                    let upd_label = format!("{pct}%");
+                    let pill_h = 22.0 * s;
+                    let pill_w = self.renderer.measure_text(&upd_label, 11.0 * s, true).x + 16.0 * s;
+                    header_rx -= pill_w;
+                    let ur = Rect::new(
+                        header_rx,
+                        layout.header.y + (layout.header.height - pill_h) * 0.5,
+                        pill_w,
+                        pill_h,
+                    );
+                    layer.rounded(ur, [11.0 * s; 4], color(0x3b8ec2), layout.header);
+                    layer.rounded(
+                        Rect::new(ur.x + 1.0, ur.y + 1.0, ur.width - 2.0, ur.height - 2.0),
+                        [10.0 * s; 4],
+                        color(0x16364d),
+                        layout.header,
+                    );
+                    self.renderer.centered_label(
+                        &mut layer,
+                        &upd_label,
+                        ur,
+                        11.0 * s,
+                        color(0xd8f3ff),
+                        true,
+                        true,
+                        intersect(ur, layout.header),
+                    );
+                    header_rx -= 6.0 * s;
+                }
             }
         }
         if let Some(stream_key) = self.active_stream_key() {
@@ -9034,53 +9025,6 @@ impl ChadApp for VibecordApp {
             }
             self.hit_rects.push((hit, intersect(pr, layout.header)));
             header_rx -= 6.0 * s;
-
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.store.translate.is_configured() {
-                let tr_on = self.store.translate.enabled;
-                let tr_label = if layout.compact {
-                    "TR"
-                } else if tr_on {
-                    "TR · ON"
-                } else {
-                    "TR"
-                };
-                let tr_h = 26.0 * s;
-                let tr_w = self.renderer.measure_text(tr_label, 11.0 * s, true).x + 16.0 * s;
-                header_rx -= tr_w;
-                let tr_rect = Rect::new(
-                    header_rx,
-                    layout.header.y + (layout.header.height - tr_h) * 0.5,
-                    tr_w,
-                    tr_h,
-                );
-                let tr_hit = Hit::ToggleTranslate;
-                let tr_hov = self.controls.is_hovered(&tr_hit);
-                layer.rounded(
-                    tr_rect,
-                    [7.0 * s; 4],
-                    color(if tr_on { 0x3b8ec2 } else if tr_hov { 0x324661 } else { 0x263345 }),
-                    layout.header,
-                );
-                layer.rounded(
-                    Rect::new(tr_rect.x + 1.0, tr_rect.y + 1.0, tr_rect.width - 2.0, tr_rect.height - 2.0),
-                    [6.0 * s; 4],
-                    color(if tr_on { 0x1b4563 } else if tr_hov { 0x212f42 } else { 0x161f2c }),
-                    layout.header,
-                );
-                self.renderer.centered_label(
-                    &mut layer,
-                    tr_label,
-                    tr_rect,
-                    11.0 * s,
-                    color(if tr_on { 0xa8e4ff } else { 0x9bb0c9 }),
-                    true,
-                    true,
-                    intersect(tr_rect, layout.header),
-                );
-                self.hit_rects.push((tr_hit, intersect(tr_rect, layout.header)));
-                header_rx -= 6.0 * s;
-            }
         }
         if let Some(th) = &active_th {
             let is_pinned_th = self.pinned_thread_ids.iter().any(|id| id == &th.id);
@@ -11149,26 +11093,150 @@ impl ChadApp for VibecordApp {
                     .map(|p| p.name.clone())
                     .unwrap_or_else(|| "Vibecord".into())
             };
-            self.renderer.centered_label(
+            let has_conn = self.store.active_profile().is_some() || self.connected;
+            let title_max_w = sb.width - if has_conn { 44.0 * s } else { 28.0 * s };
+            let title_measured = self.renderer.measure_text(&srv_title, 15.0 * s, true).x;
+            self.renderer.centered_label_fit(
                 &mut layer,
                 &srv_title,
-                Rect::new(sb.x + 14.0 * s, sb.y + 6.0 * s, sb.width - 28.0 * s, 22.0 * s),
+                Rect::new(sb.x + 14.0 * s, sb.y + 6.0 * s, title_max_w.max(30.0), 22.0 * s),
                 15.0 * s,
                 color(0xeef4fc),
                 true,
                 false,
                 sb,
             );
-            self.renderer.centered_label(
-                &mut layer,
-                concat!("Vibecord v", env!("CARGO_PKG_VERSION")),
-                Rect::new(sb.x + 14.0 * s, sb.y + 27.0 * s, sb.width - 28.0 * s, 15.0 * s),
-                10.5 * s,
-                color(0x6d7d94),
-                false,
-                false,
-                sb,
-            );
+            if has_conn {
+                let (dot_col, tip) = conn_dot_info(&self.conn_state, self.ping_rtt_ms);
+                let dot_d = 9.0 * s;
+                let hit_sz = 20.0 * s;
+                let dot_cx = (sb.x + 14.0 * s + title_measured.min(title_max_w) + 12.0 * s)
+                    .min(sb.x + sb.width - 14.0 * s - dot_d * 0.5);
+                let dot_cy = sb.y + 6.0 * s + 11.0 * s;
+                layer.rounded(
+                    Rect::new(dot_cx - dot_d * 0.5, dot_cy - dot_d * 0.5, dot_d, dot_d),
+                    [dot_d * 0.5; 4],
+                    color(dot_col),
+                    sb,
+                );
+                let hit_r = intersect(
+                    Rect::new(dot_cx - hit_sz * 0.5, dot_cy - hit_sz * 0.5, hit_sz, hit_sz),
+                    sb,
+                );
+                if self.controls.is_hovered(&Hit::ConnStatus) {
+                    self.hovered_status_tooltip = Some((hit_r, tip));
+                }
+                self.hit_rects.push((Hit::ConnStatus, hit_r));
+            }
+            match self.updater.state().clone() {
+                UpdateState::Idle => {
+                    let ver_rect = Rect::new(
+                        sb.x + 14.0 * s,
+                        sb.y + 27.0 * s,
+                        sb.width - 28.0 * s,
+                        16.0 * s,
+                    );
+                    let hov = self.controls.is_hovered(&Hit::CheckUpdate);
+                    self.renderer.centered_label(
+                        &mut layer,
+                        concat!("Vibecord v", env!("CARGO_PKG_VERSION")),
+                        ver_rect,
+                        10.5 * s,
+                        color(if hov { 0x9ab0c9 } else { 0x6d7d94 }),
+                        false,
+                        false,
+                        sb,
+                    );
+                    self.hit_rects.push((Hit::CheckUpdate, intersect(ver_rect, sb)));
+                }
+                UpdateState::Available(info) => {
+                    let cur_lbl = concat!("v", env!("CARGO_PKG_VERSION"));
+                    let cur_w = self.renderer.measure_text(cur_lbl, 10.5 * s, false).x;
+                    self.renderer.centered_label(
+                        &mut layer,
+                        cur_lbl,
+                        Rect::new(sb.x + 14.0 * s, sb.y + 27.0 * s, cur_w + 4.0 * s, 16.0 * s),
+                        10.5 * s,
+                        color(0x6d7d94),
+                        false,
+                        false,
+                        sb,
+                    );
+                    let upd_label = if cfg!(target_arch = "wasm32") {
+                        format!("Refresh v{}", info.version)
+                    } else {
+                        format!("Update v{}", info.version)
+                    };
+                    let pill_x = sb.x + 14.0 * s + cur_w + 8.0 * s;
+                    let pill_max_w = (sb.x + sb.width - 10.0 * s - pill_x).max(40.0 * s);
+                    let pill_w = (self.renderer.measure_text(&upd_label, 10.0 * s, true).x + 12.0 * s)
+                        .min(pill_max_w);
+                    let pill_h = 16.0 * s;
+                    let ur = Rect::new(pill_x, sb.y + 27.0 * s, pill_w, pill_h);
+                    let hit = Hit::TriggerUpdate;
+                    let hov = self.controls.is_hovered(&hit);
+                    layer.rounded(
+                        ur,
+                        [8.0 * s; 4],
+                        color(if hov { 0x57eb95 } else { 0x35b86e }),
+                        sb,
+                    );
+                    layer.rounded(
+                        Rect::new(ur.x + 1.0, ur.y + 1.0, ur.width - 2.0, ur.height - 2.0),
+                        [7.0 * s; 4],
+                        color(if hov { 0x1d4f34 } else { 0x143b27 }),
+                        sb,
+                    );
+                    self.renderer.centered_label_fit(
+                        &mut layer,
+                        &upd_label,
+                        Rect::new(ur.x + 4.0 * s, ur.y, (ur.width - 8.0 * s).max(16.0), ur.height),
+                        10.0 * s,
+                        color(0xc8ffe0),
+                        true,
+                        true,
+                        intersect(ur, sb),
+                    );
+                    self.hit_rects.push((hit, intersect(ur, sb)));
+                }
+                UpdateState::Downloading { pct, .. } => {
+                    let cur_lbl = concat!("v", env!("CARGO_PKG_VERSION"));
+                    let cur_w = self.renderer.measure_text(cur_lbl, 10.5 * s, false).x;
+                    self.renderer.centered_label(
+                        &mut layer,
+                        cur_lbl,
+                        Rect::new(sb.x + 14.0 * s, sb.y + 27.0 * s, cur_w + 4.0 * s, 16.0 * s),
+                        10.5 * s,
+                        color(0x6d7d94),
+                        false,
+                        false,
+                        sb,
+                    );
+                    let upd_label = format!("Updating {pct}%");
+                    let pill_x = sb.x + 14.0 * s + cur_w + 8.0 * s;
+                    let pill_max_w = (sb.x + sb.width - 10.0 * s - pill_x).max(40.0 * s);
+                    let pill_w = (self.renderer.measure_text(&upd_label, 10.0 * s, true).x + 12.0 * s)
+                        .min(pill_max_w);
+                    let ur = Rect::new(pill_x, sb.y + 27.0 * s, pill_w, 16.0 * s);
+                    layer.rounded(ur, [8.0 * s; 4], color(0x3b8ec2), sb);
+                    layer.rounded(
+                        Rect::new(ur.x + 1.0, ur.y + 1.0, ur.width - 2.0, ur.height - 2.0),
+                        [7.0 * s; 4],
+                        color(0x16364d),
+                        sb,
+                    );
+                    self.renderer.centered_label_fit(
+                        &mut layer,
+                        &upd_label,
+                        Rect::new(ur.x + 4.0 * s, ur.y, (ur.width - 8.0 * s).max(16.0), ur.height),
+                        10.0 * s,
+                        color(0xd8f3ff),
+                        true,
+                        true,
+                        intersect(ur, sb),
+                    );
+                }
+            }
             layer.rect(
                 Rect::new(sb.x, sb.y + 47.0 * s, sb.width, 1.0),
                 color(0x232c3b),
@@ -12004,6 +12072,36 @@ impl ChadApp for VibecordApp {
                 false,
                 false,
                 footer,
+            );
+        }
+
+        if let Some((anchor, tip)) = self.hovered_status_tooltip.clone() {
+            layer.above();
+            let tip_px = 11.5 * s;
+            let tw = (self.renderer.measure_text(&tip, tip_px, false).x + 18.0 * s)
+                .min(layout.screen.width - 20.0 * s);
+            let th = 26.0 * s;
+            let tx = (anchor.x + anchor.width * 0.5 - tw * 0.5)
+                .clamp(layout.screen.x + 8.0 * s, layout.screen.x + layout.screen.width - tw - 8.0 * s);
+            let ty = (anchor.y + anchor.height + 4.0 * s)
+                .min(layout.screen.y + layout.screen.height - th - 8.0 * s);
+            let tr = Rect::new(tx, ty, tw, th);
+            layer.rounded(tr, [7.0 * s; 4], color(0x2d3f57), layout.screen);
+            layer.rounded(
+                Rect::new(tr.x + 1.0, tr.y + 1.0, tr.width - 2.0, tr.height - 2.0),
+                [6.0 * s; 4],
+                color(0x0f1520),
+                layout.screen,
+            );
+            self.renderer.centered_label(
+                &mut layer,
+                &tip,
+                Rect::new(tr.x + 9.0 * s, tr.y, (tr.width - 18.0 * s).max(16.0), tr.height),
+                tip_px,
+                color(0xd8e8fa),
+                false,
+                false,
+                layout.screen,
             );
         }
 
