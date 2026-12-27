@@ -2,6 +2,7 @@
 mod android;
 pub mod app;
 pub mod editor;
+pub mod emoji;
 pub mod icons;
 pub mod img;
 pub mod net;

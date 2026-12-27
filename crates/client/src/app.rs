@@ -1,5 +1,8 @@
 use crate::{
     editor::Editor,
+    emoji::{
+        STANDARD_EMOJIS, expand_standard_shortcodes, lookup_standard_emoji, search_standard_emojis,
+    },
     icons::Icon,
     net::{NetClient, NetCommand, NetEvent},
     platform::{
@@ -21,6 +24,7 @@ use crate::{
 use chad::{
     ChadApp, Ctx, Waker, wgpu,
     winit::{
+        cursor::{Cursor, CursorIcon},
         event::{
             ButtonSource, ElementState, Ime, MouseButton, PointerSource, WindowEvent,
         },
@@ -349,6 +353,11 @@ enum Modal {
         stage_size: f32,
     },
     EmojiManager {
+        tab: u8,
+        reaction_msg: Option<String>,
+        search: Editor,
+        scroll_y: f32,
+        max_scroll: f32,
         editing_id: Option<String>,
         name: Editor,
         raw_bytes: Option<Vec<u8>>,
@@ -358,6 +367,17 @@ enum Modal {
         bg_tolerance: u8,
         busy: bool,
         error: Option<String>,
+    },
+}
+
+enum EmojiMatch {
+    Custom {
+        name: String,
+        attachment_id: String,
+    },
+    Standard {
+        name: &'static str,
+        glyph: &'static str,
     },
 }
 
@@ -494,6 +514,7 @@ pub struct VibecordApp {
     controls: Controls,
     hit_rects: Vec<(Hit, Rect)>,
     cursor: Vec2,
+    last_cursor: CursorIcon,
     dragging_editor: Option<Hit>,
     selecting_messages: bool,
     last_click_ms: i64,
@@ -636,6 +657,7 @@ impl VibecordApp {
             controls: Controls::default(),
             hit_rects: Vec::new(),
             cursor: Vec2::default(),
+            last_cursor: CursorIcon::Default,
             dragging_editor: None,
             selecting_messages: false,
             last_click_ms: 0,
@@ -1334,7 +1356,12 @@ impl VibecordApp {
     }
 
     fn send_composer_message(&mut self) {
-        let body = self.composer.text.trim().to_owned();
+        let custom_names: HashSet<String> = self
+            .custom_emojis
+            .iter()
+            .map(|e| e.name.to_ascii_lowercase())
+            .collect();
+        let body = expand_standard_shortcodes(self.composer.text.trim(), &custom_names);
         if let Some(edit_id) = self.editing_message_id.take() {
             if !body.is_empty() {
                 self.composer.clear();
@@ -3339,6 +3366,7 @@ impl VibecordApp {
             .take(32)
             .collect();
         if let Some(Modal::EmojiManager {
+            tab,
             editing_id,
             name,
             raw_bytes,
@@ -3347,6 +3375,7 @@ impl VibecordApp {
             ..
         }) = &mut self.modal
         {
+            *tab = 1;
             if editing_id.is_none() && name.text.trim().is_empty() && stem.len() >= 2 {
                 name.set(stem);
             }
@@ -3390,7 +3419,6 @@ impl VibecordApp {
     fn composer_emoji_prefix(&self) -> Option<(usize, String)> {
         if self.modal.is_some()
             || self.focus != Focus::Composer
-            || self.custom_emojis.is_empty()
             || self.active_stream_key().is_none()
         {
             return None;
@@ -3409,11 +3437,49 @@ impl VibecordApp {
             || query.len() > 32
             || !query
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'+')
         {
             return None;
         }
         Some((colon, query.to_ascii_lowercase()))
+    }
+
+    fn composer_emoji_matches(&self, query: &str) -> Vec<EmojiMatch> {
+        let q = query.trim().to_ascii_lowercase();
+        let mut out = Vec::with_capacity(7);
+        let mut custom_prefix = Vec::new();
+        let mut custom_sub = Vec::new();
+        for e in &self.custom_emojis {
+            let lower = e.name.to_ascii_lowercase();
+            if lower.starts_with(&q) {
+                custom_prefix.push(e);
+            } else if lower.contains(&q) {
+                custom_sub.push(e);
+            }
+        }
+        let mut seen_custom = HashSet::new();
+        for e in custom_prefix.into_iter().chain(custom_sub) {
+            if out.len() >= 7 {
+                return out;
+            }
+            seen_custom.insert(e.name.to_ascii_lowercase());
+            out.push(EmojiMatch::Custom {
+                name: e.name.clone(),
+                attachment_id: e.attachment_id.clone(),
+            });
+        }
+        for e in search_standard_emojis(&q, 14) {
+            if out.len() >= 7 {
+                break;
+            }
+            if !seen_custom.contains(e.name) {
+                out.push(EmojiMatch::Standard {
+                    name: e.name,
+                    glyph: e.glyph,
+                });
+            }
+        }
+        out
     }
 
     fn composer_mention_prefix(&self) -> Option<(usize, String)> {
@@ -3875,6 +3941,7 @@ impl VibecordApp {
                     }
                 }
                 Modal::EmojiManager {
+                    tab,
                     editing_id,
                     name,
                     raw_bytes,
@@ -3884,8 +3951,9 @@ impl VibecordApp {
                     bg_tolerance,
                     busy,
                     error,
+                    ..
                 } => {
-                    if *busy {
+                    if *tab != 1 || *busy {
                         return;
                     }
                     let normalized = match normalize_emoji_name(&name.text) {
@@ -4637,11 +4705,16 @@ impl VibecordApp {
                         emoji,
                     }));
             }
-            Hit::OpenEmojiManager => {
+            Hit::OpenEmojiPicker(reaction_msg) => {
                 self.reaction_picker_msg = None;
                 self.mobile_action_msg = None;
                 self.renderer.remove_image("__emoji_preview__");
                 self.modal = Some(Modal::EmojiManager {
+                    tab: 0,
+                    reaction_msg,
+                    search: Editor::single(""),
+                    scroll_y: 0.0,
+                    max_scroll: 0.0,
                     editing_id: None,
                     name: Editor::single(""),
                     raw_bytes: None,
@@ -4653,6 +4726,42 @@ impl VibecordApp {
                     error: None,
                 });
                 self.focus = Focus::ModalField;
+            }
+            Hit::OpenEmojiManager => {
+                self.reaction_picker_msg = None;
+                self.mobile_action_msg = None;
+                self.renderer.remove_image("__emoji_preview__");
+                self.modal = Some(Modal::EmojiManager {
+                    tab: 1,
+                    reaction_msg: None,
+                    search: Editor::single(""),
+                    scroll_y: 0.0,
+                    max_scroll: 0.0,
+                    editing_id: None,
+                    name: Editor::single(""),
+                    raw_bytes: None,
+                    existing_attachment_id: None,
+                    dirty_image: false,
+                    remove_bg: false,
+                    bg_tolerance: 18,
+                    busy: false,
+                    error: None,
+                });
+                self.focus = Focus::ModalField;
+            }
+            Hit::EmojiModalTab(next_tab) => {
+                if let Some(Modal::EmojiManager {
+                    tab,
+                    scroll_y,
+                    error,
+                    ..
+                }) = &mut self.modal
+                {
+                    *tab = next_tab.min(1);
+                    *scroll_y = 0.0;
+                    *error = None;
+                    self.focus = Focus::ModalField;
+                }
             }
             Hit::EmojiPickImage => {
                 self.pick_and_upload_file(ctx, UploadTarget::CustomEmoji);
@@ -4672,6 +4781,7 @@ impl VibecordApp {
                     bg_tolerance,
                     busy,
                     error,
+                    ..
                 }) = &mut self.modal
                 {
                     *editing_id = None;
@@ -4717,10 +4827,16 @@ impl VibecordApp {
                 if let Some(em) = self.custom_emojis.iter().find(|e| e.id == emoji_id).cloned() {
                     let existing_bytes = self.attachment_bytes.get(&em.attachment_id).cloned();
                     if existing_bytes.is_none() {
+                        self.requested_attachments.remove(&em.attachment_id);
                         self.ensure_attachment_id_download(&em.attachment_id);
                     }
                     self.renderer.remove_image("__emoji_preview__");
                     self.modal = Some(Modal::EmojiManager {
+                        tab: 1,
+                        reaction_msg: None,
+                        search: Editor::single(""),
+                        scroll_y: 0.0,
+                        max_scroll: 0.0,
                         editing_id: Some(em.id),
                         name: Editor::single(em.name),
                         raw_bytes: existing_bytes,
@@ -4740,6 +4856,27 @@ impl VibecordApp {
                     .send(NetCommand::Send(ClientFrame::DeleteEmoji { emoji_id }));
             }
             Hit::InsertEmojiShortcode(name) => {
+                if let Some(Modal::EmojiManager {
+                    reaction_msg: Some(msg_id),
+                    ..
+                }) = &self.modal
+                {
+                    let msg_id = msg_id.clone();
+                    let emoji = self
+                        .custom_emojis
+                        .iter()
+                        .find(|e| e.name.eq_ignore_ascii_case(&name))
+                        .map(|e| format!("<:{}:{}>", e.name, e.id))
+                        .unwrap_or_else(|| format!(":{name}:"));
+                    self.modal = None;
+                    self.focus = Focus::None;
+                    self.net
+                        .send(NetCommand::Send(ClientFrame::ToggleReaction {
+                            message_id: msg_id,
+                            emoji,
+                        }));
+                    return;
+                }
                 if let Some((colon, _)) = self.composer_emoji_prefix() {
                     let caret = self.composer.caret_byte().min(self.composer.text.len());
                     let mut next = String::with_capacity(self.composer.text.len() + name.len() + 3);
@@ -4751,12 +4888,52 @@ impl VibecordApp {
                     self.composer.set(next);
                     self.composer.0.state.caret.byte_index = next_caret;
                     self.composer.0.state.anchor = None;
+                    self.focus = Focus::Composer;
                 } else {
                     if matches!(self.modal, Some(Modal::EmojiManager { .. })) {
                         self.modal = None;
                     }
                     self.focus = Focus::Composer;
                     self.composer.replace(&format!(":{name}: "));
+                }
+                #[cfg(target_arch = "wasm32")]
+                self.sync_web_ime_from_active();
+            }
+            Hit::InsertUnicodeEmoji(glyph) => {
+                if let Some(Modal::EmojiManager {
+                    reaction_msg: Some(msg_id),
+                    ..
+                }) = &self.modal
+                {
+                    let msg_id = msg_id.clone();
+                    self.modal = None;
+                    self.focus = Focus::None;
+                    self.net
+                        .send(NetCommand::Send(ClientFrame::ToggleReaction {
+                            message_id: msg_id,
+                            emoji: glyph,
+                        }));
+                    return;
+                }
+                if let Some((colon, _)) = self.composer_emoji_prefix() {
+                    let caret = self.composer.caret_byte().min(self.composer.text.len());
+                    let mut next =
+                        String::with_capacity(self.composer.text.len() + glyph.len() + 2);
+                    next.push_str(&self.composer.text[..colon]);
+                    let insert = format!("{glyph} ");
+                    next.push_str(&insert);
+                    let next_caret = colon + insert.len();
+                    next.push_str(&self.composer.text[caret..]);
+                    self.composer.set(next);
+                    self.composer.0.state.caret.byte_index = next_caret;
+                    self.composer.0.state.anchor = None;
+                    self.focus = Focus::Composer;
+                } else {
+                    if matches!(self.modal, Some(Modal::EmojiManager { .. })) {
+                        self.modal = None;
+                    }
+                    self.focus = Focus::Composer;
+                    self.composer.replace(&glyph);
                 }
                 #[cfg(target_arch = "wasm32")]
                 self.sync_web_ime_from_active();
@@ -4773,6 +4950,7 @@ impl VibecordApp {
                     self.composer.set(next);
                     self.composer.0.state.caret.byte_index = next_caret;
                     self.composer.0.state.anchor = None;
+                    self.focus = Focus::Composer;
                 } else {
                     self.focus = Focus::Composer;
                     self.composer.replace(&format!("@{handle} "));
@@ -5175,7 +5353,73 @@ impl VibecordApp {
         )
     }
 
+    fn update_cursor_icon(&mut self, ctx: &Ctx) {
+        let scale = self.effective_scale(ctx);
+        let desired = if let Some(v) = &self.media_viewer
+            && !v.web_video_active
+        {
+            if v.dragging {
+                CursorIcon::Grabbing
+            } else {
+                match hit_test(&self.hit_rects, self.cursor) {
+                    Some(Hit::ViewerStage) if v.zoom > 1.01 => CursorIcon::Grab,
+                    Some(Hit::ViewerStage | Hit::ViewerBackdrop) | None => CursorIcon::Default,
+                    Some(_) => CursorIcon::Pointer,
+                }
+            }
+        } else if matches!(self.modal, Some(Modal::AvatarCrop { dragging: true, .. })) {
+            CursorIcon::Grabbing
+        } else if self.dragging_editor.is_some() || self.selecting_messages {
+            CursorIcon::Text
+        } else {
+            match hit_test(&self.hit_rects, self.cursor) {
+                Some(Hit::Composer | Hit::ModalField(_) | Hit::ForumPostField(_)) => {
+                    CursorIcon::Text
+                }
+                Some(Hit::AvatarCropStage) => CursorIcon::Grab,
+                Some(Hit::ModalCard | Hit::ModalBackdrop) => CursorIcon::Default,
+                None | Some(Hit::MessageBubble(_)) => {
+                    if self.modal.is_none() && contains(self.last_body_rect, self.cursor) {
+                        if self.renderer.hit_any_markdown_link(self.cursor).is_some() {
+                            CursorIcon::Pointer
+                        } else if self
+                            .renderer
+                            .text_at(self.cursor, 8.0 * scale, 14.0 * scale)
+                            .is_some()
+                        {
+                            CursorIcon::Text
+                        } else {
+                            CursorIcon::Default
+                        }
+                    } else {
+                        CursorIcon::Default
+                    }
+                }
+                Some(_) => CursorIcon::Pointer,
+            }
+        };
+        if desired != self.last_cursor {
+            self.last_cursor = desired;
+            if let Some(window) = ctx.window() {
+                window.set_cursor(Cursor::Icon(desired));
+            }
+        }
+    }
+
     fn handle_enter_key(&mut self, shift: bool, ctx: &mut Ctx) {
+        if let Some(Modal::EmojiManager { tab: 0, search, .. }) = &self.modal {
+            let q = search.text.trim().to_owned();
+            if !q.is_empty()
+                && let Some(first) = self.composer_emoji_matches(&q).into_iter().next()
+            {
+                let hit = match first {
+                    EmojiMatch::Custom { name, .. } => Hit::InsertEmojiShortcode(name),
+                    EmojiMatch::Standard { glyph, .. } => Hit::InsertUnicodeEmoji(glyph.into()),
+                };
+                self.activate_hit(hit, ctx);
+            }
+            return;
+        }
         if self.modal.is_some() {
             if let Some(
                 Modal::Feedback { body, .. }
@@ -5243,7 +5487,7 @@ impl VibecordApp {
                 Modal::Settings { focused_field, .. } => {
                     Some((25 + (*focused_field as u8).min(6), *focused_field == 5 || *focused_field == 6))
                 }
-                Modal::EmojiManager { .. } => Some((26, false)),
+                Modal::EmojiManager { tab, .. } => Some((if *tab == 0 { 26 } else { 27 }, false)),
             };
         }
         if in_forum_compose {
@@ -6775,6 +7019,7 @@ impl ChadApp for VibecordApp {
                                 p.seek(frac * dur);
                             }
                         }
+                        self.update_cursor_icon(ctx);
                         ctx.request_redraw();
                         return;
                     }
@@ -6788,6 +7033,7 @@ impl ChadApp for VibecordApp {
                             v.pan.x = v.drag_pan_start.x + dx;
                             v.pan.y = v.drag_pan_start.y + dy;
                         }
+                        self.update_cursor_icon(ctx);
                         ctx.request_redraw();
                         return;
                     }
@@ -6796,6 +7042,7 @@ impl ChadApp for VibecordApp {
                         self.controls.move_pointer(hit);
                         ctx.request_redraw();
                     }
+                    self.update_cursor_icon(ctx);
                     return;
                 }
                 if let Some(Modal::AvatarCrop {
@@ -6875,6 +7122,7 @@ impl ChadApp for VibecordApp {
                     self.controls.move_pointer(hit);
                     ctx.request_redraw();
                 }
+                self.update_cursor_icon(ctx);
             }
             WindowEvent::PointerLeft { kind, .. } => {
                 if let chad::winit::event::PointerKind::Touch(finger_id) = kind {
@@ -7531,7 +7779,12 @@ impl ChadApp for VibecordApp {
                 let hit = hit_test(&self.hit_rects, self.cursor);
                 if !matches!(
                     hit,
-                    Some(Hit::OpenReactionPicker(_) | Hit::ToggleReaction { .. })
+                    Some(
+                        Hit::OpenReactionPicker(_)
+                            | Hit::ToggleReaction { .. }
+                            | Hit::OpenEmojiPicker(_)
+                            | Hit::OpenEmojiManager
+                    )
                 ) {
                     self.reaction_picker_msg = None;
                 }
@@ -7623,10 +7876,21 @@ impl ChadApp for VibecordApp {
                         return;
                     }
                 }
+                let keep_composer_focus = matches!(
+                    hit,
+                    Some(
+                        Hit::InsertMention(_)
+                            | Hit::InsertEmojiShortcode(_)
+                            | Hit::InsertUnicodeEmoji(_)
+                    )
+                );
                 self.selecting_messages = false;
-                self.focus = Focus::None;
+                if !keep_composer_focus {
+                    self.focus = Focus::None;
+                }
                 self.dragging_editor = None;
                 self.controls.press(hit);
+                self.update_cursor_icon(ctx);
                 ctx.request_redraw();
             }
             WindowEvent::PointerButton {
@@ -7687,6 +7951,7 @@ impl ChadApp for VibecordApp {
                 } else {
                     ctx.request_redraw();
                 }
+                self.update_cursor_icon(ctx);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.autoscroll = None;
@@ -7725,6 +7990,19 @@ impl ChadApp for VibecordApp {
                             avatar_crop_uv(*img_w, *img_h, *center_x, *center_y, *zoom);
                         *center_x = center_x.clamp(u_span * 0.5, 1.0 - u_span * 0.5);
                         *center_y = center_y.clamp(v_span * 0.5, 1.0 - v_span * 0.5);
+                        ctx.request_redraw();
+                    }
+                    return;
+                }
+                if let Some(Modal::EmojiManager {
+                    tab: 0,
+                    scroll_y,
+                    max_scroll,
+                    ..
+                }) = &mut self.modal
+                {
+                    if dy.abs() > 0.0 && *max_scroll > 0.0 {
+                        *scroll_y = (*scroll_y - dy).clamp(0.0, *max_scroll);
                         ctx.request_redraw();
                     }
                     return;
@@ -8010,6 +8288,26 @@ impl ChadApp for VibecordApp {
                         ctx.request_redraw();
                         return;
                     }
+                    if let Some((_, query)) = self.composer_emoji_prefix()
+                        && let Some(first) = self.composer_emoji_matches(&query).into_iter().next()
+                    {
+                        let hit = match first {
+                            EmojiMatch::Custom { name, .. } => Hit::InsertEmojiShortcode(name),
+                            EmojiMatch::Standard { glyph, .. } => {
+                                Hit::InsertUnicodeEmoji(glyph.into())
+                            }
+                        };
+                        self.activate_hit(hit, ctx);
+                        ctx.request_redraw();
+                        return;
+                    }
+                    if let Some((_, query)) = self.composer_mention_prefix()
+                        && let Some(first) = self.composer_mention_matches(&query).into_iter().next()
+                    {
+                        self.activate_hit(Hit::InsertMention(first.handle), ctx);
+                        ctx.request_redraw();
+                        return;
+                    }
                     return;
                 }
 
@@ -8176,27 +8474,6 @@ impl ChadApp for VibecordApp {
                         ) {
                             ed.key(&mut self.renderer.text, chain, k, true, shift);
                         }
-                        ctx.request_redraw();
-                        return;
-                    }
-                }
-
-                if event.logical_key == Key::Named(NamedKey::Tab) {
-                    if let Some((_, query)) = self.composer_emoji_prefix()
-                        && let Some(first) = self
-                            .custom_emojis
-                            .iter()
-                            .find(|e| e.name.contains(&query))
-                            .map(|e| e.name.clone())
-                    {
-                        self.activate_hit(Hit::InsertEmojiShortcode(first), ctx);
-                        ctx.request_redraw();
-                        return;
-                    }
-                    if let Some((_, query)) = self.composer_mention_prefix()
-                        && let Some(first) = self.composer_mention_matches(&query).into_iter().next()
-                    {
-                        self.activate_hit(Hit::InsertMention(first.handle), ctx);
                         ctx.request_redraw();
                         return;
                     }
@@ -10182,18 +10459,24 @@ impl ChadApp for VibecordApp {
                         );
                         self.hit_rects.push((hit, intersect(cr, body)));
                     }
-                    let foot_rect = Rect::new(
-                        pop.x + pad,
-                        y_cur + std_h + 8.0 * s,
-                        pw - pad * 2.0,
-                        foot_h,
+                    let foot_w = pw - pad * 2.0;
+                    let half_w = (foot_w - 6.0 * s) * 0.5;
+                    let foot_y = y_cur + std_h + 8.0 * s;
+                    self.paint_button(
+                        &mut layer,
+                        Hit::OpenEmojiPicker(Some(msg_id)),
+                        Rect::new(pop.x + pad, foot_y, half_w, foot_h),
+                        "More Emojis",
+                        11.0 * s,
+                        false,
+                        body,
                     );
                     self.paint_button(
                         &mut layer,
                         Hit::OpenEmojiManager,
-                        foot_rect,
-                        "+ Custom Emojis",
-                        11.5 * s,
+                        Rect::new(pop.x + pad + half_w + 6.0 * s, foot_y, half_w, foot_h),
+                        "+ Custom",
+                        11.0 * s,
                         false,
                         body,
                     );
@@ -10543,7 +10826,7 @@ impl ChadApp for VibecordApp {
             );
             self.paint_icon_button(
                 &mut layer,
-                Hit::OpenEmojiManager,
+                Hit::OpenEmojiPicker(None),
                 emoji_rect,
                 Icon::Smile,
                 19.0 * s,
@@ -10592,13 +10875,7 @@ impl ChadApp for VibecordApp {
 
             // Floating :emoji: autocomplete above the composer while typing a shortcode.
             if let Some((_, query)) = self.composer_emoji_prefix() {
-                let matches: Vec<(String, String)> = self
-                    .custom_emojis
-                    .iter()
-                    .filter(|e| e.name.contains(&query))
-                    .take(6)
-                    .map(|e| (e.name.clone(), e.attachment_id.clone()))
-                    .collect();
+                let matches = self.composer_emoji_matches(&query);
                 if !matches.is_empty() {
                     layer.above();
                     let item_h = 34.0 * s;
@@ -10607,7 +10884,8 @@ impl ChadApp for VibecordApp {
                     let pop_h = pad * 2.0 + matches.len() as f32 * item_h;
                     let pop = Rect::new(
                         field_x,
-                        (layout.composer.y - pop_h - 6.0 * s).max(layout.header.y + layout.header.height + 4.0 * s),
+                        (layout.composer.y - pop_h - 6.0 * s)
+                            .max(layout.header.y + layout.header.height + 4.0 * s),
                         pop_w,
                         pop_h,
                     );
@@ -10618,14 +10896,30 @@ impl ChadApp for VibecordApp {
                         color(0x131a26),
                         layout.screen,
                     );
-                    for (i, (em_name, att_id)) in matches.into_iter().enumerate() {
+                    for (i, item) in matches.into_iter().enumerate() {
                         let rr = Rect::new(
                             pop.x + pad,
                             pop.y + pad + i as f32 * item_h,
                             pop.width - pad * 2.0,
                             item_h,
                         );
-                        let hit = Hit::InsertEmojiShortcode(em_name.clone());
+                        let (hit, em_name, att_opt, glyph_opt) = match item {
+                            EmojiMatch::Custom {
+                                name,
+                                attachment_id,
+                            } => (
+                                Hit::InsertEmojiShortcode(name.clone()),
+                                name,
+                                Some(attachment_id),
+                                None,
+                            ),
+                            EmojiMatch::Standard { name, glyph } => (
+                                Hit::InsertUnicodeEmoji(glyph.into()),
+                                name.to_owned(),
+                                None,
+                                Some(glyph),
+                            ),
+                        };
                         if i == 0 || self.controls.is_hovered(&hit) {
                             layer.rounded(
                                 rr,
@@ -10645,13 +10939,26 @@ impl ChadApp for VibecordApp {
                             icon_sz,
                             icon_sz,
                         );
-                        if let Some(sz) = self.renderer.image_size(&att_id) {
-                            layer.image_contain(att_id, icon_r, sz, [3.0 * s; 4], layout.screen);
-                        } else {
-                            layer.rounded(icon_r, [4.0 * s; 4], color(0x253041), layout.screen);
+                        if let Some(att_id) = att_opt {
+                            if let Some(sz) = self.renderer.image_size(&att_id) {
+                                layer.image_contain(att_id, icon_r, sz, [3.0 * s; 4], layout.screen);
+                            } else {
+                                layer.rounded(icon_r, [4.0 * s; 4], color(0x253041), layout.screen);
+                            }
+                        } else if let Some(glyph) = glyph_opt {
+                            self.renderer.centered_label(
+                                &mut layer,
+                                glyph,
+                                icon_r,
+                                18.0 * s,
+                                color(0xffffff),
+                                false,
+                                true,
+                                layout.screen,
+                            );
                         }
                         let label = format!(":{em_name}:");
-                        self.renderer.centered_label(
+                        self.renderer.centered_label_fit(
                             &mut layer,
                             &label,
                             Rect::new(
@@ -13802,6 +14109,11 @@ impl ChadApp for VibecordApp {
                     );
                 }
                 Modal::EmojiManager {
+                    tab,
+                    reaction_msg,
+                    search,
+                    scroll_y,
+                    max_scroll,
                     editing_id,
                     name,
                     raw_bytes,
@@ -13813,373 +14125,566 @@ impl ChadApp for VibecordApp {
                     ..
                 } => {
                     let is_editing = editing_id.is_some();
+                    let title = if *tab == 0 {
+                        if reaction_msg.is_some() {
+                            "Add Reaction"
+                        } else {
+                            "Emojis"
+                        }
+                    } else if is_editing {
+                        "Edit Custom Emoji"
+                    } else {
+                        "Custom Emojis"
+                    };
                     self.renderer.label(
                         &mut layer,
-                        if is_editing {
-                            "Edit Custom Emoji"
-                        } else {
-                            "Server Emojis"
-                        },
+                        title,
                         Vec2::new(card.x + pad, card.y + pad),
                         17.0 * s,
                         color(0xeff5fc),
                         true,
                         card,
                     );
-                    self.renderer.label(
-                        &mut layer,
-                        "PNG, WebP, JPG, or animated GIF — auto-resampled with crisp edges",
-                        Vec2::new(card.x + pad, card.y + 44.0 * s),
-                        11.5 * s,
-                        color(0x8e9fb6),
-                        false,
-                        card,
-                    );
 
-                    // Create / edit custom emoji section
-                    let prev_sz = 58.0 * s;
-                    let prev_y = card.y + 68.0 * s;
-                    let prev_rect = Rect::new(card.x + pad, prev_y, prev_sz, prev_sz);
-                    layer.rounded(prev_rect, [8.0 * s; 4], color(0x283446), card);
-                    let prev_in = Rect::new(
-                        prev_rect.x + 1.0,
-                        prev_rect.y + 1.0,
-                        prev_rect.width - 2.0,
-                        prev_rect.height - 2.0,
-                    );
-                    layer.rounded(prev_in, [7.0 * s; 4], color(0x141b26), card);
-                    // Subtle checkerboard behind preview so transparency / Remove-BG is obvious.
-                    let cells = 6usize;
-                    let cw_cell = prev_in.width / cells as f32;
-                    let ch_cell = prev_in.height / cells as f32;
-                    for ry in 0..cells {
-                        for rx in 0..cells {
-                            if (rx + ry) % 2 == 1 {
-                                layer.rect(
-                                    Rect::new(
-                                        prev_in.x + rx as f32 * cw_cell,
-                                        prev_in.y + ry as f32 * ch_cell,
-                                        cw_cell,
-                                        ch_cell,
-                                    ),
-                                    color(0x202a39),
-                                    prev_in,
-                                );
-                            }
-                        }
-                    }
-                    let preview_key = if self.renderer.image_size("__emoji_preview__").is_some() {
-                        Some("__emoji_preview__".to_owned())
-                    } else {
-                        existing_attachment_id
-                            .as_ref()
-                            .filter(|id| self.renderer.image_size(id).is_some())
-                            .cloned()
-                    };
-                    if let Some(pid) = preview_key {
-                        if let Some(sz) = self.renderer.image_size(&pid) {
-                            let img_box = Rect::new(
-                                prev_in.x + 4.0 * s,
-                                prev_in.y + 4.0 * s,
-                                prev_in.width - 8.0 * s,
-                                prev_in.height - 8.0 * s,
-                            );
-                            layer.image_contain(pid, img_box, sz, [4.0 * s; 4], card);
-                        }
-                    } else {
-                        let isz = 22.0 * s;
-                        layer.icon(
-                            Icon::Image,
-                            0x5c6f88,
-                            Rect::new(
-                                prev_in.x + (prev_in.width - isz) * 0.5,
-                                prev_in.y + (prev_in.height - isz) * 0.5,
-                                isz,
-                                isz,
-                            ),
-                            card,
-                        );
-                    }
-                    self.hit_rects.push((Hit::EmojiPickImage, prev_rect));
-
-                    let field_x = prev_rect.x + prev_rect.width + 10.0 * s;
-                    let field_w = (card.x + card.width - pad - field_x).max(120.0 * s);
-                    let name_rect = Rect::new(field_x, prev_y, field_w, 32.0 * s);
-                    name.draw(
-                        &mut self.renderer,
-                        &mut layer,
-                        name_rect,
-                        13.5 * s,
-                        app_focused && self.focus == Focus::ModalField,
-                        "emoji_name (e.g. party_parrot)",
-                        card,
-                    );
-                    self.hit_rects.push((Hit::ModalField(0), name_rect));
-
-                    let has_image = raw_bytes.is_some() || existing_attachment_id.is_some();
-                    let row2_y = prev_y + 38.0 * s;
-                    let rm_w = 104.0 * s;
-                    let pick_w = (field_w - rm_w - 8.0 * s).max(96.0 * s);
+                    // Tab switcher: Emojis / Custom Emojis
+                    let tab_h = 28.0 * s;
+                    let tab_w = 110.0 * s;
+                    let tab_y = card.y + pad - 2.0 * s;
+                    let custom_tab_x = card.x + card.width - pad - tab_w;
+                    let pick_tab_x = custom_tab_x - 84.0 * s - 6.0 * s;
                     self.paint_button(
                         &mut layer,
-                        Hit::EmojiPickImage,
-                        Rect::new(field_x, row2_y, pick_w, 28.0 * s),
-                        if has_image {
-                            "Replace Image / GIF"
-                        } else {
-                            "Pick / Paste Image"
-                        },
-                        11.5 * s,
-                        false,
+                        Hit::EmojiModalTab(0),
+                        Rect::new(pick_tab_x, tab_y, 84.0 * s, tab_h),
+                        "Emojis",
+                        12.0 * s,
+                        *tab == 0,
                         card,
                     );
-                    self.paint_button_styled(
+                    self.paint_button(
                         &mut layer,
-                        Hit::EmojiToggleRemoveBg,
-                        Rect::new(field_x + pick_w + 8.0 * s, row2_y, rm_w, 28.0 * s),
-                        if *remove_bg { "BG: Keyed" } else { "Remove BG" },
-                        11.5 * s,
-                        *remove_bg,
-                        raw_bytes.is_some(),
+                        Hit::EmojiModalTab(1),
+                        Rect::new(custom_tab_x, tab_y, tab_w, tab_h),
+                        "Custom Emojis",
+                        12.0 * s,
+                        *tab == 1,
                         card,
                     );
 
-                    // Action + tolerance row
-                    let row3_y = prev_y + 74.0 * s;
-                    if *remove_bg {
-                        self.renderer.centered_label(
-                            &mut layer,
-                            "Tolerance",
-                            Rect::new(card.x + pad, row3_y, 62.0 * s, 28.0 * s),
-                            11.5 * s,
-                            color(0x9fb2c9),
-                            false,
-                            false,
-                            card,
-                        );
-                        let minus_x = card.x + pad + 64.0 * s;
-                        self.paint_button(
-                            &mut layer,
-                            Hit::EmojiBgTolerance(-5),
-                            Rect::new(minus_x, row3_y, 28.0 * s, 28.0 * s),
-                            "-",
-                            13.0 * s,
-                            false,
-                            card,
-                        );
-                        let tol_lbl = format!("{}%", *bg_tolerance);
-                        self.renderer.centered_label(
-                            &mut layer,
-                            &tol_lbl,
-                            Rect::new(minus_x + 30.0 * s, row3_y, 40.0 * s, 28.0 * s),
-                            11.5 * s,
-                            color(0xe4edf8),
-                            true,
-                            true,
-                            card,
-                        );
-                        self.paint_button(
-                            &mut layer,
-                            Hit::EmojiBgTolerance(5),
-                            Rect::new(minus_x + 72.0 * s, row3_y, 28.0 * s, 28.0 * s),
-                            "+",
-                            13.0 * s,
-                            false,
-                            card,
-                        );
-                    }
-                    let submit_w = 88.0 * s;
-                    let submit_x = card.x + card.width - pad - submit_w;
-                    let can_submit = !*busy && has_image && !name.text.trim().is_empty();
-                    self.paint_button_styled(
-                        &mut layer,
-                        Hit::EmojiCreateSubmit,
-                        Rect::new(submit_x, row3_y, submit_w, 28.0 * s),
-                        if *busy {
-                            "Saving..."
-                        } else if is_editing {
-                            "Save"
-                        } else {
-                            "Create"
-                        },
-                        12.5 * s,
-                        can_submit,
-                        !*busy,
-                        card,
-                    );
-                    if is_editing {
-                        self.paint_button(
-                            &mut layer,
-                            Hit::EmojiCancelEdit,
-                            Rect::new(submit_x - 76.0 * s, row3_y, 68.0 * s, 28.0 * s),
-                            "Cancel",
-                            12.0 * s,
-                            false,
-                            card,
-                        );
-                    }
+                    let foot_y = card.y + card.height - pad - 32.0 * s;
 
-                    let mut list_y = row3_y + 36.0 * s;
-                    if let Some(err) = error.as_deref() {
+                    if *tab == 0 {
+                        let search_y = card.y + 58.0 * s;
+                        let search_rect = Rect::new(card.x + pad, search_y, fw, 32.0 * s);
+                        search.draw(
+                            &mut self.renderer,
+                            &mut layer,
+                            search_rect,
+                            13.0 * s,
+                            app_focused && self.focus == Focus::ModalField,
+                            "Search emojis (fire, skull, thumbsup...)",
+                            card,
+                        );
+                        self.hit_rects.push((Hit::ModalField(0), search_rect));
+
+                        let q = search.text.trim().to_ascii_lowercase();
+                        let custom_matches: Vec<(String, String)> = self
+                            .custom_emojis
+                            .iter()
+                            .filter(|e| q.is_empty() || e.name.to_ascii_lowercase().contains(&q))
+                            .map(|e| (e.name.clone(), e.attachment_id.clone()))
+                            .collect();
+                        let std_matches: Vec<&crate::emoji::StandardEmoji> = if q.is_empty() {
+                            STANDARD_EMOJIS.iter().collect()
+                        } else {
+                            search_standard_emojis(&q, STANDARD_EMOJIS.len())
+                        };
+
+                        let grid_y = search_y + 42.0 * s;
+                        let grid_h = (foot_y - grid_y - 10.0 * s).max(60.0 * s);
+                        let grid_clip = Rect::new(card.x + pad, grid_y, fw, grid_h);
+                        let gap = 4.0 * s;
+                        let cols = ((fw / (40.0 * s)).floor() as usize).clamp(6, 10);
+                        let cell = ((fw - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(32.0 * s);
+
+                        let mut total_h = 0.0f32;
+                        if !custom_matches.is_empty() {
+                            let rows = custom_matches.len().div_ceil(cols);
+                            total_h += 20.0 * s + rows as f32 * (cell + gap) + 10.0 * s;
+                        }
+                        if !std_matches.is_empty() {
+                            let rows = std_matches.len().div_ceil(cols);
+                            total_h += 20.0 * s + rows as f32 * (cell + gap) + 6.0 * s;
+                        }
+                        *max_scroll = (total_h - grid_h).max(0.0);
+                        *scroll_y = scroll_y.clamp(0.0, *max_scroll);
+
+                        let mut y_cur = grid_y - *scroll_y;
+                        let mut hover_label: Option<String> = None;
+
+                        if custom_matches.is_empty() && std_matches.is_empty() {
+                            self.renderer.centered_label(
+                                &mut layer,
+                                "No matching emojis.",
+                                grid_clip,
+                                12.5 * s,
+                                color(0x6e8098),
+                                false,
+                                true,
+                                grid_clip,
+                            );
+                        } else {
+                            if !custom_matches.is_empty() {
+                                self.renderer.label(
+                                    &mut layer,
+                                    "SERVER EMOJIS",
+                                    Vec2::new(grid_clip.x, y_cur + 2.0 * s),
+                                    10.5 * s,
+                                    color(0x7c90a8),
+                                    true,
+                                    grid_clip,
+                                );
+                                y_cur += 20.0 * s;
+                                for (idx, (em_name, att_id)) in custom_matches.iter().enumerate() {
+                                    let c = idx % cols;
+                                    let r = idx / cols;
+                                    let cr = Rect::new(
+                                        grid_clip.x + c as f32 * (cell + gap),
+                                        y_cur + r as f32 * (cell + gap),
+                                        cell,
+                                        cell,
+                                    );
+                                    if cr.y + cr.height >= grid_clip.y
+                                        && cr.y <= grid_clip.y + grid_clip.height
+                                    {
+                                        let hit = Hit::InsertEmojiShortcode(em_name.clone());
+                                        if self.controls.is_hovered(&hit) {
+                                            layer.rounded(cr, [7.0 * s; 4], color(0x243448), grid_clip);
+                                            hover_label = Some(format!(":{em_name}:"));
+                                        }
+                                        let inner = Rect::new(
+                                            cr.x + 5.0 * s,
+                                            cr.y + 5.0 * s,
+                                            cr.width - 10.0 * s,
+                                            cr.height - 10.0 * s,
+                                        );
+                                        if let Some(sz) = self.renderer.image_size(att_id) {
+                                            layer.image_contain(
+                                                att_id.clone(),
+                                                inner,
+                                                sz,
+                                                [3.0 * s; 4],
+                                                grid_clip,
+                                            );
+                                        } else {
+                                            layer.rounded(inner, [4.0 * s; 4], color(0x253041), grid_clip);
+                                        }
+                                        self.hit_rects.push((hit, intersect(cr, grid_clip)));
+                                    }
+                                }
+                                let rows = custom_matches.len().div_ceil(cols);
+                                y_cur += rows as f32 * (cell + gap) + 10.0 * s;
+                            }
+                            if !std_matches.is_empty() {
+                                self.renderer.label(
+                                    &mut layer,
+                                    "STANDARD EMOJIS",
+                                    Vec2::new(grid_clip.x, y_cur + 2.0 * s),
+                                    10.5 * s,
+                                    color(0x7c90a8),
+                                    true,
+                                    grid_clip,
+                                );
+                                y_cur += 20.0 * s;
+                                for (idx, em) in std_matches.iter().enumerate() {
+                                    let c = idx % cols;
+                                    let r = idx / cols;
+                                    let cr = Rect::new(
+                                        grid_clip.x + c as f32 * (cell + gap),
+                                        y_cur + r as f32 * (cell + gap),
+                                        cell,
+                                        cell,
+                                    );
+                                    if cr.y + cr.height >= grid_clip.y
+                                        && cr.y <= grid_clip.y + grid_clip.height
+                                    {
+                                        let hit = Hit::InsertUnicodeEmoji(em.glyph.into());
+                                        if self.controls.is_hovered(&hit) {
+                                            layer.rounded(cr, [7.0 * s; 4], color(0x243448), grid_clip);
+                                            hover_label = Some(format!("{}  :{}:", em.glyph, em.name));
+                                        }
+                                        self.renderer.centered_label(
+                                            &mut layer,
+                                            em.glyph,
+                                            cr,
+                                            22.0 * s,
+                                            color(0xffffff),
+                                            false,
+                                            true,
+                                            grid_clip,
+                                        );
+                                        self.hit_rects.push((hit, intersect(cr, grid_clip)));
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(lbl) = hover_label {
+                            self.renderer.centered_label(
+                                &mut layer,
+                                &lbl,
+                                Rect::new(card.x + pad, foot_y, fw - 96.0 * s, 32.0 * s),
+                                13.0 * s,
+                                color(0xc9d9ec),
+                                false,
+                                false,
+                                card,
+                            );
+                        }
+                    } else {
+                        // Create / edit custom emoji section
+                        let prev_sz = 58.0 * s;
+                        let prev_y = card.y + 58.0 * s;
+                        let prev_rect = Rect::new(card.x + pad, prev_y, prev_sz, prev_sz);
+                        layer.rounded(prev_rect, [8.0 * s; 4], color(0x283446), card);
+                        let prev_in = Rect::new(
+                            prev_rect.x + 1.0,
+                            prev_rect.y + 1.0,
+                            prev_rect.width - 2.0,
+                            prev_rect.height - 2.0,
+                        );
+                        layer.rounded(prev_in, [7.0 * s; 4], color(0x141b26), card);
+                        let cells = 6usize;
+                        let cw_cell = prev_in.width / cells as f32;
+                        let ch_cell = prev_in.height / cells as f32;
+                        for ry in 0..cells {
+                            for rx in 0..cells {
+                                if (rx + ry) % 2 == 1 {
+                                    layer.rect(
+                                        Rect::new(
+                                            prev_in.x + rx as f32 * cw_cell,
+                                            prev_in.y + ry as f32 * ch_cell,
+                                            cw_cell,
+                                            ch_cell,
+                                        ),
+                                        color(0x202a39),
+                                        prev_in,
+                                    );
+                                }
+                            }
+                        }
+                        let preview_key = if self.renderer.image_size("__emoji_preview__").is_some() {
+                            Some("__emoji_preview__".to_owned())
+                        } else {
+                            existing_attachment_id
+                                .as_ref()
+                                .filter(|id| self.renderer.image_size(id).is_some())
+                                .cloned()
+                        };
+                        if let Some(pid) = preview_key {
+                            if let Some(sz) = self.renderer.image_size(&pid) {
+                                let img_box = Rect::new(
+                                    prev_in.x + 4.0 * s,
+                                    prev_in.y + 4.0 * s,
+                                    prev_in.width - 8.0 * s,
+                                    prev_in.height - 8.0 * s,
+                                );
+                                layer.image_contain(pid, img_box, sz, [4.0 * s; 4], card);
+                            }
+                        } else {
+                            let isz = 22.0 * s;
+                            layer.icon(
+                                Icon::Image,
+                                0x5c6f88,
+                                Rect::new(
+                                    prev_in.x + (prev_in.width - isz) * 0.5,
+                                    prev_in.y + (prev_in.height - isz) * 0.5,
+                                    isz,
+                                    isz,
+                                ),
+                                card,
+                            );
+                        }
+                        self.hit_rects.push((Hit::EmojiPickImage, prev_rect));
+
+                        let field_x = prev_rect.x + prev_rect.width + 10.0 * s;
+                        let field_w = (card.x + card.width - pad - field_x).max(120.0 * s);
+                        let name_rect = Rect::new(field_x, prev_y, field_w, 32.0 * s);
+                        name.draw(
+                            &mut self.renderer,
+                            &mut layer,
+                            name_rect,
+                            13.5 * s,
+                            app_focused && self.focus == Focus::ModalField,
+                            "emoji_name",
+                            card,
+                        );
+                        self.hit_rects.push((Hit::ModalField(0), name_rect));
+
+                        let has_image = raw_bytes.is_some() || existing_attachment_id.is_some();
+                        let row2_y = prev_y + 38.0 * s;
+                        let rm_w = 104.0 * s;
+                        let pick_w = (field_w - rm_w - 8.0 * s).max(96.0 * s);
+                        self.paint_button(
+                            &mut layer,
+                            Hit::EmojiPickImage,
+                            Rect::new(field_x, row2_y, pick_w, 28.0 * s),
+                            if has_image {
+                                "Replace Image / GIF"
+                            } else {
+                                "Pick / Paste Image"
+                            },
+                            11.5 * s,
+                            false,
+                            card,
+                        );
+                        self.paint_button_styled(
+                            &mut layer,
+                            Hit::EmojiToggleRemoveBg,
+                            Rect::new(field_x + pick_w + 8.0 * s, row2_y, rm_w, 28.0 * s),
+                            if *remove_bg { "BG: Keyed" } else { "Remove BG" },
+                            11.5 * s,
+                            raw_bytes.is_some(),
+                            *remove_bg,
+                            card,
+                        );
+
+                        // Action + tolerance row
+                        let row3_y = prev_y + 74.0 * s;
+                        if *remove_bg {
+                            self.renderer.centered_label(
+                                &mut layer,
+                                "Tolerance",
+                                Rect::new(card.x + pad, row3_y, 62.0 * s, 28.0 * s),
+                                11.5 * s,
+                                color(0x9fb2c9),
+                                false,
+                                false,
+                                card,
+                            );
+                            let minus_x = card.x + pad + 64.0 * s;
+                            self.paint_button(
+                                &mut layer,
+                                Hit::EmojiBgTolerance(-5),
+                                Rect::new(minus_x, row3_y, 28.0 * s, 28.0 * s),
+                                "-",
+                                13.0 * s,
+                                false,
+                                card,
+                            );
+                            let tol_lbl = format!("{}%", *bg_tolerance);
+                            self.renderer.centered_label(
+                                &mut layer,
+                                &tol_lbl,
+                                Rect::new(minus_x + 30.0 * s, row3_y, 40.0 * s, 28.0 * s),
+                                11.5 * s,
+                                color(0xe4edf8),
+                                true,
+                                true,
+                                card,
+                            );
+                            self.paint_button(
+                                &mut layer,
+                                Hit::EmojiBgTolerance(5),
+                                Rect::new(minus_x + 72.0 * s, row3_y, 28.0 * s, 28.0 * s),
+                                "+",
+                                13.0 * s,
+                                false,
+                                card,
+                            );
+                        }
+                        let submit_w = 88.0 * s;
+                        let submit_x = card.x + card.width - pad - submit_w;
+                        let can_submit = !*busy && has_image && !name.text.trim().is_empty();
+                        self.paint_button_styled(
+                            &mut layer,
+                            Hit::EmojiCreateSubmit,
+                            Rect::new(submit_x, row3_y, submit_w, 28.0 * s),
+                            if *busy {
+                                "Saving..."
+                            } else if is_editing {
+                                "Save"
+                            } else {
+                                "Create"
+                            },
+                            12.5 * s,
+                            can_submit,
+                            true,
+                            card,
+                        );
+                        if is_editing {
+                            self.paint_button(
+                                &mut layer,
+                                Hit::EmojiCancelEdit,
+                                Rect::new(submit_x - 76.0 * s, row3_y, 68.0 * s, 28.0 * s),
+                                "Cancel",
+                                12.0 * s,
+                                false,
+                                card,
+                            );
+                        }
+
+                        let mut list_y = row3_y + 36.0 * s;
+                        if let Some(err) = error.as_deref() {
+                            self.renderer.label(
+                                &mut layer,
+                                err,
+                                Vec2::new(card.x + pad, list_y),
+                                11.5 * s,
+                                color(0xeb7882),
+                                false,
+                                card,
+                            );
+                            list_y += 20.0 * s;
+                        }
+                        layer.rect(
+                            Rect::new(card.x + pad, list_y, fw, 1.0),
+                            color(0x253041),
+                            card,
+                        );
+                        list_y += 10.0 * s;
+
+                        let count_hdr = format!("SERVER EMOJIS ({})", self.custom_emojis.len());
                         self.renderer.label(
                             &mut layer,
-                            err,
+                            &count_hdr,
                             Vec2::new(card.x + pad, list_y),
-                            11.5 * s,
-                            color(0xeb7882),
-                            false,
+                            10.5 * s,
+                            color(0x7c90a8),
+                            true,
                             card,
                         );
                         list_y += 20.0 * s;
-                    }
-                    layer.rect(
-                        Rect::new(card.x + pad, list_y, fw, 1.0),
-                        color(0x253041),
-                        card,
-                    );
-                    list_y += 10.0 * s;
 
-                    let count_hdr = format!("AVAILABLE ({}) — click to insert", self.custom_emojis.len());
-                    self.renderer.label(
-                        &mut layer,
-                        &count_hdr,
-                        Vec2::new(card.x + pad, list_y),
-                        10.5 * s,
-                        color(0x7c90a8),
-                        true,
-                        card,
-                    );
-                    list_y += 20.0 * s;
-
-                    let foot_y = card.y + card.height - pad - 32.0 * s;
-                    let list_h = (foot_y - list_y - 10.0 * s).max(40.0 * s);
-                    let list_clip = Rect::new(card.x + pad, list_y, fw, list_h);
-                    if self.custom_emojis.is_empty() {
-                        self.renderer.centered_label(
-                            &mut layer,
-                            "No server emojis yet — add the first one above!",
-                            list_clip,
-                            12.5 * s,
-                            color(0x6e8098),
-                            false,
-                            true,
-                            list_clip,
-                        );
-                    } else {
-                        let my_id = self
-                            .self_member
-                            .as_ref()
-                            .map(|m| m.id.clone())
-                            .unwrap_or_default();
-                        let emojis_snap = self.custom_emojis.clone();
-                        let cols = 2usize;
-                        let gap = 8.0 * s;
-                        let col_w = (fw - gap) * 0.5;
-                        let item_h = 36.0 * s;
-                        for (idx, em) in emojis_snap.into_iter().enumerate() {
-                            let c = idx % cols;
-                            let r = idx / cols;
-                            let iy = list_y + r as f32 * (item_h + 6.0 * s);
-                            if iy + item_h > list_clip.y + list_clip.height {
-                                break;
-                            }
-                            let ix = card.x + pad + c as f32 * (col_w + gap);
-                            let row_r = Rect::new(ix, iy, col_w, item_h);
-                            let ins_hit = Hit::InsertEmojiShortcode(em.name.clone());
-                            let hov = self.controls.is_hovered(&ins_hit);
-                            let being_edited = editing_id.as_deref() == Some(em.id.as_str());
-                            layer.rounded(
-                                row_r,
-                                [7.0 * s; 4],
-                                color(if being_edited {
-                                    0x23384f
-                                } else if hov {
-                                    0x223044
-                                } else {
-                                    0x131a26
-                                }),
+                        let list_h = (foot_y - list_y - 10.0 * s).max(40.0 * s);
+                        let list_clip = Rect::new(card.x + pad, list_y, fw, list_h);
+                        if self.custom_emojis.is_empty() {
+                            self.renderer.centered_label(
+                                &mut layer,
+                                "No custom emojis yet.",
+                                list_clip,
+                                12.5 * s,
+                                color(0x6e8098),
+                                false,
+                                true,
                                 list_clip,
                             );
-                            let thumb_sz = 24.0 * s;
-                            let thumb_r = Rect::new(
-                                row_r.x + 6.0 * s,
-                                row_r.y + (row_r.height - thumb_sz) * 0.5,
-                                thumb_sz,
-                                thumb_sz,
-                            );
-                            if let Some(sz) = self.renderer.image_size(&em.attachment_id) {
-                                layer.image_contain(
-                                    em.attachment_id,
-                                    thumb_r,
-                                    sz,
-                                    [3.0 * s; 4],
+                        } else {
+                            let my_id = self
+                                .self_member
+                                .as_ref()
+                                .map(|m| m.id.clone())
+                                .unwrap_or_default();
+                            let emojis_snap = self.custom_emojis.clone();
+                            let cols = 2usize;
+                            let gap = 8.0 * s;
+                            let col_w = (fw - gap) * 0.5;
+                            let item_h = 36.0 * s;
+                            for (idx, em) in emojis_snap.into_iter().enumerate() {
+                                let c = idx % cols;
+                                let r = idx / cols;
+                                let iy = list_y + r as f32 * (item_h + 6.0 * s);
+                                if iy + item_h > list_clip.y + list_clip.height {
+                                    break;
+                                }
+                                let ix = card.x + pad + c as f32 * (col_w + gap);
+                                let row_r = Rect::new(ix, iy, col_w, item_h);
+                                let ins_hit = Hit::InsertEmojiShortcode(em.name.clone());
+                                let hov = self.controls.is_hovered(&ins_hit);
+                                let being_edited = editing_id.as_deref() == Some(em.id.as_str());
+                                layer.rounded(
+                                    row_r,
+                                    [7.0 * s; 4],
+                                    color(if being_edited {
+                                        0x23384f
+                                    } else if hov {
+                                        0x223044
+                                    } else {
+                                        0x131a26
+                                    }),
                                     list_clip,
                                 );
-                            } else {
-                                layer.rounded(thumb_r, [4.0 * s; 4], color(0x253041), list_clip);
-                            }
-                            let mine = em.creator_id == my_id;
-                            let act_w = if mine { 52.0 * s } else { 0.0 };
-                            let ins_rect = Rect::new(
-                                row_r.x,
-                                row_r.y,
-                                (row_r.width - act_w).max(20.0),
-                                row_r.height,
-                            );
-                            let short = format!(":{}:", em.name);
-                            self.renderer.centered_label_fit(
-                                &mut layer,
-                                &short,
-                                Rect::new(
-                                    thumb_r.x + thumb_r.width + 6.0 * s,
+                                let thumb_sz = 24.0 * s;
+                                let thumb_r = Rect::new(
+                                    row_r.x + 6.0 * s,
+                                    row_r.y + (row_r.height - thumb_sz) * 0.5,
+                                    thumb_sz,
+                                    thumb_sz,
+                                );
+                                if let Some(sz) = self.renderer.image_size(&em.attachment_id) {
+                                    layer.image_contain(
+                                        em.attachment_id,
+                                        thumb_r,
+                                        sz,
+                                        [3.0 * s; 4],
+                                        list_clip,
+                                    );
+                                } else {
+                                    layer.rounded(thumb_r, [4.0 * s; 4], color(0x253041), list_clip);
+                                }
+                                let mine = em.creator_id == my_id;
+                                let act_w = if mine { 52.0 * s } else { 0.0 };
+                                let ins_rect = Rect::new(
+                                    row_r.x,
                                     row_r.y,
-                                    (ins_rect.width - thumb_sz - 14.0 * s).max(16.0),
+                                    (row_r.width - act_w).max(20.0),
                                     row_r.height,
-                                ),
-                                12.0 * s,
-                                color(0xdce8f8),
-                                false,
-                                false,
-                                intersect(ins_rect, list_clip),
-                            );
-                            self.hit_rects.push((ins_hit, intersect(ins_rect, list_clip)));
-                            if mine {
-                                let edit_r = Rect::new(
-                                    row_r.x + row_r.width - 50.0 * s,
-                                    row_r.y + (row_r.height - 24.0 * s) * 0.5,
-                                    24.0 * s,
-                                    24.0 * s,
                                 );
-                                self.paint_icon_button(
+                                let short = format!(":{}:", em.name);
+                                self.renderer.centered_label_fit(
                                     &mut layer,
-                                    Hit::EditCustomEmoji(em.id.clone()),
-                                    edit_r,
-                                    Icon::Edit,
-                                    12.5 * s,
-                                    true,
-                                    being_edited,
+                                    &short,
+                                    Rect::new(
+                                        thumb_r.x + thumb_r.width + 6.0 * s,
+                                        row_r.y,
+                                        (ins_rect.width - thumb_sz - 14.0 * s).max(16.0),
+                                        row_r.height,
+                                    ),
+                                    12.0 * s,
+                                    color(0xdce8f8),
                                     false,
                                     false,
-                                    list_clip,
+                                    intersect(ins_rect, list_clip),
                                 );
-                                let del_r = Rect::new(
-                                    row_r.x + row_r.width - 25.0 * s,
-                                    row_r.y + (row_r.height - 24.0 * s) * 0.5,
-                                    24.0 * s,
-                                    24.0 * s,
-                                );
-                                self.paint_icon_button(
-                                    &mut layer,
-                                    Hit::DeleteCustomEmoji(em.id),
-                                    del_r,
-                                    Icon::Trash,
-                                    12.5 * s,
-                                    true,
-                                    false,
-                                    true,
-                                    false,
-                                    list_clip,
-                                );
+                                self.hit_rects.push((ins_hit, intersect(ins_rect, list_clip)));
+                                if mine {
+                                    let edit_r = Rect::new(
+                                        row_r.x + row_r.width - 50.0 * s,
+                                        row_r.y + (row_r.height - 24.0 * s) * 0.5,
+                                        24.0 * s,
+                                        24.0 * s,
+                                    );
+                                    self.paint_icon_button(
+                                        &mut layer,
+                                        Hit::EditCustomEmoji(em.id.clone()),
+                                        edit_r,
+                                        Icon::Edit,
+                                        12.5 * s,
+                                        true,
+                                        being_edited,
+                                        false,
+                                        false,
+                                        list_clip,
+                                    );
+                                    let del_r = Rect::new(
+                                        row_r.x + row_r.width - 25.0 * s,
+                                        row_r.y + (row_r.height - 24.0 * s) * 0.5,
+                                        24.0 * s,
+                                        24.0 * s,
+                                    );
+                                    self.paint_icon_button(
+                                        &mut layer,
+                                        Hit::DeleteCustomEmoji(em.id),
+                                        del_r,
+                                        Icon::Trash,
+                                        12.5 * s,
+                                        true,
+                                        false,
+                                        true,
+                                        false,
+                                        list_clip,
+                                    );
+                                }
                             }
                         }
                     }
@@ -15150,7 +15655,13 @@ fn active_input_in<'a>(
                 6 => Some(bio),
                 _ => Some(handle),
             },
-            Modal::EmojiManager { name, .. } => Some(name),
+            Modal::EmojiManager { tab, search, name, .. } => {
+                if *tab == 0 {
+                    Some(search)
+                } else {
+                    Some(name)
+                }
+            }
         };
     }
     if forum_compose_open && no_active_thread && is_forum_channel {
@@ -15241,7 +15752,13 @@ fn editor_for_hit_in<'a>(
             Modal::ConfirmDelete { .. }
             | Modal::AvatarCrop { .. }
             | Modal::MemberProfile { .. } => None,
-            Modal::EmojiManager { name, .. } => Some(name),
+            Modal::EmojiManager { tab, search, name, .. } => {
+                if *tab == 0 {
+                    Some(search)
+                } else {
+                    Some(name)
+                }
+            }
             _ => None,
         },
         _ => None,
@@ -15291,16 +15808,20 @@ fn is_emoji_only_message(body: &str, custom_emojis: &[CustomEmoji]) -> bool {
             let mut end = start;
             while end < bytes.len()
                 && end - start < 32
-                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+                && (bytes[end].is_ascii_alphanumeric()
+                    || bytes[end] == b'_'
+                    || bytes[end] == b'-'
+                    || bytes[end] == b'+')
             {
                 end += 1;
             }
-            if end - start >= 2
+            if end - start >= 1
                 && end < bytes.len()
                 && bytes[end] == b':'
-                && custom_emojis
+                && (custom_emojis
                     .iter()
                     .any(|e| e.name.eq_ignore_ascii_case(&trimmed[start..end]))
+                    || lookup_standard_emoji(&trimmed[start..end]).is_some())
             {
                 count += 1;
                 if count > 6 {

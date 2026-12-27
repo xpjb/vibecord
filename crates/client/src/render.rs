@@ -548,7 +548,7 @@ pub struct Selection {
     pub focus: TextPoint,
 }
 
-const INLINE_EMOJI_PLACEHOLDER: &str = "\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}";
+const INLINE_EMOJI_PLACEHOLDER: &str = "\u{200B}\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{200B}";
 
 struct CachedMarkdown {
     source_hash: u64,
@@ -1629,7 +1629,7 @@ impl Renderer {
         if needs_rebuild {
             let mut display = String::with_capacity(body.len());
             let mut inline_emojis: Vec<(std::ops::Range<usize>, String, String)> = Vec::new();
-            if self.custom_emojis.is_empty() || !body.contains(':') {
+            if !body.contains(':') {
                 display.push_str(body);
             } else {
                 let bytes = body.as_bytes();
@@ -1689,17 +1689,23 @@ impl Renderer {
                             && end - start < 32
                             && (bytes[end].is_ascii_alphanumeric()
                                 || bytes[end] == b'_'
-                                || bytes[end] == b'-')
+                                || bytes[end] == b'-'
+                                || bytes[end] == b'+')
                         {
                             end += 1;
                         }
-                        if end - start >= 2 && end < bytes.len() && bytes[end] == b':' {
+                        if end - start >= 1 && end < bytes.len() && bytes[end] == b':' {
                             let lower = body[start..end].to_ascii_lowercase();
                             if let Some(att_id) = self.custom_emojis.get(&lower) {
                                 let d_start = display.len();
                                 display.push_str(INLINE_EMOJI_PLACEHOLDER);
                                 let d_end = display.len();
                                 inline_emojis.push((d_start..d_end, att_id.clone(), lower));
+                                i = end + 1;
+                                continue;
+                            }
+                            if let Some(glyph) = crate::emoji::lookup_standard_emoji(&lower) {
+                                display.push_str(glyph);
                                 i = end + 1;
                                 continue;
                             }
@@ -2871,5 +2877,75 @@ mod tests {
         };
         let block = text.shape_transient("hi 😀🔥👍🚨🌀", &style).unwrap();
         assert!(text.measure(block).width_em() > 5.0);
+    }
+
+    #[test]
+    fn emoji_only_placeholder_produces_non_empty_barkdown_selection_bounds() {
+        let fonts = FontPack::load_native().expect("load native fonts");
+        let mut text = TextService::new();
+        let h_sans = text.map_font(fonts.sans, 0).unwrap();
+        let chain = text.register_chain(&[h_sans]).unwrap();
+        let faces = Faces {
+            prose: [chain; 4],
+            mono: [chain; 4],
+        };
+        let doc = Document::new(INLINE_EMOJI_PLACEHOLDER);
+        let mut preview = Preview::new(1);
+        let style = Style {
+            chain,
+            wrap_em: Some(20.0),
+            align: Align::Left,
+            line_spacing: 1.15,
+        };
+        preview.sync_styled(
+            &doc,
+            &mut text,
+            faces,
+            Theme {
+                alternate: false,
+                italic: true,
+            },
+            style,
+            26.0,
+            BlockSpacing::Compact,
+        );
+        let scene = preview.scene(
+            &mut text,
+            &doc,
+            Rect::new(0.0, 0.0, 400.0, preview.height + 8.0),
+            Vec2::default(),
+        );
+        let rects = preview.selection(&scene, &text, &doc, 0..INLINE_EMOJI_PLACEHOLDER.len());
+        assert!(
+            rects.iter().any(|d| d.rect.width > 10.0 && d.rect.height > 10.0),
+            "emoji-only custom emoji placeholder must produce non-empty layout bounds, got {rects:?}"
+        );
+    }
+
+    #[test]
+    fn all_standard_emojis_shape_in_twemoji() {
+        let fonts = FontPack::load_native().expect("load native fonts");
+        let emoji_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/emoji.ttf");
+        let emoji = sanscale::read_font_file(&emoji_path).expect("read Twemoji COLR");
+        let mut text = TextService::new();
+        let h_sans = text.map_font(fonts.sans, 0).unwrap();
+        let h_emoji = text.map_font(emoji, 0).unwrap();
+        let chain = text.register_chain(&[h_sans, h_emoji]).unwrap();
+        let style = Style {
+            chain,
+            wrap_em: None,
+            align: Align::Left,
+            line_spacing: 1.0,
+        };
+        for e in crate::emoji::STANDARD_EMOJIS {
+            let block = text.shape_transient(e.glyph, &style).unwrap();
+            assert!(
+                text.measure(block).width_em() > 0.5,
+                "standard emoji :{} ({}) had zero width",
+                e.name,
+                e.glyph
+            );
+        }
     }
 }
