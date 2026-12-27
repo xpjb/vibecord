@@ -905,6 +905,29 @@ impl VibecordApp {
         }
     }
 
+    pub fn inject_demo_member(&mut self, member: Member, online: bool) {
+        if online {
+            self.online_members.insert(member.id.clone());
+        }
+        self.members.insert(member.id.clone(), member);
+    }
+
+    pub fn inject_demo_image(&mut self, ctx: &Ctx, id: &str, w: u32, h: u32, rgba: &[u8]) {
+        self.renderer.upload_rgba(ctx, id.to_owned(), w, h, rgba);
+    }
+
+    pub fn inject_demo_speaking(&mut self, device_id: &str) {
+        self.speaking_devices.insert(device_id.to_owned());
+    }
+
+    pub fn set_demo_sidebar_open(&mut self, open: bool) {
+        self.sidebar_open = open;
+    }
+
+    pub fn clear_demo_typing(&mut self) {
+        self.typing_until.clear();
+    }
+
     pub fn select_channel_by_index(&mut self, idx: usize) {
         if let Some(ch) = self.channels.get(idx).cloned() {
             self.save_active_draft();
