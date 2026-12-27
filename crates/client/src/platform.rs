@@ -480,6 +480,7 @@ mod imp {
             on_signal: impl Fn(String, RtcSignalPayload) + Send + Sync + 'static,
             on_stream_changed: impl Fn(bool) + Send + Sync + 'static,
             on_speaking: impl Fn(String, bool) + Send + Sync + 'static,
+            _on_watched_cleared: impl Fn() + Send + Sync + 'static,
         ) {
             #[cfg(not(target_os = "android"))]
             self.desktop_voice.stop();
@@ -489,6 +490,8 @@ mod imp {
             self.on_stream_changed = Some(Arc::new(on_stream_changed));
             self.on_speaking = Some(Arc::new(on_speaking));
         }
+
+        pub fn set_watched_streams(&self, _device_ids: &[String]) {}
 
         #[cfg(not(target_os = "android"))]
         pub fn set_video_frame_cb(
@@ -591,6 +594,7 @@ mod imp {
             send_signal: &js_sys::Function,
             on_stream_changed: &js_sys::Function,
             on_speaking: &js_sys::Function,
+            on_watched_cleared: &js_sys::Function,
         );
         #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = playCue)]
         fn rtc_play_cue(name: &str);
@@ -604,6 +608,8 @@ mod imp {
         fn rtc_set_muted(muted: bool);
         #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = setDeafened)]
         fn rtc_set_deafened(deafened: bool);
+        #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = setWatchedStreams)]
+        fn rtc_set_watched_streams(device_ids_json: &str);
         #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = toggleScreenShare)]
         fn rtc_toggle_screen_share();
         #[wasm_bindgen(js_namespace = ["window", "__vibecordRtc"], js_name = handleSignal)]
@@ -847,6 +853,7 @@ mod imp {
             on_signal: impl Fn(String, RtcSignalPayload) + 'static,
             on_stream_changed: impl Fn(bool) + 'static,
             on_speaking: impl Fn(String, bool) + 'static,
+            on_watched_cleared: impl Fn() + 'static,
         ) {
             self._closures.clear();
             let sig_cb = Closure::wrap(Box::new(move |to_device: String, payload_json: String| {
@@ -860,6 +867,9 @@ mod imp {
             let speak_cb = Closure::wrap(Box::new(move |device_id: String, speaking: bool| {
                 on_speaking(device_id, speaking);
             }) as Box<dyn FnMut(String, bool)>);
+            let clear_cb = Closure::wrap(Box::new(move || {
+                on_watched_cleared();
+            }) as Box<dyn FnMut()>);
             let ice_json = serde_json::to_string(ice_servers).unwrap_or_else(|_| "[]".into());
             rtc_configure(
                 self_device_id,
@@ -867,10 +877,17 @@ mod imp {
                 sig_cb.as_ref().unchecked_ref(),
                 stream_cb.as_ref().unchecked_ref(),
                 speak_cb.as_ref().unchecked_ref(),
+                clear_cb.as_ref().unchecked_ref(),
             );
             self._closures.push(sig_cb.into_js_value());
             self._closures.push(stream_cb.into_js_value());
             self._closures.push(speak_cb.into_js_value());
+            self._closures.push(clear_cb.into_js_value());
+        }
+
+        pub fn set_watched_streams(&self, device_ids: &[String]) {
+            let json = serde_json::to_string(device_ids).unwrap_or_else(|_| "[]".into());
+            rtc_set_watched_streams(&json);
         }
 
         pub fn join(&mut self, peer_device_ids: &[String]) {

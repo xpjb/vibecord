@@ -239,27 +239,27 @@ mod imp {
                                             });
 
                                             let mut heartbeat = tokio::time::interval(
-                                                std::time::Duration::from_secs(8),
+                                                std::time::Duration::from_secs(15),
                                             );
                                             heartbeat.tick().await;
-                                            let mut awaiting_pong = false;
+                                            let mut missed_pongs = 0u8;
                                             let mut reason = "connection closed".to_owned();
 
                                             loop {
                                                 tokio::select! {
                                                     _ = heartbeat.tick() => {
-                                                        if awaiting_pong {
+                                                        if missed_pongs >= 2 {
                                                             reason = "connection timed out".into();
                                                             break;
                                                         }
-                                                        awaiting_pong = true;
+                                                        missed_pongs = missed_pongs.saturating_add(1);
                                                         if out_tx.send(ClientFrame::Ping).is_err() {
                                                             break;
                                                         }
                                                     }
                                                     msg = stream.next() => {
                                                         let Some(msg) = msg else { break; };
-                                                        awaiting_pong = false;
+                                                        missed_pongs = 0;
                                                         match msg {
                                                             Ok(WsMessage::Text(text)) => {
                                                                 if let Ok(frame) =
@@ -766,7 +766,7 @@ mod imp {
         socket: Option<web_sys::WebSocket>,
         epoch: u64,
         attempt: u32,
-        awaiting_pong: bool,
+        missed_pongs: u8,
         retry_timer: Option<i32>,
         heartbeat_timer: Option<i32>,
         probe_timer: Option<i32>,
@@ -790,7 +790,7 @@ mod imp {
 
         fn detach_socket(&mut self) {
             self.clear_timers();
-            self.awaiting_pong = false;
+            self.missed_pongs = 0;
             if let Some(ws) = self.socket.take() {
                 ws.set_onopen(None);
                 ws.set_onmessage(None);
@@ -834,7 +834,7 @@ mod imp {
                     return;
                 }
                 st.attempt = 0;
-                st.awaiting_pong = false;
+                st.missed_pongs = 0;
                 if let Ok(auth) =
                     serde_json::to_string(&ClientFrame::Auth { token: token_open.clone() })
                 {
@@ -854,7 +854,7 @@ mod imp {
                 if st.epoch != my_gen {
                     return;
                 }
-                st.awaiting_pong = false;
+                st.missed_pongs = 0;
                 if let Some(id) = st.probe_timer.take()
                     && let Some(win) = web_sys::window()
                 {
@@ -909,7 +909,7 @@ mod imp {
                 if st.epoch != my_gen {
                     return;
                 }
-                if st.awaiting_pong {
+                if st.missed_pongs >= 2 {
                     st.detach_socket();
                     st.events
                         .borrow_mut()
@@ -922,7 +922,7 @@ mod imp {
                     {
                         if let Ok(ping) = serde_json::to_string(&ClientFrame::Ping) {
                             let _ = ws.send_with_str(&ping);
-                            st.awaiting_pong = true;
+                            st.missed_pongs = st.missed_pongs.saturating_add(1);
                         }
                     }
                     false
@@ -933,7 +933,7 @@ mod imp {
             }
         }) as Box<dyn FnMut()>);
         if let Ok(id) =
-            win.set_interval_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 8_000)
+            win.set_interval_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 15_000)
         {
             let mut st = state.borrow_mut();
             st.heartbeat_timer = Some(id);
@@ -993,7 +993,7 @@ mod imp {
                 Some(ws) if ws.ready_state() == web_sys::WebSocket::OPEN => {
                     if let Ok(ping) = serde_json::to_string(&ClientFrame::Ping) {
                         let _ = ws.send_with_str(&ping);
-                        st.awaiting_pong = true;
+                        st.missed_pongs = st.missed_pongs.max(1);
                     }
                     Some(st.epoch)
                 }
@@ -1015,7 +1015,7 @@ mod imp {
                         let dead = {
                             let mut st = st_p.borrow_mut();
                             st.probe_timer = None;
-                            if st.epoch == my_gen && st.awaiting_pong {
+                            if st.epoch == my_gen && st.missed_pongs > 0 {
                                 st.detach_socket();
                                 st.events.borrow_mut().push(NetEvent::Disconnected(
                                     "connection timed out".into(),
@@ -1059,7 +1059,7 @@ mod imp {
                 socket: None,
                 epoch: 0,
                 attempt: 0,
-                awaiting_pong: false,
+                missed_pongs: 0,
                 retry_timer: None,
                 heartbeat_timer: None,
                 probe_timer: None,

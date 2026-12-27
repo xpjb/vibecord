@@ -8,23 +8,27 @@ class VibecordRtc {
     this.sendSignal = null;
     this.onStreamChanged = null;
     this.onSpeaking = null;
+    this.onWatchedCleared = null;
     this.localAudio = null;
     this.audioCtx = null;
     this.vadNodes = new Map(); // deviceId -> { source, analyser, buf, speaking, hold }
     this.vadTimer = null;
     this.screenStream = null;
+    this.watchedStreams = new Set();
+    this.remoteVideoStreams = new Map(); // deviceId -> MediaStream
+    this.videoCards = new Map(); // deviceId -> { cardEl, videoEl }
     this.muted = false;
     this.deafened = false;
     this.inVoice = false;
     this.joiningVoice = false;
     this.joinPromise = Promise.resolve();
     this.desiredPeers = [];
-    this.peers = new Map(); // deviceId -> { pc, audioEl, videoEl, cardEl, makingOffer, pendingCandidates, signalChain }
+    this.peers = new Map(); // deviceId -> { pc, audioEl, makingOffer, pendingCandidates, signalChain }
     this.stageEl = document.getElementById("stream-stage");
     this.videoHost = document.getElementById("stream-videos");
   }
 
-  configure(selfDeviceId, iceServersJson, sendSignal, onStreamChanged, onSpeaking) {
+  configure(selfDeviceId, iceServersJson, sendSignal, onStreamChanged, onSpeaking, onWatchedCleared) {
     this.selfDeviceId = selfDeviceId || "";
     try {
       const parsed = JSON.parse(iceServersJson);
@@ -35,6 +39,7 @@ class VibecordRtc {
     this.sendSignal = sendSignal;
     this.onStreamChanged = onStreamChanged;
     this.onSpeaking = onSpeaking || null;
+    this.onWatchedCleared = onWatchedCleared || null;
   }
 
   _ensureAudioCtx() {
@@ -215,6 +220,8 @@ class VibecordRtc {
     this.inVoice = false;
     this.joiningVoice = false;
     this.desiredPeers = [];
+    this.watchedStreams.clear();
+    this.remoteVideoStreams.clear();
     for (const id of Array.from(this.vadNodes.keys())) {
       this._detachVad(id);
     }
@@ -229,7 +236,7 @@ class VibecordRtc {
       for (const t of this.localAudio.getTracks()) t.stop();
       this.localAudio = null;
     }
-    this._refreshStageVisibility();
+    this._syncWatchedCards();
   }
 
   setMuted(muted) {
@@ -245,8 +252,29 @@ class VibecordRtc {
     this.deafened = !!deafened;
     for (const peer of this.peers.values()) {
       if (peer.audioEl) peer.audioEl.muted = this.deafened;
-      if (peer.videoEl) peer.videoEl.muted = this.deafened;
     }
+    for (const [id, entry] of this.videoCards) {
+      if (entry.videoEl) entry.videoEl.muted = id === this.selfDeviceId || this.deafened;
+    }
+  }
+
+  setWatchedStreams(deviceIdsJson) {
+    this.watchedStreams.clear();
+    try {
+      const parsed = JSON.parse(deviceIdsJson);
+      if (Array.isArray(parsed)) {
+        for (const id of parsed) {
+          if (id) this.watchedStreams.add(id);
+        }
+      }
+    } catch {}
+    this._syncWatchedCards();
+  }
+
+  hideStage() {
+    this.watchedStreams.clear();
+    this._syncWatchedCards();
+    if (this.onWatchedCleared) this.onWatchedCleared();
   }
 
   async toggleScreenShare() {
@@ -271,6 +299,7 @@ class VibecordRtc {
         await this._renegotiate(id, peer);
       }
       if (this.onStreamChanged) this.onStreamChanged(true);
+      this._syncWatchedCards();
       return true;
     } catch (err) {
       console.warn("Screen share cancelled or failed:", err);
@@ -291,6 +320,8 @@ class VibecordRtc {
       this._renegotiate(id, peer);
     }
     for (const t of tracks) t.stop();
+    this.watchedStreams.delete(this.selfDeviceId);
+    this._syncWatchedCards();
     if (this.onStreamChanged) this.onStreamChanged(false);
   }
 
@@ -402,10 +433,19 @@ class VibecordRtc {
         peer.audioEl.play().catch((err) => console.warn("Remote audio play blocked:", err));
         this._attachVad(deviceId, stream);
       } else if (ev.track.kind === "video") {
-        this._mountVideo(deviceId, peer, stream);
-        ev.track.addEventListener("ended", () => this._unmountVideo(peer));
+        this.remoteVideoStreams.set(deviceId, stream);
+        this._syncWatchedCards();
+        ev.track.addEventListener("ended", () => {
+          if (this.remoteVideoStreams.get(deviceId) === stream) {
+            this.remoteVideoStreams.delete(deviceId);
+            this._syncWatchedCards();
+          }
+        });
         ev.track.addEventListener("mute", () => {
-          if (ev.track.readyState === "ended") this._unmountVideo(peer);
+          if (ev.track.readyState === "ended" && this.remoteVideoStreams.get(deviceId) === stream) {
+            this.remoteVideoStreams.delete(deviceId);
+            this._syncWatchedCards();
+          }
         });
       }
     };
@@ -435,47 +475,54 @@ class VibecordRtc {
     }
   }
 
-  _mountVideo(deviceId, peer, stream) {
-    if (!this.videoHost) return;
-    if (!peer.cardEl) {
-      const card = document.createElement("div");
-      card.className = "stream-card";
-      const video = document.createElement("video");
-      video.autoplay = true;
-      video.playsInline = true;
-      video.controls = true;
-      video.muted = this.deafened;
-      card.appendChild(video);
-      this.videoHost.appendChild(card);
-      peer.cardEl = card;
-      peer.videoEl = video;
+  _syncWatchedCards() {
+    if (!this.videoHost || !this.stageEl) return;
+    const desired = new Map();
+    for (const id of this.watchedStreams) {
+      if (id === this.selfDeviceId && this.screenStream) {
+        desired.set(id, this.screenStream);
+      } else if (this.remoteVideoStreams.has(id)) {
+        desired.set(id, this.remoteVideoStreams.get(id));
+      }
     }
-    peer.videoEl.srcObject = stream;
-    this._refreshStageVisibility();
-  }
-
-  _unmountVideo(peer) {
-    if (peer.cardEl) {
-      peer.cardEl.remove();
-      peer.cardEl = null;
-      peer.videoEl = null;
+    for (const [id, entry] of Array.from(this.videoCards)) {
+      if (!desired.has(id)) {
+        entry.cardEl.remove();
+        this.videoCards.delete(id);
+      }
     }
-    this._refreshStageVisibility();
+    for (const [id, stream] of desired) {
+      let entry = this.videoCards.get(id);
+      if (!entry) {
+        const card = document.createElement("div");
+        card.className = "stream-card";
+        const video = document.createElement("video");
+        video.autoplay = true;
+        video.playsInline = true;
+        video.controls = true;
+        video.muted = id === this.selfDeviceId || this.deafened;
+        card.appendChild(video);
+        this.videoHost.appendChild(card);
+        entry = { cardEl: card, videoEl: video };
+        this.videoCards.set(id, entry);
+      }
+      if (entry.videoEl.srcObject !== stream) {
+        entry.videoEl.srcObject = stream;
+      }
+      entry.videoEl.muted = id === this.selfDeviceId || this.deafened;
+    }
+    this.stageEl.hidden = this.videoCards.size === 0;
   }
 
   _closePeer(deviceId) {
     this._detachVad(deviceId);
+    this.remoteVideoStreams.delete(deviceId);
     const peer = this.peers.get(deviceId);
     if (!peer) return;
     this.peers.delete(deviceId);
     try { peer.pc.close(); } catch {}
     if (peer.audioEl) peer.audioEl.remove();
-    this._unmountVideo(peer);
-  }
-
-  _refreshStageVisibility() {
-    if (!this.stageEl || !this.videoHost) return;
-    this.stageEl.hidden = this.videoHost.children.length === 0;
+    this._syncWatchedCards();
   }
 }
 

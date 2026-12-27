@@ -102,6 +102,14 @@ impl Hub {
 
     pub fn voice_join(&self, session_id: u64, channel_id: String) -> Vec<VoiceParticipant> {
         let mut sessions = self.sessions.lock().unwrap();
+        let member_id = sessions.get(&session_id).map(|s| s.member_id.clone());
+        if let Some(mid) = member_id {
+            for (&sid, other) in sessions.iter_mut() {
+                if sid != session_id && other.member_id == mid && other.voice.is_some() {
+                    other.voice = None;
+                }
+            }
+        }
         if let Some(session) = sessions.get_mut(&session_id) {
             session.voice = Some(VoiceParticipant {
                 channel_id,

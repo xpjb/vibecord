@@ -72,7 +72,7 @@
   <div id="stream-stage" hidden>
     <div class="stage-head">
       <span>LIVE</span>
-      <button type="button" onclick="document.getElementById('stream-stage').hidden = true">Hide</button>
+      <button type="button" onclick="window.__vibecordRtc && window.__vibecordRtc.hideStage()">Hide</button>
     </div>
     <div id="stream-videos"></div>
   </div>

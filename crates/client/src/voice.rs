@@ -158,9 +158,11 @@ impl Drop for H264DecoderPipe {
 struct Peer {
     rtc: Rtc,
     connected: bool,
+    sdp_established: bool,
     audio_mid: Option<Mid>,
     video_mid: Option<Mid>,
     pending_offer: Option<SdpPendingOffer>,
+    pending_candidates: Vec<Candidate>,
     decoder: OpusDecoder,
     video_decoder: Option<H264DecoderPipe>,
     rtp_audio_samples: u64,
@@ -430,8 +432,8 @@ fn run_voice_loop(
             probe.local_addr().map(|a| a.ip())
         })
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let socket = match UdpSocket::bind(SocketAddr::new(local_ip, 0))
-        .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
+    let socket = match UdpSocket::bind("0.0.0.0:0")
+        .or_else(|_| UdpSocket::bind(SocketAddr::new(local_ip, 0)))
     {
         Ok(s) => s,
         Err(err) => {
@@ -439,10 +441,11 @@ fn run_voice_loop(
             return;
         }
     };
-    let local_addr = match socket.local_addr() {
+    let bound_addr = match socket.local_addr() {
         Ok(a) => a,
         Err(_) => return,
     };
+    let local_addr = SocketAddr::new(local_ip, bound_addr.port());
 
     // Quick RFC 5389 STUN Binding Request on the same UDP socket to discover public NAT address.
     let mut srflx_addr: Option<SocketAddr> = None;
@@ -455,7 +458,7 @@ fn run_voice_loop(
     if stun_list.is_empty() {
         stun_list.push("stun.l.google.com:19302".into());
     }
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(350)));
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(300)));
     'stun: for target in &stun_list {
         let Ok(addrs) = target.to_socket_addrs() else {
             continue;
@@ -463,41 +466,50 @@ fn run_voice_loop(
         let Some(stun_addr) = addrs.into_iter().find(SocketAddr::is_ipv4) else {
             continue;
         };
-        let mut req = [0u8; 20];
-        req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
-        req[4..8].copy_from_slice(&0x2112A442u32.to_be_bytes());
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0x1234_5678_9abc_def0)
-            .to_le_bytes();
-        req[8..20].copy_from_slice(&ts[..12]);
-        if socket.send_to(&req, stun_addr).is_err() {
-            continue;
-        }
-        let mut resp = [0u8; 256];
-        if let Ok((n, _)) = socket.recv_from(&mut resp) {
-            if n >= 20 && resp[0] == 0x01 && resp[1] == 0x01 && resp[8..20] == req[8..20] {
-                let mut pos = 20usize;
-                while pos + 4 <= n {
-                    let attr_type = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
-                    let attr_len = u16::from_be_bytes([resp[pos + 2], resp[pos + 3]]) as usize;
-                    pos += 4;
-                    if pos + attr_len > n {
-                        break;
+        for attempt in 0..2u8 {
+            let mut req = [0u8; 20];
+            req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+            req[4..8].copy_from_slice(&0x2112A442u32.to_be_bytes());
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0x1234_5678_9abc_def0)
+                .wrapping_add(attempt as u128)
+                .to_le_bytes();
+            req[8..20].copy_from_slice(&ts[..12]);
+            if socket.send_to(&req, stun_addr).is_err() {
+                continue;
+            }
+            let mut resp = [0u8; 256];
+            if let Ok((n, _)) = socket.recv_from(&mut resp) {
+                if n >= 20 && resp[0] == 0x01 && resp[1] == 0x01 && resp[8..20] == req[8..20] {
+                    let mut pos = 20usize;
+                    while pos + 4 <= n {
+                        let attr_type = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
+                        let attr_len = u16::from_be_bytes([resp[pos + 2], resp[pos + 3]]) as usize;
+                        pos += 4;
+                        if pos + attr_len > n {
+                            break;
+                        }
+                        if attr_type == 0x0020 && attr_len >= 8 && resp[pos + 1] == 0x01 {
+                            let port = u16::from_be_bytes([resp[pos + 2], resp[pos + 3]]) ^ 0x2112;
+                            let ip = Ipv4Addr::new(
+                                resp[pos + 4] ^ 0x21,
+                                resp[pos + 5] ^ 0x12,
+                                resp[pos + 6] ^ 0xA4,
+                                resp[pos + 7] ^ 0x42,
+                            );
+                            srflx_addr = Some(SocketAddr::new(IpAddr::V4(ip), port));
+                            break 'stun;
+                        }
+                        if attr_type == 0x0001 && attr_len >= 8 && resp[pos + 1] == 0x01 {
+                            let port = u16::from_be_bytes([resp[pos + 2], resp[pos + 3]]);
+                            let ip = Ipv4Addr::new(resp[pos + 4], resp[pos + 5], resp[pos + 6], resp[pos + 7]);
+                            srflx_addr = Some(SocketAddr::new(IpAddr::V4(ip), port));
+                            break 'stun;
+                        }
+                        pos += (attr_len + 3) & !3;
                     }
-                    if attr_type == 0x0020 && attr_len >= 8 && resp[pos + 1] == 0x01 {
-                        let port = u16::from_be_bytes([resp[pos + 2], resp[pos + 3]]) ^ 0x2112;
-                        let ip = Ipv4Addr::new(
-                            resp[pos + 4] ^ 0x21,
-                            resp[pos + 5] ^ 0x12,
-                            resp[pos + 6] ^ 0xA4,
-                            resp[pos + 7] ^ 0x42,
-                        );
-                        srflx_addr = Some(SocketAddr::new(IpAddr::V4(ip), port));
-                        break 'stun;
-                    }
-                    pos += (attr_len + 3) & !3;
                 }
             }
         }
@@ -663,9 +675,11 @@ fn run_voice_loop(
         Some(Peer {
             rtc,
             connected: false,
+            sdp_established: false,
             audio_mid: None,
             video_mid: None,
             pending_offer: None,
+            pending_candidates: Vec::new(),
             decoder,
             video_decoder: None,
             rtp_audio_samples: 0,
@@ -789,6 +803,10 @@ fn run_voice_loop(
                                 match SdpOffer::from_sdp_string(&sdp.sdp) {
                                     Ok(offer) => match peer.rtc.sdp_api().accept_offer(offer) {
                                         Ok(answer) => {
+                                            peer.sdp_established = true;
+                                            for c in peer.pending_candidates.drain(..) {
+                                                peer.rtc.add_remote_candidate(c);
+                                            }
                                             log::info!("[voice] accepted offer from {from_device_id}");
                                             on_signal(
                                                 from_device_id.clone(),
@@ -810,6 +828,10 @@ fn run_voice_loop(
                                         if let Err(e) = peer.rtc.sdp_api().accept_answer(pending, answer) {
                                             log::warn!("[voice] accept_answer({from_device_id}) failed: {e}");
                                         } else {
+                                            peer.sdp_established = true;
+                                            for c in peer.pending_candidates.drain(..) {
+                                                peer.rtc.add_remote_candidate(c);
+                                            }
                                             log::info!("[voice] accepted answer from {from_device_id}");
                                         }
                                     }
@@ -822,7 +844,11 @@ fn run_voice_loop(
                             if !candidate.candidate.is_empty() {
                                 match Candidate::from_sdp_string(&candidate.candidate) {
                                     Ok(c) => {
-                                        peer.rtc.add_remote_candidate(c);
+                                        if peer.sdp_established {
+                                            peer.rtc.add_remote_candidate(c);
+                                        } else {
+                                            peer.pending_candidates.push(c);
+                                        }
                                     }
                                     Err(e) => log::debug!("[voice] skip candidate from {from_device_id}: {e}"),
                                 }
@@ -834,7 +860,7 @@ fn run_voice_loop(
         }
 
         let now = Instant::now();
-        loop {
+        for _ in 0..256 {
             match socket.recv_from(&mut udp_buf) {
                 Ok((n, source)) if n > 0 => {
                     if let Ok(recv) = Receive::new(Protocol::Udp, source, local_addr, &udp_buf[..n])
@@ -848,8 +874,11 @@ fn run_voice_loop(
                         }
                     }
                 }
+                Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                _ => break,
+                // Windows raises WSAECONNRESET on unconnected UDP sockets after ICMP Port Unreachable.
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => continue,
+                Err(_) => break,
             }
         }
 

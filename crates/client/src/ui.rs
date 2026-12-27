@@ -11,6 +11,7 @@ pub enum Hit {
     VoiceDeafen,
     VoiceShare,
     VoiceLeave,
+    WatchStream { channel_id: String, device_id: String },
     ToggleStreamStage,
     CloseStreamStage,
     Thread(String),

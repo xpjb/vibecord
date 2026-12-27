@@ -499,6 +499,11 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
 
     let (session_id, mut out_rx, became_online) =
         state.hub.register(member.id.clone(), device_id.clone());
+    log::info!(
+        "[ws] connected @{} dev={} sid={session_id}",
+        member.handle,
+        &device_id[..device_id.len().min(8)]
+    );
 
     let channels = state.store.list_channels().unwrap_or_default();
     let members = state.store.list_active_members().unwrap_or_default();
@@ -791,6 +796,11 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                     ClientFrame::VoiceJoin { channel_id } => {
                         match state.store.is_voice_channel(&channel_id) {
                             Ok(true) => {
+                                log::info!(
+                                    "[voice] join @{} dev={} ch={channel_id}",
+                                    member.handle,
+                                    &device_id[..device_id.len().min(8)]
+                                );
                                 let participants = state.hub.voice_join(session_id, channel_id);
                                 state
                                     .hub
@@ -814,6 +824,11 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                         }
                     }
                     ClientFrame::VoiceLeave => {
+                        log::info!(
+                            "[voice] leave @{} dev={}",
+                            member.handle,
+                            &device_id[..device_id.len().min(8)]
+                        );
                         let participants = state.hub.voice_leave(session_id);
                         state
                             .hub
@@ -1001,6 +1016,11 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
     }
 
     if let Some((mid, went_offline, left_voice)) = state.hub.unregister(session_id) {
+        log::info!(
+            "[ws] disconnected @{} dev={} sid={session_id} left_voice={left_voice}",
+            member.handle,
+            &device_id[..device_id.len().min(8)]
+        );
         if went_offline {
             state.hub.broadcast(ServerFrame::Presence {
                 member_id: mid,

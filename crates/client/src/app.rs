@@ -116,6 +116,7 @@ enum LocalAction {
         rgba: Vec<u8>,
         duration: f32,
     },
+    ClearWatchedStreams,
     #[cfg(target_arch = "wasm32")]
     WebMediaNav(i32),
     #[cfg(target_arch = "wasm32")]
@@ -407,12 +408,13 @@ pub struct VibecordApp {
     online_members: HashSet<String>,
     voice_participants: Vec<VoiceParticipant>,
     active_voice_channel_id: Option<String>,
+    rejoin_voice_channel_id: Option<String>,
     voice_muted: bool,
     voice_deafened: bool,
     voice_streaming: bool,
     active_streams: Vec<String>,
+    watching_streams: HashSet<String>,
     stream_expanded: bool,
-    stream_hidden: bool,
     active_channel_id: Option<String>,
     active_thread_id: Option<String>,
     threads: HashMap<String, Vec<Thread>>,
@@ -553,12 +555,13 @@ impl VibecordApp {
             online_members: HashSet::new(),
             voice_participants: Vec::new(),
             active_voice_channel_id: None,
+            rejoin_voice_channel_id: None,
             voice_muted: false,
             voice_deafened: false,
             voice_streaming: false,
             active_streams: Vec::new(),
+            watching_streams: HashSet::new(),
             stream_expanded: false,
-            stream_hidden: false,
             active_channel_id: None,
             active_thread_id: None,
             threads: HashMap::new(),
@@ -1062,8 +1065,8 @@ impl VibecordApp {
         if self.renderer.update_yuv420_frame(ctx, &key, w, h, y, u, v) {
             if !self.active_streams.iter().any(|d| d == device_id) {
                 self.active_streams.push(device_id.to_owned());
-                self.stream_hidden = false;
             }
+            self.watching_streams.insert(device_id.to_owned());
             true
         } else {
             false
@@ -1094,7 +1097,8 @@ impl VibecordApp {
         for dev in self.active_streams.drain(..) {
             self.renderer.remove_stream(&dev);
         }
-        self.stream_hidden = false;
+        self.watching_streams.clear();
+        self.rejoin_voice_channel_id = None;
         self.threads.clear();
         self.pinned_thread_ids.clear();
         self.forum_thumbnail = None;
@@ -1207,6 +1211,7 @@ impl VibecordApp {
     }
 
     fn join_voice_channel(&mut self, channel_id: String) {
+        self.rejoin_voice_channel_id = None;
         if self.active_voice_channel_id.as_deref() == Some(channel_id.as_str()) {
             return;
         }
@@ -1215,7 +1220,8 @@ impl VibecordApp {
         for dev in self.active_streams.drain(..) {
             self.renderer.remove_stream(&dev);
         }
-        self.stream_hidden = false;
+        self.watching_streams.clear();
+        self.voice.set_watched_streams(&[]);
         self.active_voice_channel_id = Some(channel_id.clone());
         self.voice_muted = false;
         self.voice_deafened = false;
@@ -1236,6 +1242,7 @@ impl VibecordApp {
     }
 
     fn leave_voice_channel(&mut self) {
+        self.rejoin_voice_channel_id = None;
         if self.active_voice_channel_id.take().is_some() {
             self.voice.leave();
             self.speaking_devices.clear();
@@ -1243,7 +1250,8 @@ impl VibecordApp {
             for dev in self.active_streams.drain(..) {
                 self.renderer.remove_stream(&dev);
             }
-            self.stream_hidden = false;
+            self.watching_streams.clear();
+            self.voice.set_watched_streams(&[]);
             self.net.send(NetCommand::Send(ClientFrame::VoiceLeave));
             play_voice_cue(VoiceCue::Leave);
         }
@@ -1861,7 +1869,19 @@ impl VibecordApp {
                 }
                 LocalAction::StreamChanged(streaming) => {
                     self.voice_streaming = streaming;
+                    if let Some(self_dev) = self.self_device_id.clone() {
+                        if streaming {
+                            self.watching_streams.insert(self_dev);
+                        } else {
+                            self.watching_streams.remove(&self_dev);
+                        }
+                        let watched: Vec<String> = self.watching_streams.iter().cloned().collect();
+                        self.voice.set_watched_streams(&watched);
+                    }
                     self.send_voice_state();
+                }
+                LocalAction::ClearWatchedStreams => {
+                    self.watching_streams.clear();
                 }
                 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
                 LocalAction::VideoStreamFrame { device_id, frame } => {
@@ -1878,7 +1898,6 @@ impl VibecordApp {
                         ) && !self.active_streams.iter().any(|d| d == &device_id)
                         {
                             self.active_streams.push(device_id);
-                            self.stream_hidden = false;
                         }
                     }
                 }
@@ -2172,8 +2191,10 @@ impl VibecordApp {
                     self.loading_older.clear();
                     self.conn_state = ConnState::Offline(reason.clone());
                     self.status_line = reason;
+                    if let Some(ch_id) = self.active_voice_channel_id.take() {
+                        self.rejoin_voice_channel_id = Some(ch_id);
+                    }
                     self.voice.leave();
-                    self.active_voice_channel_id = None;
                     for dev in self.active_streams.drain(..) {
                         self.renderer.remove_stream(&dev);
                     }
@@ -2540,6 +2561,8 @@ impl VibecordApp {
                 let waker_st = self.waker.clone();
                 let actions_sp = self.local_actions.clone();
                 let waker_sp = self.waker.clone();
+                let actions_wc = self.local_actions.clone();
+                let waker_wc = self.waker.clone();
                 self.voice.configure(
                     &device_id,
                     &ice_servers,
@@ -2570,6 +2593,13 @@ impl VibecordApp {
                             });
                         waker_sp.wake();
                     },
+                    move || {
+                        actions_wc
+                            .lock()
+                            .unwrap()
+                            .push(LocalAction::ClearWatchedStreams);
+                        waker_wc.wake();
+                    },
                 );
                 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
                 {
@@ -2588,6 +2618,14 @@ impl VibecordApp {
                 self.custom_emojis = custom_emojis;
                 self.read_states = read_states;
                 self.sync_custom_emojis();
+                if let Some(rejoin_ch) = self.rejoin_voice_channel_id.take()
+                    && self
+                        .channels
+                        .iter()
+                        .any(|c| c.id == rejoin_ch && c.kind == ChannelKind::Voice)
+                {
+                    self.join_voice_channel(rejoin_ch);
+                }
                 let avatar_ids: Vec<String> = members
                     .iter()
                     .filter_map(|m| m.avatar_attachment_id.clone())
@@ -3030,6 +3068,14 @@ impl VibecordApp {
                 self.online_members.remove(&member_id);
             }
             ServerFrame::VoiceUpdated { participants } => {
+                let self_dev = self.self_device_id.as_deref().unwrap_or("").to_owned();
+                let was_in_server_voice = self.active_voice_channel_id.as_deref().is_some_and(|ch_id| {
+                    !self_dev.is_empty()
+                        && self
+                            .voice_participants
+                            .iter()
+                            .any(|p| p.channel_id == ch_id && p.device_id == self_dev)
+                });
                 let prev_peers: HashSet<String> = self
                     .active_voice_channel_id
                     .as_deref()
@@ -3037,6 +3083,26 @@ impl VibecordApp {
                     .unwrap_or_default();
                 self.voice_participants = participants;
                 if let Some(ch_id) = self.active_voice_channel_id.clone() {
+                    let now_in_server_voice = !self_dev.is_empty()
+                        && self
+                            .voice_participants
+                            .iter()
+                            .any(|p| p.channel_id == ch_id && p.device_id == self_dev);
+                    if was_in_server_voice && !now_in_server_voice {
+                        self.active_voice_channel_id = None;
+                        self.rejoin_voice_channel_id = None;
+                        self.voice.leave();
+                        self.speaking_devices.clear();
+                        self.voice_streaming = false;
+                        for dev in self.active_streams.drain(..) {
+                            self.renderer.remove_stream(&dev);
+                        }
+                        self.watching_streams.clear();
+                        self.voice.set_watched_streams(&[]);
+                        play_voice_cue(VoiceCue::Leave);
+                        self.set_toast("Voice moved to another device".into());
+                        return;
+                    }
                     let peers = self.voice_peers_in(&ch_id);
                     let next_peers: HashSet<String> = peers.iter().cloned().collect();
                     if next_peers.iter().any(|id| !prev_peers.contains(id)) {
@@ -3044,9 +3110,8 @@ impl VibecordApp {
                     } else if prev_peers.iter().any(|id| !next_peers.contains(id)) {
                         play_voice_cue(VoiceCue::PeerLeave);
                     }
-                    let self_dev = self.self_device_id.as_deref().unwrap_or("");
                     self.speaking_devices
-                        .retain(|id| id == self_dev || next_peers.contains(id));
+                        .retain(|id| id == &self_dev || next_peers.contains(id));
                     self.voice.sync_peers(&peers);
                     let live_devs: HashSet<&str> = self
                         .voice_participants
@@ -3063,6 +3128,13 @@ impl VibecordApp {
                     for dev in stale {
                         self.active_streams.retain(|d| d != &dev);
                         self.renderer.remove_stream(&dev);
+                    }
+                    let prev_watched_len = self.watching_streams.len();
+                    self.watching_streams
+                        .retain(|d| live_devs.contains(d.as_str()));
+                    if self.watching_streams.len() != prev_watched_len {
+                        let watched: Vec<String> = self.watching_streams.iter().cloned().collect();
+                        self.voice.set_watched_streams(&watched);
                     }
                 }
             }
@@ -4075,11 +4147,25 @@ impl VibecordApp {
                 }
             }
             Hit::VoiceLeave => self.leave_voice_channel(),
+            Hit::WatchStream {
+                channel_id,
+                device_id,
+            } => {
+                if self.active_voice_channel_id.as_deref() != Some(channel_id.as_str()) {
+                    self.join_voice_channel(channel_id);
+                    self.watching_streams.insert(device_id);
+                } else if !self.watching_streams.remove(&device_id) {
+                    self.watching_streams.insert(device_id);
+                }
+                let watched: Vec<String> = self.watching_streams.iter().cloned().collect();
+                self.voice.set_watched_streams(&watched);
+            }
             Hit::ToggleStreamStage => {
                 self.stream_expanded = !self.stream_expanded;
             }
             Hit::CloseStreamStage => {
-                self.stream_hidden = true;
+                self.watching_streams.clear();
+                self.voice.set_watched_streams(&[]);
             }
             Hit::Thread(id) => self.select_thread(id),
             Hit::SidebarThread {
@@ -8781,10 +8867,15 @@ impl ChadApp for VibecordApp {
 
         // 3. Body: Optional GPU Live Stream Stage (works on Web, Desktop, Android) + Forum feed OR Chat rows
         let mut body = layout.body;
-        if self.active_voice_channel_id.is_some()
-            && !self.active_streams.is_empty()
-            && !self.stream_hidden
-        {
+        let shown_stream = if self.active_voice_channel_id.is_some() {
+            self.active_streams
+                .iter()
+                .find(|d| self.watching_streams.contains(d.as_str()))
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(dev_id) = shown_stream {
             let stage_h = if self.stream_expanded {
                 (body.height * 0.72).max(160.0 * s)
             } else {
@@ -8807,7 +8898,6 @@ impl ChadApp for VibecordApp {
             );
             let bar_h = 34.0 * s;
             let bar = Rect::new(stage.x, stage.y, stage.width, bar_h);
-            let dev_id = self.active_streams[0].clone();
             let streamer = self
                 .voice_participants
                 .iter()
@@ -11129,8 +11219,18 @@ impl ChadApp for VibecordApp {
                     };
                     let speaking = !vp.muted && self.speaking_devices.contains(&vp.device_id);
                     let row_clip = intersect(row, list_clip);
+                    let watch_hit = vp.streaming.then(|| Hit::WatchStream {
+                        channel_id: ch.id.clone(),
+                        device_id: vp.device_id.clone(),
+                    });
+                    let watch_hov = watch_hit
+                        .as_ref()
+                        .is_some_and(|h| self.controls.is_hovered(h));
+                    let watching = vp.streaming && self.watching_streams.contains(&vp.device_id);
                     if speaking {
                         layer.rounded(row, [6.0 * s; 4], color_alpha(0x3ee080, 0.10), row_clip);
+                    } else if watch_hov {
+                        layer.rounded(row, [6.0 * s; 4], color(0x1d2738), row_clip);
                     }
                     let av_d = 20.0 * s;
                     let av_r = Rect::new(
@@ -11181,19 +11281,25 @@ impl ChadApp for VibecordApp {
                         );
                     }
                     if vp.streaming {
-                        let live_w = 34.0 * s;
+                        let (label, pill_w, bg) = if watching {
+                            ("WATCH", 44.0 * s, if watch_hov { 0x2682a6 } else { 0x1d6887 })
+                        } else if watch_hov {
+                            ("WATCH", 44.0 * s, 0xdc495a)
+                        } else {
+                            ("LIVE", 34.0 * s, 0xc93b4b)
+                        };
                         let live_h = 15.0 * s;
-                        right_x -= live_w + 4.0 * s;
+                        right_x -= pill_w + 4.0 * s;
                         let live_r = Rect::new(
                             right_x,
                             row.y + (row.height - live_h) * 0.5,
-                            live_w,
+                            pill_w,
                             live_h,
                         );
-                        layer.rounded(live_r, [4.0 * s; 4], color(0xc93b4b), row_clip);
+                        layer.rounded(live_r, [4.0 * s; 4], color(bg), row_clip);
                         self.renderer.centered_label(
                             &mut layer,
-                            "LIVE",
+                            label,
                             live_r,
                             9.0 * s,
                             color(0xffffff),
@@ -11201,6 +11307,9 @@ impl ChadApp for VibecordApp {
                             true,
                             row_clip,
                         );
+                    }
+                    if let Some(hit) = watch_hit {
+                        self.hit_rects.push((hit, row_clip));
                     }
 
                     let name_x = av_r.x + av_r.width + 8.0 * s;
