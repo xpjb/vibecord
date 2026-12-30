@@ -6577,18 +6577,15 @@ impl VibecordApp {
 impl ChadApp for VibecordApp {
     fn update(&mut self, ctx: &mut Ctx) {
         self.process_net_events(ctx);
-        let translate_changed = self.translator.poll();
-        let (update_changed, update_err) = self.updater.poll();
+        let _ = self.translator.poll();
+        let (_, update_err) = self.updater.poll();
         if let Some(err) = update_err {
             self.set_toast(err);
         }
         let now = now_secs();
         let scale = self.effective_scale(ctx);
-        let mut animated =
-            self.renderer.tick_animations(ctx, ctx.dt) || translate_changed || update_changed;
-        if self.renderer.has_animations() {
-            animated = true;
-        }
+        let _ = self.renderer.tick_animations(ctx, ctx.dt);
+        let mut animated = self.renderer.has_animations();
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         if let Some(player) = &mut self.video_player {
             if let Some(f) = player.take_frame() {
@@ -6624,7 +6621,9 @@ impl ChadApp for VibecordApp {
         {
             self.scroll_y = next_y;
             self.stick_to_bottom = next_y >= self.body_max_scroll - 1.0;
-            animated = true;
+            if self.minimap.jump_target.is_some() {
+                animated = true;
+            }
         }
         if self.body_scroll.active() {
             let prev = self.scroll_y;
@@ -6634,7 +6633,9 @@ impl ChadApp for VibecordApp {
             if self.scroll_y > prev && self.scroll_y >= self.body_max_scroll - 1.0 {
                 self.stick_to_bottom = true;
             }
-            animated = true;
+            if self.body_scroll.active() {
+                animated = true;
+            }
         }
         if self.sidebar_motion.active() {
             self.sidebar_scroll = self.sidebar_motion.advance(
@@ -6643,7 +6644,9 @@ impl ChadApp for VibecordApp {
                 ctx.dt,
                 scale,
             );
-            animated = true;
+            if self.sidebar_motion.active() {
+                animated = true;
+            }
         }
         if let Some((target, delta)) = self.touch_fling.step(web_time::Instant::now()) {
             match target {
@@ -6671,7 +6674,9 @@ impl ChadApp for VibecordApp {
                     }
                 }
             }
-            animated = true;
+            if self.touch_fling.is_active() {
+                animated = true;
+            }
         }
         // Long-press hold detection & edge auto-scroll during touch text selection.
         if let Some(t) = &mut self.touch {
@@ -8018,12 +8023,13 @@ impl ChadApp for VibecordApp {
                 self.minimap.jump_target = None;
                 self.touch_fling.cancel();
                 let scale = self.effective_scale(ctx);
-                let (dx, dy, precise) = self.wheel_decoder.decode(
+                let (scroll_dx, scroll_dy, precise) = self.wheel_decoder.decode(
                     &delta,
                     scale,
                     ctx.scale_factor() as f32,
                     web_time::Instant::now(),
                 );
+                let (dx, dy) = (-scroll_dx, -scroll_dy);
                 if self.media_viewer.as_ref().is_some_and(|v| !v.web_video_active) {
                     if dy.abs() > 0.0 {
                         let steps = (dy / (80.0 * scale)).clamp(-2.0, 2.0);
@@ -9976,7 +9982,7 @@ impl ChadApp for VibecordApp {
                 {
                     let delta = (layouts[pos].doc_y - pad_y).max(0.0);
                     self.scroll_y = (self.scroll_y + delta).clamp(0.0, max_scroll);
-                    self.body_scroll.shift(delta);
+                    self.body_scroll.shift(delta, max_scroll);
                 }
             }
             if self.stick_to_bottom {

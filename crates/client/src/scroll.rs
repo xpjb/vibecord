@@ -1,125 +1,7 @@
 //! Wheel classification, 1-pole discrete-wheel smoothing, autoscroll, and minimap geometry.
 
-use chad::winit::event::MouseScrollDelta;
+pub use chad::{WheelDecoder, WheelScroll as ScrollMotion};
 use sanscale::{Rect, Vec2};
-use std::time::Duration;
-use web_time::Instant;
-
-/// Classifies discrete mouse-wheel notches vs precision touchpad / high-resolution wheel streams.
-///
-/// Precision streams (including Windows fractional `LineDelta` and web touchpad `PixelDelta`)
-/// pass straight through so platform-delivered touchpad inertia never gets a second synthetic fling.
-#[derive(Default)]
-pub struct WheelDecoder {
-    precision: Option<Instant>,
-}
-
-impl WheelDecoder {
-    pub fn decode(
-        &mut self,
-        delta: &MouseScrollDelta,
-        scale: f32,
-        dpr: f32,
-        now: Instant,
-    ) -> (f32, f32, bool) {
-        let in_burst = self
-            .precision
-            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_millis(200));
-        let fractional = |v: f32| (v - v.round()).abs() > 0.001;
-        let (dx, dy, precise) = match *delta {
-            MouseScrollDelta::LineDelta(x, y) => {
-                let is_precise =
-                    fractional(x) || fractional(y) || (x != 0.0 && y != 0.0) || in_burst;
-                (x * 48.0 * scale, y * 48.0 * scale, is_precise)
-            }
-            MouseScrollDelta::PixelDelta(p) => {
-                let px = p.x as f32;
-                let py = p.y as f32;
-                let is_precise = if cfg!(target_arch = "wasm32") {
-                    if in_burst || px.abs() > 0.01 {
-                        true
-                    } else {
-                        let ly = (py / dpr.max(0.5)).abs();
-                        let rounded = ly.round() as i32;
-                        let looks_like_notch = ly >= 48.0
-                            && (ly - ly.round()).abs() < 0.02
-                            && (rounded % 10 == 0 || rounded % 12 == 0 || rounded == 53);
-                        !looks_like_notch
-                    }
-                } else {
-                    true
-                };
-                (px, py, is_precise)
-            }
-            _ => (0.0, 0.0, false),
-        };
-        if precise {
-            self.precision = Some(now);
-        }
-        (dx, dy, precise)
-    }
-}
-
-#[derive(Default)]
-pub struct ScrollMotion {
-    wheel: Option<f32>,
-}
-
-impl ScrollMotion {
-    pub fn active(&self) -> bool {
-        self.wheel.is_some()
-    }
-
-    pub fn stop(&mut self) {
-        self.wheel = None;
-    }
-
-    pub fn shift(&mut self, delta: f32) {
-        if let Some(target) = &mut self.wheel {
-            *target = (*target + delta).max(0.0);
-        }
-    }
-
-    /// Precision touchpad deltas pass straight through; discrete wheel notches ease into a
-    /// 1-pole exponential target (`tau = 0.055s`) without inventing extra fling momentum.
-    pub fn scroll(&mut self, value: f32, max: f32, amount: f32, precise: bool) -> f32 {
-        if !amount.is_finite() || amount == 0.0 {
-            return value;
-        }
-        if precise {
-            self.wheel = None;
-            return (value + amount).clamp(0.0, max);
-        }
-        let target = self.wheel.unwrap_or(value);
-        let base = if (target - value) * amount < 0.0 {
-            value
-        } else {
-            target
-        };
-        let next_target = (base + amount).clamp(0.0, max);
-        self.wheel = (next_target != value).then_some(next_target);
-        value
-    }
-
-    pub fn advance(&mut self, value: f32, max: f32, dt: f32, scale: f32) -> f32 {
-        let Some(target) = self.wheel else {
-            return value;
-        };
-        let target = target.clamp(0.0, max);
-        let dt = if dt.is_finite() {
-            dt.clamp(0.0, 0.1)
-        } else {
-            0.0
-        };
-        let mut next = value + (target - value) * (1.0 - (-dt / 0.055).exp());
-        let settled = (target - next).abs() < 0.25 * scale;
-        if settled {
-            next = target;
-        }
-        self.wheel = (!settled).then_some(target);
-        next
-    }
-}
 
 /// Middle-button autoscroll state (click-toggle or hold-and-drag, matching Tau/Windows).
 pub struct Autoscroll {
@@ -428,12 +310,16 @@ mod tests {
 
     #[test]
     fn wheel_decoder_keeps_windows_touchpad_burst_precision_without_second_fling() {
+        use chad::winit::event::MouseScrollDelta;
+        use std::time::Duration;
+        use web_time::Instant;
+
         let mut d = WheelDecoder::default();
         let t0 = Instant::now();
         let (_, dy0, p0) = d.decode(&MouseScrollDelta::LineDelta(0.0, -0.25), 1.0, 1.0, t0);
         assert!(p0);
-        assert!((dy0 + 12.0).abs() < 0.01);
-        // Subsequent whole-number LineDelta inside 200ms burst stays precision.
+        assert!((dy0 - 12.0).abs() < 0.01);
+        // Subsequent whole-number LineDelta inside 400ms burst stays precision.
         let (_, _, p1) = d.decode(
             &MouseScrollDelta::LineDelta(0.0, -3.0),
             1.0,
@@ -441,12 +327,12 @@ mod tests {
             t0 + Duration::from_millis(16),
         );
         assert!(p1);
-        // After 200ms idle, integer LineDelta returns to discrete wheel notch smoothing.
+        // After 400ms idle, integer LineDelta returns to discrete wheel notch smoothing.
         let (_, _, p2) = d.decode(
             &MouseScrollDelta::LineDelta(0.0, -3.0),
             1.0,
             1.0,
-            t0 + Duration::from_millis(300),
+            t0 + Duration::from_millis(500),
         );
         assert!(!p2);
     }
